@@ -354,7 +354,7 @@ jobs:
           cp .cache/trivy/db/metadata.json trivy-db-metadata.json
           trivy --version > trivy-version.txt
       - name: Upload amd64 Trivy results
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-results.sarif
           # Preserve the existing main analysis identity so resolved alerts close.
@@ -373,7 +373,7 @@ jobs:
           python3 scripts/check-container-scan.py --architecture arm64 --reference "${IMAGE_REF}" --validate-only trivy-results-arm64.json
           trivy convert --format sarif --output trivy-results-arm64.sarif trivy-results-arm64.json
       - name: Upload arm64 Trivy results
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-results-arm64.sarif
           category: .github/workflows/docker.yml:scan-arm64
@@ -415,7 +415,7 @@ jobs:
       id-token: write
     steps:
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.4
       - name: Log in to registry
