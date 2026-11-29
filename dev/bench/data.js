@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795747836471,
+  "lastUpdate": 1795921047840,
   "repoUrl": "https://github.com/ThreatFlux/file-scanner",
   "entries": {
     "Rust Benchmark": [
@@ -16754,6 +16754,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "string_extraction/extract_strings_min_len/100_strings_min_8",
             "value": 202876.58411142507,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dec2df9c5276677d1478f2ebc81e9da3ec9e22bd",
+          "message": "deps(deps): bump chainguard/glibc-dynamic (#336)\n\nBumps the nightly-dependencies group with 1 update: [chainguard/glibc-dynamic](https://github.com/chainguard-images/images).\n\n\nUpdates `chainguard/glibc-dynamic` from `eaa0c37` to `ae815f8`\n- [Commits](https://github.com/chainguard-images/images/commits)\ndeps(deps): bump the nightly-dependencies group with 3 updates\n\nBumps the nightly-dependencies group with 3 updates: [anyhow](https://github.com/dtolnay/anyhow), [hyper](https://github.com/hyperium/hyper) and [zip](https://github.com/zip-rs/zip2).\n\n\nUpdates `anyhow` from 1.0.104 to 1.0.105\n- [Release notes](https://github.com/dtolnay/anyhow/releases)\n- [Commits](https://github.com/dtolnay/anyhow/compare/1.0.104...1.0.105)\n\nUpdates `hyper` from 1.12.0 to 1.13.0\n- [Release notes](https://github.com/hyperium/hyper/releases)\n- [Changelog](https://github.com/hyperium/hyper/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/hyperium/hyper/compare/v1.12.0...v1.13.0)\n\nUpdates `zip` from 9.8.1 to 9.8.2\n- [Release notes](https://github.com/zip-rs/zip2/releases)\n- [Changelog](https://github.com/zip-rs/zip2/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/zip-rs/zip2/compare/v9.8.1...v9.8.2)\ndeps(deps): bump ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml\n\nBumps the nightly-dependencies group with 1 update: [ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml](https://github.com/threatflux/github_actions).\n\n\nUpdates `ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml` from 3c0371d7dfb3ef18aa8505fd76f7d83b2e8fcaad to 3409b61394a6c8594e2551689f68163dea1c3157\n- [Release notes](https://github.com/threatflux/github_actions/releases)\n- [Changelog](https://github.com/ThreatFlux/github_actions/blob/main/docs/CHANGELOG.md)\n- [Commits](https://github.com/threatflux/github_actions/compare/3c0371d7dfb3ef18aa8505fd76f7d83b2e8fcaad...3409b61394a6c8594e2551689f68163dea1c3157)\n\n---\nupdated-dependencies:\n- dependency-name: chainguard/glibc-dynamic\n  dependency-version: latest\n  dependency-type: direct:production\n  dependency-group: nightly-dependencies\n- dependency-name: anyhow\n  dependency-version: 1.0.105\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: hyper\n  dependency-version: 1.13.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: nightly-dependencies\n- dependency-name: zip\n  dependency-version: 9.8.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml\n  dependency-version: 3409b61394a6c8594e2551689f68163dea1c3157\n  dependency-type: direct:production\n  dependency-group: nightly-dependencies\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-11-28T21:21:57-05:00",
+          "tree_id": "2c0b45d8f8893fc11f17f23c0ef57e714c4ce732",
+          "url": "https://github.com/ThreatFlux/file-scanner/commit/dec2df9c5276677d1478f2ebc81e9da3ec9e22bd"
+        },
+        "date": 1795921046952,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_parsing/parse_elf",
+            "value": 5264.722259371914,
+            "unit": "ns"
+          },
+          {
+            "name": "binary_parsing/parse_large_binary",
+            "value": 63506.32288536201,
+            "unit": "ns"
+          },
+          {
+            "name": "binary_parsing/parse_pe",
+            "value": 6434.919928941119,
+            "unit": "ns"
+          },
+          {
+            "name": "concurrent_hashing/concurrent_hashing",
+            "value": 1832315.203389119,
+            "unit": "ns"
+          },
+          {
+            "name": "concurrent_hashing/sequential_hashing",
+            "value": 2484877.543499999,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/100KB",
+            "value": 254649.32607793048,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/1024KB",
+            "value": 2203002.0830434784,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/10KB",
+            "value": 59630.11872960047,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/1KB",
+            "value": 34561.78227277864,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/100KB",
+            "value": 203202.8683789291,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/1024KB",
+            "value": 1855601.2200710454,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/10KB",
+            "value": 38430.18020106791,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/1KB",
+            "value": 22916.64257988382,
+            "unit": "ns"
+          },
+          {
+            "name": "individual_hash_algorithms/all_hashes_1mb",
+            "value": 2170703.1286956524,
+            "unit": "ns"
+          },
+          {
+            "name": "string_categorization/extract_with_categorization",
+            "value": 800024.6257442413,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/10000_strings",
+            "value": 8410204.163333332,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/1000_strings",
+            "value": 957593.7875186967,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/100_strings",
+            "value": 171465.48239361646,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_16",
+            "value": 8083996.512857142,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_4",
+            "value": 8381487.864285716,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_8",
+            "value": 8338612.609999998,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_16",
+            "value": 918007.6628148981,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_4",
+            "value": 959867.3735692741,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_8",
+            "value": 992522.761709548,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_16",
+            "value": 148198.52174953106,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_4",
+            "value": 173271.47685058456,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_8",
+            "value": 209719.6816086524,
             "unit": "ns"
           }
         ]
