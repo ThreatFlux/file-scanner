@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795924350204,
+  "lastUpdate": 1796011472031,
   "repoUrl": "https://github.com/ThreatFlux/file-scanner",
   "entries": {
     "Rust Benchmark": [
@@ -17070,6 +17070,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "string_extraction/extract_strings_min_len/100_strings_min_8",
             "value": 268256.01246869494,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "52a84feb3b370bf7f6e3b6ddbeee4044291d482c",
+          "message": "deps(deps): bump the nightly-dependencies group with 5 updates (#337)\n\nBumps the nightly-dependencies group with 5 updates:\n\n| Package | From | To |\n| --- | --- | --- |\n| [ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml](https://github.com/threatflux/github_actions) | `3409b61394a6c8594e2551689f68163dea1c3157` | `d06c9808a187c3a2588deaaa6ace58e9848d5310` |\n| [github/codeql-action/upload-sarif](https://github.com/github/codeql-action) | `4.39.4` | `4.39.5` |\n| [sigstore/cosign-installer](https://github.com/sigstore/cosign-installer) | `4.1.3` | `4.1.4` |\n| [github/codeql-action/init](https://github.com/github/codeql-action) | `4.39.4` | `4.39.5` |\n| [github/codeql-action/analyze](https://github.com/github/codeql-action) | `4.39.4` | `4.39.5` |\n\n\nUpdates `ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml` from 3409b61394a6c8594e2551689f68163dea1c3157 to d06c9808a187c3a2588deaaa6ace58e9848d5310\n- [Release notes](https://github.com/threatflux/github_actions/releases)\n- [Changelog](https://github.com/ThreatFlux/github_actions/blob/main/docs/CHANGELOG.md)\n- [Commits](https://github.com/threatflux/github_actions/compare/3409b61394a6c8594e2551689f68163dea1c3157...d06c9808a187c3a2588deaaa6ace58e9848d5310)\n\nUpdates `github/codeql-action/upload-sarif` from 4.39.4 to 4.39.5\n- [Release notes](https://github.com/github/codeql-action/releases)\n- [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)\n\nUpdates `sigstore/cosign-installer` from 4.1.3 to 4.1.4\n- [Release notes](https://github.com/sigstore/cosign-installer/releases)\n- [Commits](https://github.com/sigstore/cosign-installer/compare/756fe2d284c7292c4e9b62c8a28f1e5629c59532...881c63bd87e38389154debd8331404ce7ca8a3ab)\n\nUpdates `github/codeql-action/init` from 4.39.4 to 4.39.5\n- [Release notes](https://github.com/github/codeql-action/releases)\n- [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)\n\nUpdates `github/codeql-action/analyze` from 4.39.4 to 4.39.5\n- [Release notes](https://github.com/github/codeql-action/releases)\n- [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)\ndeps(deps): bump the nightly-dependencies group with 2 updates\n\nBumps the nightly-dependencies group with 2 updates: rust and [chainguard/glibc-dynamic](https://github.com/chainguard-images/images).\n\n\nUpdates `rust` from `223cc32` to `e840680`\n\nUpdates `chainguard/glibc-dynamic` from `ae815f8` to `db4aee4`\n- [Commits](https://github.com/chainguard-images/images/commits)\ndeps(deps): bump the nightly-dependencies group with 2 updates\n\nBumps the nightly-dependencies group with 2 updates: [clap](https://github.com/clap-rs/clap) and [sha2](https://github.com/RustCrypto/hashes).\n\n\nUpdates `clap` from 4.6.9 to 4.6.10\n- [Release notes](https://github.com/clap-rs/clap/releases)\n- [Changelog](https://github.com/clap-rs/clap/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/clap-rs/clap/compare/clap_complete-v4.6.9...clap_complete-v4.6.10)\n\nUpdates `sha2` from 0.11.1 to 0.11.2\n- [Commits](https://github.com/RustCrypto/hashes/compare/sha2-v0.11.1...sha2-v0.11.2)\n\n---\nupdated-dependencies:\n- dependency-name: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml\n  dependency-version: d06c9808a187c3a2588deaaa6ace58e9848d5310\n  dependency-type: direct:production\n  dependency-group: nightly-dependencies\n- dependency-name: github/codeql-action/upload-sarif\n  dependency-version: 4.39.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: sigstore/cosign-installer\n  dependency-version: 4.1.4\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: github/codeql-action/init\n  dependency-version: 4.39.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: github/codeql-action/analyze\n  dependency-version: 4.39.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: rust\n  dependency-version: 1.100.0-trixie\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: chainguard/glibc-dynamic\n  dependency-version: latest\n  dependency-type: direct:production\n  dependency-group: nightly-dependencies\n- dependency-name: clap\n  dependency-version: 4.6.10\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n- dependency-name: sha2\n  dependency-version: 0.11.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: nightly-dependencies\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-11-29T22:20:02-05:00",
+          "tree_id": "94aef7dc13ffb9ed795a88489ec0f3e3fbbcda79",
+          "url": "https://github.com/ThreatFlux/file-scanner/commit/52a84feb3b370bf7f6e3b6ddbeee4044291d482c"
+        },
+        "date": 1796011471189,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_parsing/parse_elf",
+            "value": 5910.357261902962,
+            "unit": "ns"
+          },
+          {
+            "name": "binary_parsing/parse_large_binary",
+            "value": 73374.31466826171,
+            "unit": "ns"
+          },
+          {
+            "name": "binary_parsing/parse_pe",
+            "value": 7212.5395099922725,
+            "unit": "ns"
+          },
+          {
+            "name": "concurrent_hashing/concurrent_hashing",
+            "value": 2084763.5875000004,
+            "unit": "ns"
+          },
+          {
+            "name": "concurrent_hashing/sequential_hashing",
+            "value": 2916476.9255555575,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/100KB",
+            "value": 291468.81657926034,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/1024KB",
+            "value": 2581180.394761905,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/10KB",
+            "value": 74525.2133333755,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_all_hashes/1KB",
+            "value": 47944.36100312273,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/100KB",
+            "value": 233543.82633435444,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/1024KB",
+            "value": 2115023.8304166663,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/10KB",
+            "value": 48844.807518657006,
+            "unit": "ns"
+          },
+          {
+            "name": "hash_calculations/calculate_md5_only/1KB",
+            "value": 29670.111737276664,
+            "unit": "ns"
+          },
+          {
+            "name": "individual_hash_algorithms/all_hashes_1mb",
+            "value": 2549855.1499999994,
+            "unit": "ns"
+          },
+          {
+            "name": "string_categorization/extract_with_categorization",
+            "value": 1035585.8355497998,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/10000_strings",
+            "value": 10324771.226,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/1000_strings",
+            "value": 1181023.8408137602,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings/100_strings",
+            "value": 219077.21315388143,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_16",
+            "value": 9760853.941666668,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_4",
+            "value": 10238893.042000001,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/10000_strings_min_8",
+            "value": 10145767.732,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_16",
+            "value": 1130551.608221793,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_4",
+            "value": 1182247.4623506493,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/1000_strings_min_8",
+            "value": 1212805.5127637754,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_16",
+            "value": 202318.77410949353,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_4",
+            "value": 219244.51030851543,
+            "unit": "ns"
+          },
+          {
+            "name": "string_extraction/extract_strings_min_len/100_strings_min_8",
+            "value": 266655.33395988116,
             "unit": "ns"
           }
         ]
