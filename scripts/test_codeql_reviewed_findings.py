@@ -26,6 +26,7 @@ HISTORICAL_FIXTURE = REPOSITORY / "scripts/codeql-reviewed-findings-fixture.sari
 FIXTURE = REPOSITORY / "scripts/codeql-reviewed-findings-fixture-1.23-simulated.sarif"
 RAW_FIXTURE = REPOSITORY / "scripts/codeql-reviewed-findings-raw-25c41d9.sarif.gz"
 NATIVE_124_FIXTURE = REPOSITORY / "scripts/codeql-reviewed-findings-raw-d16f02c.sarif.gz"
+NATIVE_125_FIXTURE = REPOSITORY / "scripts/codeql-reviewed-findings-raw-run-47761353074.sarif.gz"
 
 
 class ReviewedFindingsTests(unittest.TestCase):
@@ -130,7 +131,7 @@ class ReviewedFindingsTests(unittest.TestCase):
         self.assertEqual(upload, self.sarif)
         self.assertEqual(annotated, self.sarif)
 
-    def test_native_124_source_bound_matches_keep_first_party_results(self):
+    def test_native_124_results_remain_historical_and_unfiltered(self):
         raw = gzip.decompress(NATIVE_124_FIXTURE.read_bytes())
         self.assertEqual(
             hashlib.sha256(raw).hexdigest(),
@@ -139,23 +140,39 @@ class ReviewedFindingsTests(unittest.TestCase):
         (self.root / ".github/codeql-reviewed-findings.json").write_text(
             json.dumps(self.production_policy)
         )
-        (self.args.input / "rust.sarif").write_bytes(raw)
-        input_results = json.loads(raw)["runs"][0]["results"]
+        raw_path = self.args.input / "rust.sarif"
+        raw_path.write_bytes(raw)
+        status, report, upload, annotated = self.run_review(REVIEW.POLICY_DIGEST)
+        self.assertEqual(status, 0)
+        self.assertEqual((report["raw_count"], report["omitted_count"], report["retained_count"]),
+                         (13, 0, 13))
+        self.assertEqual(upload, json.loads(raw))
+        self.assertEqual(annotated, upload)
+        self.assertEqual(raw_path.read_bytes(), raw)
+
+    def test_native_125_matches_leave_every_first_party_result_visible(self):
+        raw = gzip.decompress(NATIVE_125_FIXTURE.read_bytes())
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "f8dd1a10f1f2d42bf9e7bc30bfefaff75be731288bf113c0c2bfc9f94f4878f7",
+        )
+        (self.root / ".github/codeql-reviewed-findings.json").write_text(
+            json.dumps(self.production_policy)
+        )
+        raw_path = self.args.input / "rust.sarif"
+        raw_path.write_bytes(raw)
         status, report, upload, annotated = self.run_review(REVIEW.POLICY_DIGEST)
         self.assertEqual(status, 0)
         self.assertEqual((report["raw_count"], report["omitted_count"], report["retained_count"]),
                          (13, 9, 4))
-        first_party = [
-            item for item in input_results
-            if not item["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-            .startswith("vendor/")
+        expected = [
+            result for result in json.loads(raw)["runs"][0]["results"]
+            if not result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .startswith("vendor/yara-x-1.25.0/")
         ]
-        self.assertEqual(upload["runs"][0]["results"], first_party)
-        annotated_results = annotated["runs"][0]["results"]
-        self.assertEqual(len(annotated_results), 13)
-        for result in first_party:
-            self.assertIn(result, annotated_results)
-        self.assertEqual((self.args.input / "rust.sarif").read_bytes(), raw)
+        self.assertEqual(upload["runs"][0]["results"], expected)
+        self.assertEqual(len(annotated["runs"][0]["results"]), 13)
+        self.assertEqual(raw_path.read_bytes(), raw)
 
     def test_simulated_raw_regions_match_without_altering_input(self):
         # Only path migration is simulated: do not claim a fresh hosted run.
@@ -249,7 +266,7 @@ class ReviewedFindingsTests(unittest.TestCase):
                 self.assertEqual(REVIEW.filter_documents(documents, keys), documents)
 
     def test_changed_existing_verification_call_path_blocks_every_omission(self):
-        path = self.root / "vendor/yara-x-1.24.0/src/modules/utils/crypto.rs"
+        path = self.root / "vendor/yara-x-1.25.0/src/modules/utils/crypto.rs"
         path.write_text(path.read_text() + "\n// Changed verification implementation.\n")
         self.assert_blocked_without_omissions()
 
@@ -260,7 +277,7 @@ class ReviewedFindingsTests(unittest.TestCase):
         self.assert_blocked_without_omissions()
 
     def test_added_vendor_caller_blocks_every_omission(self):
-        path = self.root / "vendor/yara-x-1.24.0/src/new_authentication.rs"
+        path = self.root / "vendor/yara-x-1.25.0/src/new_authentication.rs"
         path.write_text('fn authenticate(cert: Certificate) -> bool { cert.thumbprint == "trusted" }\n')
         self.assert_blocked_without_omissions()
 
@@ -289,7 +306,7 @@ class ReviewedFindingsTests(unittest.TestCase):
                 path.unlink()
 
     def test_missing_reviewed_source_blocks_every_omission(self):
-        (self.root / "vendor/yara-x-1.24.0/src/modules/utils/asn1.rs").unlink()
+        (self.root / "vendor/yara-x-1.25.0/src/modules/utils/asn1.rs").unlink()
         self.assert_blocked_without_omissions()
 
     def test_duplicate_reviewed_finding_blocks_every_omission(self):
@@ -306,7 +323,7 @@ class ReviewedFindingsTests(unittest.TestCase):
 
     def test_changed_yara_graph_blocks_every_omission(self):
         path = self.root / "Cargo.lock"
-        text = path.read_text().replace('name = "yara-x"\nversion = "1.24.0"',
+        text = path.read_text().replace('name = "yara-x"\nversion = "1.25.0"',
                                         'name = "yara-x"\nversion = "1.23.0"')
         path.write_text(text)
         self.assert_blocked_without_omissions()

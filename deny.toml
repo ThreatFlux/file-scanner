@@ -7,11 +7,7 @@ targets = []
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-ignore = [
-    # Existing warning-only exception: YARA-X still uses unmaintained bincode.
-    # The local YARA-X patch resolves the previous Wasmtime advisories.
-    "RUSTSEC-2025-0141",
-]
+ignore = []
 
 [licenses]
 version = 2
