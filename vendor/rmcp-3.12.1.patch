@@ -660,3 +660,19 @@
  [dependencies.async-trait]
  version = "0.1.89"
  optional = true
+--- a/src/service/server.rs
++++ b/src/service/server.rs
+@@ -674,6 +674,13 @@
+             // request there is nothing for one to act on (no in-flight requests to
+             // cancel or report progress for), so drop it and keep waiting for the
+             // committing request instead of ending the session.
++            ClientJsonRpcMessage::Notification(notification)
++                if matches!(notification.notification, ClientNotification::InitializedNotification(_)) =>
++            {
++                return Err(ServerInitializeError::ExpectedInitializeRequest(Some(
++                    ClientJsonRpcMessage::Notification(notification),
++                )));
++            }
+             ClientJsonRpcMessage::Notification(notification) => {
+                 tracing::debug!(
+                     notification = ?notification.notification,
