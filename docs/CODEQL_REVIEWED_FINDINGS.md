@@ -2,9 +2,16 @@
 
 ## YARA-X 1.25.0 rollout
 
-The production policy records the new source and dependency graph. It retains
-all results from the new native CodeQL analysis. The 1.24.0 matches below
-remain historical evidence, with no omissions carried forward.
+The native CodeQL analysis emitted 13 results. Eight match the previously
+reviewed public TLSH constants in byte-identical source. One matches the
+certificate thumbprint recorded as metadata. Its source region moved six
+lines because of an unrelated ASN.1 parser change. Signature and certificate
+chain verification use certificate contents and keys.
+
+The policy binds these nine findings to the exact reported rule, path,
+region and raw message. The four first-party findings remain in the upload,
+and the raw analysis remains intact. The YARA-X 1.24.0 matches are retained
+as historical evidence. [Native CodeQL run](https://github.com/ThreatFlux/file-scanner/actions/runs/47761353074)
 
 The 2026-11-12 CI repair changes only the ELF library-name fixture construction in
 `tests/binary_formats_test.rs`: its 20,000 entries now borrow one 1 MiB name

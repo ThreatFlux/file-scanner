@@ -18,7 +18,7 @@
     "wasmtime": "50.0.4",
     "yara-x": "1.25.0"
   },
-  "policy": "Historical tuples are inactive. Preserve and upload every result for the YARA-X 1.25.0 source until reviewed against a fresh native analysis. Source, caller inventory, dependency, duplicate, or manifest guard failures retain unfiltered raw output and fail the job.",
+  "policy": "Only the nine exact YARA-X 1.25.0 matches from native CodeQL analysis 47761353074 may be annotated. Historical tuples stay inactive. Every unmatched result remains uploaded. Raw SARIF and annotated evidence are preserved. Source, caller inventory, dependency, duplicate, or manifest guard failures retain unfiltered raw output and fail the job.",
   "historical_yara_123_findings": [
     {
       "id": "yara-x-1.23-hard-coded-cryptographic-value-305",
@@ -156,7 +156,143 @@
       }
     }
   ],
-  "reviewed_findings": [],
+  "reviewed_findings": [
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-302",
+      "justification": "Reviewed false positive: this public selector updates the one-byte TLSH checksum. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 302,
+          "startColumn": 21,
+          "endColumn": 22,
+          "endLine": 302
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-327",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 327,
+          "startColumn": 21,
+          "endColumn": 22,
+          "endLine": 327
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-335",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 335,
+          "startColumn": 21,
+          "endColumn": 22,
+          "endLine": 335
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-343",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 343,
+          "startColumn": 21,
+          "endColumn": 22,
+          "endLine": 343
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-351",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 351,
+          "startColumn": 21,
+          "endColumn": 22,
+          "endLine": 351
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-359",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 359,
+          "startColumn": 21,
+          "endColumn": 23,
+          "endLine": 359
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-367",
+      "justification": "Reviewed false positive: this public Pearson selector chooses a TLSH bucket for a sliding-window symbol triplet. The deterministic value preserves ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs",
+        "region": {
+          "startLine": 367,
+          "startColumn": 21,
+          "endColumn": 23,
+          "endLine": 367
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-hard-coded-cryptographic-value-9",
+      "justification": "Reviewed false positive: this public Pearson permutation table is fixed by TLSH and implements compatible ELF symbol-similarity output.",
+      "match": {
+        "message": "This hard-coded value is used as [a salt](1).",
+        "path": "vendor/yara-x-1.25.0/src/modules/elf/tlsh/helper.rs",
+        "region": {
+          "startLine": 9,
+          "startColumn": 39,
+          "endLine": 26,
+          "endColumn": 2
+        },
+        "rule_id": "rust/hard-coded-cryptographic-value"
+      }
+    },
+    {
+      "id": "yara-x-1.25-weak-sensitive-data-hashing-254",
+      "justification": "Reviewed false positive: the SHA-1 digest of public X.509 certificate DER is an Authenticode report thumbprint. Built-in signature and chain validation use the certificate identities, parsed public keys and signatures rather than the thumbprint. PE and optional MSI can expose it to custom rules. The Mach-O consumer shares ASN.1 parsing and discards the thumbprint.",
+      "match": {
+        "message": "[Sensitive data (certificate)](1) is used in a hashing algorithm (SHA1) that is insecure.",
+        "path": "vendor/yara-x-1.25.0/src/modules/utils/asn1.rs",
+        "region": {
+          "startLine": 254,
+          "startColumn": 62,
+          "endColumn": 72,
+          "endLine": 254
+        },
+        "rule_id": "rust/weak-sensitive-data-hashing"
+      }
+    }
+  ],
   "schema_version": 1,
   "source_inventory_excluded_paths": [
     ".git",
