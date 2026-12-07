@@ -156,7 +156,7 @@ Then switch the repository to trusted publishing:
 
 ## Container image
 
-The `Dockerfile` builds on the pinned official `rust:1.100.0-trixie` image.
+The `Dockerfile` builds on the pinned official `rust:1.100.1-trixie` image.
 Requested Rust components are installed as root and the exact compiler version
 is asserted before the nonroot build. The pinned minimal Wolfi
 glibc runtime runs as uid 65532 under `tini`, with no shell or package manager.

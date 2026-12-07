@@ -10,13 +10,13 @@
 # Refresh with: docker buildx imagetools inspect <image>
 # Dependabot tracks both image references. See docs/security for fix evidence.
 
-# rust 1.100.0 on Debian 13 (trixie); multi-arch index digest
-FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS rust-base
+# rust 1.100.1 on Debian 13 (trixie); multi-arch index digest
+FROM rust:1.100.1-trixie@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539 AS rust-base
 
 # Install every requested component before the nonroot builder enters the repo.
-ENV RUST_VERSION=1.100.0
-RUN rustup component add --toolchain 1.100.0 clippy rustfmt llvm-tools-preview && \
-    rustc --version | grep -q '^rustc 1[.]100[.]0 '
+ENV RUST_VERSION=1.100.1
+RUN rustup component add --toolchain 1.100.1 clippy rustfmt llvm-tools-preview && \
+    rustc --version | grep -q '^rustc 1[.]100[.]1 '
 
 # Placeholder, unused in this stage: the runtime stage below labels the image with VERSION.
 ARG VERSION=0.0.0

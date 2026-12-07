@@ -21,22 +21,22 @@ thiserror = "2.0.21"
 
 # Serialization
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Retain the source API alias while replacing unmaintained serde_yaml/libyaml.
-serde_yaml = { package = "serde-saphyr", version = "2.2.0" }
+serde_yaml = { package = "serde-saphyr", version = "3.0.0" }
 
 # CLI and configuration
 clap = { version = "4.6.9", features = ["derive", "env"] }
 
 # File and system utilities
-jiff = { version = "1.0.1", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "serde"] }
 memmap2 = "0.9.12"
 walkdir = "2.5.1"
 
 # Hashing algorithms
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 md-5 = "0.11.0"
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 
 # String processing
 regex = "1.13.2"
@@ -83,8 +83,8 @@ git2 = "0.21.0"
 reqwest = { version = "0.13.5", features = ["json", "blocking"] }
 
 # Archive handling
-cfb = "0.16.0"
-zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
+cfb = "0.17.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.11"
 tar = "0.4.46"
 
@@ -96,7 +96,7 @@ base64 = "0.23.1"
 tempfile = "3.27.0"
 mockall = "0.15.0"
 proptest = "1.12.0"
-rstest = "0.29.0"
+rstest = "0.29.1"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 pretty_assertions = "1.4.1"
 test-case = "3.4.1"
