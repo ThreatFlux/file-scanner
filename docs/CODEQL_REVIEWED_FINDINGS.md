@@ -1,5 +1,11 @@
 # Reviewed CodeQL false positives
 
+## YARA-X 1.25.0 rollout
+
+The production policy records the new source and dependency graph. It retains
+all results from the new native CodeQL analysis. The 1.24.0 matches below
+remain historical evidence, with no omissions carried forward.
+
 The 2026-11-12 CI repair changes only the ELF library-name fixture construction in
 `tests/binary_formats_test.rs`: its 20,000 entries now borrow one 1 MiB name
 instead of cloning it. The certificate-related tests in that inventoried file

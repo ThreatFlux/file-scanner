@@ -11,7 +11,7 @@
 # Dependabot tracks both image references. See docs/security for fix evidence.
 
 # rust 1.100.1 on Debian 13 (trixie); multi-arch index digest
-FROM rust:1.100.1-trixie@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539 AS rust-base
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-base
 
 # Install every requested component before the nonroot builder enters the repo.
 ENV RUST_VERSION=1.100.1
@@ -81,11 +81,11 @@ RUN cargo install cargo-cyclonedx --locked --version 0.5.10 && \
 RUN mkdir -p /home/builder/out/bin /home/builder/out/doc /home/builder/runtime-skel/data && \
     cp "target/release/${BINARY_NAME}" /home/builder/out/bin/file-scanner && \
     cp "/build/${BINARY_NAME}-sbom.json" /home/builder/out/doc/sbom.cdx.json && \
-    cp vendor/rmcp-3.11.0/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
-    cp vendor/yara-x-1.24.0/LICENSE /home/builder/out/doc/LICENSE.yara-x
+    cp vendor/rmcp-3.12.1/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
+    cp vendor/yara-x-1.25.0/LICENSE /home/builder/out/doc/LICENSE.yara-x
 
 # Wolfi glibc 2.44, nonroot uid/gid 65532; amd64/arm64 multi-arch index digest
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:db4aee413b04fe11b03de02385e3ae184eaf5c91d92ec413daf71416561a79e8 AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3 AS runtime
 
 # Placeholder: docker.yml passes the git ref name (vX.Y.Z on release tags) and the release
 # dry run passes vX.Y.Z with --build-arg VERSION. A build without it is labelled 0.0.0.

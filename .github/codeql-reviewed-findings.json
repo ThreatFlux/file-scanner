@@ -1,24 +1,24 @@
 {
   "analysis_provenance": "The YARA-X 1.24.0 exact matches come from native CodeQL analysis 2223686152. The analyzed PR merge and signed PR head have the same Git tree. The YARA-X 1.21 native record, 1.23 native baseline and simulated 1.23 fixtures retain their separate provenance. Four first-party results remain in the CodeQL upload.",
   "call_path_sha256": {
-    "vendor/yara-x-1.24.0/Cargo.toml": "ff60da75a843ccea4ae624eb528818f1917524f9ea797fd4119e62db9291a3fb",
-    "vendor/yara-x-1.24.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
-    "vendor/yara-x-1.24.0/src/modules/elf/tlsh/helper.rs": "8e826b7186bc2e1a343daf3367c3e1efde232929e47e43e7fa341e871ace44de",
-    "vendor/yara-x-1.24.0/src/modules/elf/tlsh/mod.rs": "48af14021135472667de5d7ec95f3411afc72acabb71be8fc86757bf4519691f",
-    "vendor/yara-x-1.24.0/src/modules/macho/parser.rs": "de622bcd29f048b4698b0f88850c440c36530bbac35e613cc5cb830aacb71c7a",
-    "vendor/yara-x-1.24.0/src/modules/msi/mod.rs": "be0e265893490a93afc56e5d8db9cf68a9d685fad45766e77f331e2c3ab1cad3",
-    "vendor/yara-x-1.24.0/src/modules/msi/parser.rs": "1874b6e60cf586c1a911e4595aae5f766ea70e8cd5d74b9977e992432a9de0c8",
-    "vendor/yara-x-1.24.0/src/modules/pe/mod.rs": "380774be54b2a11ce9938658d0f48bc295b88f7bc8cfa9936735bdb3b935dc88",
-    "vendor/yara-x-1.24.0/src/modules/pe/parser.rs": "d4975eee186649a05462946566eacb24542d6f4d947ff083f679edd2e4f7395b",
-    "vendor/yara-x-1.24.0/src/modules/utils/asn1.rs": "713ae4167a6e087092df73734ed8926e3b372910dc7a473c9f8ed543432f2af8",
-    "vendor/yara-x-1.24.0/src/modules/utils/authenticode.rs": "1cf890a6f0f5cfa9d6b7c066dbc8f71dbb04beebe33e7fcf90e84ab012560059",
-    "vendor/yara-x-1.24.0/src/modules/utils/crypto.rs": "7266c5b6ef5a169344127ab5dcbc6537b3deb84f74a5ff5bb61322eda3e2d09e"
+    "vendor/yara-x-1.25.0/Cargo.toml": "d96ddf82bcffbe1a98033982a734e34b9e1f640d8374fde0f08238767a6bdfa3",
+    "vendor/yara-x-1.25.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
+    "vendor/yara-x-1.25.0/src/modules/elf/tlsh/helper.rs": "8e826b7186bc2e1a343daf3367c3e1efde232929e47e43e7fa341e871ace44de",
+    "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs": "48af14021135472667de5d7ec95f3411afc72acabb71be8fc86757bf4519691f",
+    "vendor/yara-x-1.25.0/src/modules/macho/parser.rs": "de622bcd29f048b4698b0f88850c440c36530bbac35e613cc5cb830aacb71c7a",
+    "vendor/yara-x-1.25.0/src/modules/msi/mod.rs": "be0e265893490a93afc56e5d8db9cf68a9d685fad45766e77f331e2c3ab1cad3",
+    "vendor/yara-x-1.25.0/src/modules/msi/parser.rs": "1cb62065a4c6ceacc6e6811211755761371222fbf3ac9e0bb7e7355b66b5d3ba",
+    "vendor/yara-x-1.25.0/src/modules/pe/mod.rs": "380774be54b2a11ce9938658d0f48bc295b88f7bc8cfa9936735bdb3b935dc88",
+    "vendor/yara-x-1.25.0/src/modules/pe/parser.rs": "2f064eada36943a6017d122aa713c306d6aa0c68c6435c31d90d6c290dc97903",
+    "vendor/yara-x-1.25.0/src/modules/utils/asn1.rs": "5c2cd4e1f9cf263a5a726857ac2ed25d4255d0af48621fc27de377071e4997c3",
+    "vendor/yara-x-1.25.0/src/modules/utils/authenticode.rs": "6caac3782a385df4ed66a8961d1994e66e45dcbd3597827e82bc1c5f31993fff",
+    "vendor/yara-x-1.25.0/src/modules/utils/crypto.rs": "40153e9922fd5f9887bbd208497b5ba9681684fc2b148ca43d3e192d1431391b"
   },
   "dependency_versions": {
-    "wasmtime": "50.0.3",
-    "yara-x": "1.24.0"
+    "wasmtime": "50.0.4",
+    "yara-x": "1.25.0"
   },
-  "policy": "Only the nine exact, source-bound active reviewed rule, path, full region and raw message matches may be annotated. Historical tuples stay inactive. Every unmatched result remains uploaded. Raw SARIF and annotated evidence are preserved. Source, caller inventory, dependency, duplicate, or manifest guard failures retain unfiltered raw output and fail the job.",
+  "policy": "Historical tuples are inactive. Preserve and upload every result for the YARA-X 1.25.0 source until reviewed against a fresh native analysis. Source, caller inventory, dependency, duplicate, or manifest guard failures retain unfiltered raw output and fail the job.",
   "historical_yara_123_findings": [
     {
       "id": "yara-x-1.23-hard-coded-cryptographic-value-305",
@@ -156,7 +156,87 @@
       }
     }
   ],
-  "reviewed_findings": [
+  "reviewed_findings": [],
+  "schema_version": 1,
+  "source_inventory_excluded_paths": [
+    ".git",
+    "target",
+    "threatflux-threat-detection/target"
+  ],
+  "source_inventory_matching": "case-insensitive substring, including generated getters/setters/takers and serialized field-name literals",
+  "source_inventory_tokens": [
+    "thumbprint",
+    "pearson_hash",
+    "TlshBuilder",
+    "Certificate",
+    "CertificateChain",
+    "AuthenticodeSignature",
+    "X509CertificateParser",
+    "AuthenticodeParser",
+    "telfhash"
+  ],
+  "source_review_date": "2026-11-22",
+  "token_source_inventory": {
+    "src/entropy_analysis.rs": "0ed6bac8809e04a046e8627cf1d8bdbbc9afaded17abcab5dc31b49d75c58a93",
+    "src/java_analysis.rs": "09b146487001962f5aee03a3e2e5b5ab292a5abd541fdbfed416229044d4f836",
+    "src/pdf_analysis.rs": "c740b874c3d70a974aeb9edf2de79521f1d1d9177851887b5404874a23e8fc2d",
+    "src/signature.rs": "bf7b9a7e5cd5d974fcc830d9d4a8855b41308e8e08d87116fae5509aa9ef2c25",
+    "src/mcp_server/tools_analyze.rs": "09fac0e0f5400909ff9e99d9941be06bc739b6408d8a52100c434a93e1276810",
+    "tests/binary_formats_test.rs": "3559346ac6ac9c5553292cf20d502e25e30e2bbf55e25e437185273a26bff30f",
+    "tests/java_analysis_test.rs": "b2188807dce8292680720c03d61162f5663edb8c1f47a99d61681f25aeb32bf5",
+    "tests/pdf_analysis_test.rs": "4192eca28de9f953c215fe2f47b7e4b2c8a6aaa7d41be6ec4f01783347f8f943",
+    "tests/signature_test.rs": "fbd98e0f800e12b67b3355ffc453ba6f88bf141c0235fe7cec40c4e172412f2c",
+    "vendor/rmcp-3.12.1/src/transport/auth.rs": "0438cb457333e337ffe906a2092de5f6bb17ab5d37b985fd2558de8bcd1a212c",
+    "vendor/yara-x-1.25.0/src/modules/field_docs.rs": "6c1b55eec284e7ef934e6daafa965d3a664265136bba92de92a37f3f151be639",
+    "vendor/yara-x-1.25.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
+    "vendor/yara-x-1.25.0/src/modules/elf/tests/mod.rs": "75534bdf69c550e70b553a8f166e6761fc95d0e81d8d996610c4f4de7ff6a806",
+    "vendor/yara-x-1.25.0/src/modules/elf/tlsh/helper.rs": "8e826b7186bc2e1a343daf3367c3e1efde232929e47e43e7fa341e871ace44de",
+    "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs": "48af14021135472667de5d7ec95f3411afc72acabb71be8fc86757bf4519691f",
+    "vendor/yara-x-1.25.0/src/modules/elf/tlsh/tests.rs": "9f6c4f88fef0b1c9a09a973cc595bbb41daadf05e564c47e2c6d01f040f91acc",
+    "vendor/yara-x-1.25.0/src/modules/macho/parser.rs": "de622bcd29f048b4698b0f88850c440c36530bbac35e613cc5cb830aacb71c7a",
+    "vendor/yara-x-1.25.0/src/modules/msi/parser.rs": "1cb62065a4c6ceacc6e6811211755761371222fbf3ac9e0bb7e7355b66b5d3ba",
+    "vendor/yara-x-1.25.0/src/modules/pe/parser.rs": "2f064eada36943a6017d122aa713c306d6aa0c68c6435c31d90d6c290dc97903",
+    "vendor/yara-x-1.25.0/src/modules/protos/generated/macho.rs": "193c995226a2bb4fc81efb3acb2b7946530a035368698581562caf90e18ec6e1",
+    "vendor/yara-x-1.25.0/src/modules/protos/generated/pe.rs": "f04f9c689af8995542a440bf4e4f870193616fb32e2954455dadb922b90bbf17",
+    "vendor/yara-x-1.25.0/src/modules/protos/generated/sandbox.rs": "140468fa34ac8d10f18f51d1918a6df6fabd62d58df16edbf038f08ae431e77b",
+    "vendor/yara-x-1.25.0/src/modules/protos/generated/titan.rs": "ad6a6d2723d3a7d87d590f210165579d17fcf1230de455421fdedc6e3ddf43a5",
+    "vendor/yara-x-1.25.0/src/modules/protos/generated/vtnet.rs": "fb03ed3fa5790604defb3afd764cab5b03c69dc340a474844a506d60e9046a7d",
+    "vendor/yara-x-1.25.0/src/modules/utils/asn1.rs": "5c2cd4e1f9cf263a5a726857ac2ed25d4255d0af48621fc27de377071e4997c3",
+    "vendor/yara-x-1.25.0/src/modules/utils/authenticode.rs": "6caac3782a385df4ed66a8961d1994e66e45dcbd3597827e82bc1c5f31993fff",
+    "vendor/yara-x-1.25.0/src/scanner/tests.rs": "921c688c8d1ff39a936b07116f137065d2305161f603bc76ee20d464ff8c8d59"
+  },
+  "upstream_sources": [
+    "https://github.com/trendmicro/tlsh/blob/master/src/tlsh_impl.cpp",
+    "https://virustotal.github.io/yara-x/docs/modules/elf/",
+    "https://virustotal.github.io/yara-x/docs/modules/pe/"
+  ],
+  "vendor": {
+    "name": "yara-x",
+    "path": "vendor/yara-x-1.25.0",
+    "published_crate_sha256": "46490aa1d13df1247f106e9620f4221fc8a13b351a9aeef5a34a9b0eaafd78cb",
+    "upstream_commit": "ff2052503a06d660e71fb5acac4d4c43334c4b86",
+    "version": "1.25.0"
+  },
+  "historical_yara_121_native": {
+    "analysis_id": 1891303529,
+    "analyzed_merge_commit": "317e1afda545a5259d0f7f739d0949ac723d0ca2"
+  },
+  "historical_yara_123_native": {
+    "pr_head": "4105211505cb03d1ef4449f01eb594a218e82450",
+    "workflow_run": 44989976671,
+    "artifact_id": 14741289116,
+    "raw_sarif_sha256": "2e12e5544fd52572755b746b4c7e80a605590a3cd21ab4f4eaccde2490dfa3b2"
+  },
+  "reviewed_yara_124_native": {
+    "analysis_id": 2223686152,
+    "workflow_run": 45004815602,
+    "artifact_id": 14748530267,
+    "pr_head": "d16f02c3355f6bf4d9875adbeb4812050539edde",
+    "analyzed_merge_commit": "dcd938413fb5106608685087977a28a28021ae62",
+    "shared_git_tree": "5cb0b131a6ccc24e9e8fd5a807413322ab5c0526",
+    "raw_sarif_sha256": "bf1ab8653b4e66596a6719c5d3af3a2393f2fb28990bbe6c0f6109c41239a3a4"
+  },
+  "historical_yara_124_findings": [
     {
       "id": "yara-x-1.24-hard-coded-cryptographic-value-302",
       "justification": "Reviewed false positive: this public selector updates the one-byte TLSH checksum. The deterministic value preserves ELF symbol-similarity output.",
@@ -292,84 +372,5 @@
         "rule_id": "rust/weak-sensitive-data-hashing"
       }
     }
-  ],
-  "schema_version": 1,
-  "source_inventory_excluded_paths": [
-    ".git",
-    "target",
-    "threatflux-threat-detection/target"
-  ],
-  "source_inventory_matching": "case-insensitive substring, including generated getters/setters/takers and serialized field-name literals",
-  "source_inventory_tokens": [
-    "thumbprint",
-    "pearson_hash",
-    "TlshBuilder",
-    "Certificate",
-    "CertificateChain",
-    "AuthenticodeSignature",
-    "X509CertificateParser",
-    "AuthenticodeParser",
-    "telfhash"
-  ],
-  "source_review_date": "2026-11-22",
-  "token_source_inventory": {
-    "src/entropy_analysis.rs": "0ed6bac8809e04a046e8627cf1d8bdbbc9afaded17abcab5dc31b49d75c58a93",
-    "src/java_analysis.rs": "09b146487001962f5aee03a3e2e5b5ab292a5abd541fdbfed416229044d4f836",
-    "src/pdf_analysis.rs": "c740b874c3d70a974aeb9edf2de79521f1d1d9177851887b5404874a23e8fc2d",
-    "src/signature.rs": "bf7b9a7e5cd5d974fcc830d9d4a8855b41308e8e08d87116fae5509aa9ef2c25",
-    "src/mcp_server/tools_analyze.rs": "09fac0e0f5400909ff9e99d9941be06bc739b6408d8a52100c434a93e1276810",
-    "tests/binary_formats_test.rs": "3559346ac6ac9c5553292cf20d502e25e30e2bbf55e25e437185273a26bff30f",
-    "tests/java_analysis_test.rs": "b2188807dce8292680720c03d61162f5663edb8c1f47a99d61681f25aeb32bf5",
-    "tests/pdf_analysis_test.rs": "4192eca28de9f953c215fe2f47b7e4b2c8a6aaa7d41be6ec4f01783347f8f943",
-    "tests/signature_test.rs": "fbd98e0f800e12b67b3355ffc453ba6f88bf141c0235fe7cec40c4e172412f2c",
-    "vendor/rmcp-3.11.0/src/transport/auth.rs": "fdb25ca4ac3dc9e288ced710a1afb6db8074548fc6140ab8bc435b352f7ffd11",
-    "vendor/yara-x-1.24.0/src/modules/field_docs.rs": "6c1b55eec284e7ef934e6daafa965d3a664265136bba92de92a37f3f151be639",
-    "vendor/yara-x-1.24.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
-    "vendor/yara-x-1.24.0/src/modules/elf/tests/mod.rs": "75534bdf69c550e70b553a8f166e6761fc95d0e81d8d996610c4f4de7ff6a806",
-    "vendor/yara-x-1.24.0/src/modules/elf/tlsh/helper.rs": "8e826b7186bc2e1a343daf3367c3e1efde232929e47e43e7fa341e871ace44de",
-    "vendor/yara-x-1.24.0/src/modules/elf/tlsh/mod.rs": "48af14021135472667de5d7ec95f3411afc72acabb71be8fc86757bf4519691f",
-    "vendor/yara-x-1.24.0/src/modules/elf/tlsh/tests.rs": "9f6c4f88fef0b1c9a09a973cc595bbb41daadf05e564c47e2c6d01f040f91acc",
-    "vendor/yara-x-1.24.0/src/modules/macho/parser.rs": "de622bcd29f048b4698b0f88850c440c36530bbac35e613cc5cb830aacb71c7a",
-    "vendor/yara-x-1.24.0/src/modules/msi/parser.rs": "1874b6e60cf586c1a911e4595aae5f766ea70e8cd5d74b9977e992432a9de0c8",
-    "vendor/yara-x-1.24.0/src/modules/pe/parser.rs": "d4975eee186649a05462946566eacb24542d6f4d947ff083f679edd2e4f7395b",
-    "vendor/yara-x-1.24.0/src/modules/protos/generated/macho.rs": "193c995226a2bb4fc81efb3acb2b7946530a035368698581562caf90e18ec6e1",
-    "vendor/yara-x-1.24.0/src/modules/protos/generated/pe.rs": "a3f9fc4f10be465b00e3cb2b7e8fd67e798384cd1369b9e5774b71b1e5fdbeaf",
-    "vendor/yara-x-1.24.0/src/modules/protos/generated/sandbox.rs": "140468fa34ac8d10f18f51d1918a6df6fabd62d58df16edbf038f08ae431e77b",
-    "vendor/yara-x-1.24.0/src/modules/protos/generated/titan.rs": "ad6a6d2723d3a7d87d590f210165579d17fcf1230de455421fdedc6e3ddf43a5",
-    "vendor/yara-x-1.24.0/src/modules/protos/generated/vtnet.rs": "fb03ed3fa5790604defb3afd764cab5b03c69dc340a474844a506d60e9046a7d",
-    "vendor/yara-x-1.24.0/src/modules/utils/asn1.rs": "713ae4167a6e087092df73734ed8926e3b372910dc7a473c9f8ed543432f2af8",
-    "vendor/yara-x-1.24.0/src/modules/utils/authenticode.rs": "1cf890a6f0f5cfa9d6b7c066dbc8f71dbb04beebe33e7fcf90e84ab012560059",
-    "vendor/yara-x-1.24.0/src/scanner/tests.rs": "f3cd3e41a45c0cc1305541fe522bef2fd7b2e48942b4f0bd215fd694973753e9"
-  },
-  "upstream_sources": [
-    "https://github.com/trendmicro/tlsh/blob/master/src/tlsh_impl.cpp",
-    "https://virustotal.github.io/yara-x/docs/modules/elf/",
-    "https://virustotal.github.io/yara-x/docs/modules/pe/"
-  ],
-  "vendor": {
-    "name": "yara-x",
-    "path": "vendor/yara-x-1.24.0",
-    "published_crate_sha256": "46490aa1d13df1247f106e9620f4221fc8a13b351a9aeef5a34a9b0eaafd78cb",
-    "upstream_commit": "ff2052503a06d660e71fb5acac4d4c43334c4b86",
-    "version": "1.24.0"
-  },
-  "historical_yara_121_native": {
-    "analysis_id": 1891303529,
-    "analyzed_merge_commit": "317e1afda545a5259d0f7f739d0949ac723d0ca2"
-  },
-  "historical_yara_123_native": {
-    "pr_head": "4105211505cb03d1ef4449f01eb594a218e82450",
-    "workflow_run": 44989976671,
-    "artifact_id": 14741289116,
-    "raw_sarif_sha256": "2e12e5544fd52572755b746b4c7e80a605590a3cd21ab4f4eaccde2490dfa3b2"
-  },
-  "reviewed_yara_124_native": {
-    "analysis_id": 2223686152,
-    "workflow_run": 45004815602,
-    "artifact_id": 14748530267,
-    "pr_head": "d16f02c3355f6bf4d9875adbeb4812050539edde",
-    "analyzed_merge_commit": "dcd938413fb5106608685087977a28a28021ae62",
-    "shared_git_tree": "5cb0b131a6ccc24e9e8fd5a807413322ab5c0526",
-    "raw_sarif_sha256": "bf1ab8653b4e66596a6719c5d3af3a2393f2fb28990bbe6c0f6109c41239a3a4"
-  }
+  ]
 }

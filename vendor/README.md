@@ -1,4 +1,9 @@
-# Temporary rmcp Chrono patch
+# Active vendored dependencies
+
+- **RMCP 3.12.1** comes from the [crates.io archive](https://static.crates.io/crates/rmcp/rmcp-3.12.1.crate) at [upstream commit `f68d901`](https://github.com/modelcontextprotocol/rust-sdk/tree/f68d901718a0df0d05ac8d205bc883d93f09aa3e/crates/rmcp). Its archive SHA-256 is `cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d`. Chrono is optional upstream and the scanner disables it with the default features. The [local patch](rmcp-3.12.1.patch) only disables the Git-hook installer and removes entries for upstream integration tests omitted from the vendor copy.
+- **YARA-X 1.25.0** comes from the [crates.io archive](https://static.crates.io/crates/yara-x/yara-x-1.25.0.crate) at [upstream commit `ae2d365`](https://github.com/VirusTotal/yara-x/tree/ae2d36586f36726d268d634437ec23c701d941f2/lib). Its archive SHA-256 is `d30e5eb248d64f2aa48286bfdcfeca2510d090c57ee9a874c80165cbce9289a6`. The [local patch](yara-x-1.25.0.patch) retains the shipped protobuf bindings, Wasmtime 50.0.4 and the default RSA modulus bounds. It preserves the upstream DSA precision validation and Postcard migration. The CodeQL policy retains all current findings for native review and archives the YARA-X 1.24 tuples.
+
+# Historical rmcp 3.11.0 Chrono patch
 
 Repository-built binaries and containers use the official rmcp 3.11.0 source
 with the optional Chrono changes proposed upstream. The scanner explicitly
@@ -10,7 +15,7 @@ the two annotation builders that take a Chrono timestamp.
   SHA-256 `391f153431ab68664d946513ea0cb3edbca78eaf99c5a983036cacab6220d85b`,
   verified against [crates.io](https://index.crates.io/rm/cp/rmcp).
 - [Released source](https://github.com/modelcontextprotocol/rust-sdk/tree/165f8fd514afb8f6d1be3e86260ee9abfce58541/crates/rmcp)
-  and [Apache-2.0 license](rmcp-3.11.0/LICENSE). The binary archives and
+  and [Apache-2.0 license](rmcp-3.12.1/LICENSE). The binary archives and
   container include the license as `LICENSE.rmcp`.
 - [Upstream change](https://github.com/modelcontextprotocol/rust-sdk/pull/1474)
   at `9043cdfa8694d83bf506c2f3eb0313ec173edd7e`. The library changes come
@@ -34,7 +39,7 @@ Remove this override and its vendor files once a published stable rmcp version
 can be selected without Chrono and the locked graph, hosted MCP tests, and
 release and container SBOMs verify the replacement.
 
-# YARA-X 1.24 runtime and verification patch
+# Historical YARA-X 1.24 runtime and verification patch
 
 Repository builds use the released YARA-X 1.24.0 source with Wasmtime 50.0.3
 and stable RSA 0.10.0. The patch preserves the public key decoder's default
@@ -44,7 +49,7 @@ checks those bounds and retains the existing OpenSSL verification vectors.
 - [Official crate archive](https://static.crates.io/crates/yara-x/yara-x-1.24.0.crate)
   SHA-256 `46490aa1d13df1247f106e9620f4221fc8a13b351a9aeef5a34a9b0eaafd78cb`.
 - [Released source](https://github.com/VirusTotal/yara-x/tree/ff2052503a06d660e71fb5acac4d4c43334c4b86/lib)
-  and [BSD-3-Clause license](yara-x-1.24.0/LICENSE) from that exact commit.
+  and [BSD-3-Clause license](yara-x-1.25.0/LICENSE) from that exact commit.
   Binary archives and containers include the license as `LICENSE.yara-x`.
 - [Exact local diff](yara-x-1.24.0.patch). The vendor excludes the upstream
   private lockfile, workspace manifest, VCS metadata, top-level integration

@@ -23,7 +23,7 @@ def main():
         if any(dependency.split()[0] == "rsa" for dependency in package.get("dependencies", []))
     ]
     yara = [package for package in users if package["name"] == "yara-x"]
-    require(len(yara) == 1 and yara[0]["version"] == "1.24.0",
+    require(len(yara) == 1 and yara[0]["version"] == "1.25.0",
             "YARA-X verification parent changed")
     require("source" not in yara[0], "YARA-X no longer uses reviewed local source")
     shim = [package for package in users if package["name"] == "threatflux-threat-detection"]
@@ -36,11 +36,11 @@ def main():
         require("RUSTSEC-2023-0071" not in (root / relative).read_text(),
                 "obsolete RSA waiver was restored")
 
-    vendor = root / "vendor/yara-x-1.24.0"
+    vendor = root / "vendor/yara-x-1.25.0"
     crypto = vendor / "src/modules/utils/crypto.rs"
     require(
         hashlib.sha256(crypto.read_bytes()).hexdigest()
-        == "7266c5b6ef5a169344127ab5dcbc6537b3deb84f74a5ff5bb61322eda3e2d09e",
+        == "40153e9922fd5f9887bbd208497b5ba9681684fc2b148ca43d3e192d1431391b",
         "reviewed public-key verification source changed",
     )
     rsa_use = re.compile(r"\brsa\s*::|\b(?:use|extern\s+crate)\s+rsa\b|\bRsaPrivateKey\b")
