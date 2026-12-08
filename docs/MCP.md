@@ -1597,7 +1597,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | `--no-cache` | all | Keep no section cache or analysis history, in memory or on disk. |
 | `--isolation <PROFILE>` | all | Where analyses run; `none` (default) is in-process. See below. |
 | `--analysis-memory-mb <MIB>` | all | Address-space ceiling per sandbox process. Requires `bwrap`. Default 1024 MiB. |
-| `--analysis-timeout-seconds <SECONDS>` | all | Wall-clock deadline per sandboxed analysis. Requires `bwrap`. Default 120 seconds. |
+| `--analysis-timeout-seconds <SECONDS>` | all | Sandbox deadline. Requires `bwrap`. Default 120 seconds. |
 | `--port`, `-p <PORT>` | HTTP | Default 3000; 0 picks a free port. |
 | `--host <HOST>` | HTTP | Bind address, default `127.0.0.1`. |
 | `--allowed-host <HOST>` | HTTP | Extra `Host` value to accept (`name` or `name:port`). Repeatable. |
@@ -1643,8 +1643,8 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | `FILE_SCANNER_CACHE_DIR` | Cache directory, used when no `--cache-dir` is given. |
 | `FILE_SCANNER_CACHE_DISK_MB` | Section cache disk budget in MiB (default 1,024); the history gets a quarter of it. |
 | `FILE_SCANNER_ISOLATION` | Isolation profile, used when no `--isolation` is given (same values). |
-| `FILE_SCANNER_ANALYSIS_MEMORY_MB` | Sandbox address-space ceiling in MiB, used when no `--analysis-memory-mb` is given. |
-| `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Sandbox deadline in seconds, used when no `--analysis-timeout-seconds` is given. |
+| `FILE_SCANNER_ANALYSIS_MEMORY_MB` | Default value for `--analysis-memory-mb`. |
+| `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Default value for `--analysis-timeout-seconds`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | Memory budget of the section cache in MiB (default 256). |
 
 These are the only `FILE_SCANNER_*` variables. The default cache location also depends on `HOME`, `XDG_CACHE_HOME`
