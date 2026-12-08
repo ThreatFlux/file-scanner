@@ -178,9 +178,24 @@ impl Sandbox {
         worker_exe: &Path,
         allow_roots: &[PathBuf],
     ) -> Result<Self, IsolationError> {
+        Self::detect_with_limits(
+            worker_exe,
+            allow_roots,
+            DEFAULT_DEADLINE,
+            DEFAULT_MEMORY_BYTES,
+        )
+        .await
+    }
+
+    async fn detect_with_limits(
+        worker_exe: &Path,
+        allow_roots: &[PathBuf],
+        deadline: Duration,
+        memory_bytes: u64,
+    ) -> Result<Self, IsolationError> {
         require_linux()?;
         let admission = admission::Admission::open(allow_roots)?;
-        let launcher = launch::Launcher::verify(worker_exe)?;
+        let launcher = launch::Launcher::verify(worker_exe)?.with_limits(deadline, memory_bytes);
         launcher.probe().await?;
         Ok(Self {
             launcher,
@@ -191,12 +206,21 @@ impl Sandbox {
     /// [`Sandbox::detect`] with the executable the kernel is running (this
     /// server's own image, see [`running_executable`]) as the worker.
     pub async fn detect_running(allow_roots: &[PathBuf]) -> Result<Self, IsolationError> {
+        Self::detect_running_with_limits(allow_roots, DEFAULT_DEADLINE, DEFAULT_MEMORY_BYTES).await
+    }
+
+    /// Verify the running executable and probe it with the same limits used for analysis.
+    pub async fn detect_running_with_limits(
+        allow_roots: &[PathBuf],
+        deadline: Duration,
+        memory_bytes: u64,
+    ) -> Result<Self, IsolationError> {
         require_linux()?;
         let worker = running_executable().map_err(|error| IsolationError::WorkerExecutable {
             path: "/proc/self/exe".to_string(),
             reason: error.to_string(),
         })?;
-        Self::detect(&worker, allow_roots).await
+        Self::detect_with_limits(&worker, allow_roots, deadline, memory_bytes).await
     }
 
     /// Unit tests of the refusal gate only: a sandbox whose launcher is

@@ -37,6 +37,8 @@ fn run(args: &[&str], envs: &[(&str, &str)]) -> (Output, bool) {
         .args(args)
         .env("FILE_SCANNER_CACHE_DIR", cache.path().join("cache"))
         .env_remove("FILE_SCANNER_ISOLATION")
+        .env_remove("FILE_SCANNER_ANALYSIS_MEMORY_MB")
+        .env_remove("FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS")
         .env_remove("FILE_SCANNER_ALLOWED_ROOTS")
         .env_remove("FILE_SCANNER_AUTH_TOKEN")
         .stdin(Stdio::null())
@@ -208,6 +210,17 @@ fn an_unknown_profile_is_a_usage_error_that_lists_the_choices() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
+#[test]
+fn limits_are_positive_and_require_the_sandbox() {
+    for flag in ["--analysis-memory-mb", "--analysis-timeout-seconds"] {
+        let (output, _) = run(&["mcp-stdio", "--isolation", "bwrap", flag, "0"], &[]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let (output, _) = run(&["mcp-stdio", flag, "1"], &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("require --isolation bwrap"));
+    }
+}
+
 /// Without an allowed root there is nothing to open files beneath: the
 /// server refuses to start, whether bubblewrap is installed or not.
 #[test]
@@ -240,7 +253,7 @@ fn bwrap_starts_only_with_a_verified_sandbox() {
             Path::new(BIN),
             &[root.path().to_path_buf()],
         ));
-    for (args, envs) in [
+    for (args, envs, expected_limits) in [
         (
             &[
                 "mcp-stdio",
@@ -250,10 +263,22 @@ fn bwrap_starts_only_with_a_verified_sandbox() {
                 root_arg,
             ][..],
             &[][..],
+            "1024 MiB address space per process, 120 s deadline",
         ),
         (
-            &["mcp-stdio", "--allow-root", root_arg][..],
-            &[("FILE_SCANNER_ISOLATION", "bwrap")][..],
+            &[
+                "mcp-stdio",
+                "--allow-root",
+                root_arg,
+                "--analysis-memory-mb",
+                "1024",
+            ][..],
+            &[
+                ("FILE_SCANNER_ISOLATION", "bwrap"),
+                ("FILE_SCANNER_ANALYSIS_MEMORY_MB", "1"),
+                ("FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS", "90"),
+            ][..],
+            "1024 MiB address space per process, 90 s deadline",
         ),
     ] {
         let (output, killed) = run(args, envs);
@@ -263,6 +288,7 @@ fn bwrap_starts_only_with_a_verified_sandbox() {
             Ok(_) => {
                 assert!(output.status.success(), "{stderr}");
                 assert!(stderr.contains("runs, in a sandbox"), "{stderr}");
+                assert!(stderr.contains(expected_limits), "{stderr}");
             }
             Err(error) => {
                 assert!(!bwrap_required(), "bubblewrap is required here: {error}");
@@ -275,6 +301,26 @@ fn bwrap_starts_only_with_a_verified_sandbox() {
                 }
             }
         }
+    }
+
+    if usable.is_ok() {
+        let (output, killed) = run(
+            &[
+                "mcp-stdio",
+                "--isolation",
+                "bwrap",
+                "--allow-root",
+                root_arg,
+                "--analysis-memory-mb",
+                "1",
+            ],
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!killed, "{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("startup memory refusal"), "{stderr}");
+        assert!(output.stdout.is_empty());
     }
 }
 
