@@ -51,7 +51,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@d06c9808a187c3a2588deaaa6ace58e9848d5310 # signed release guard candidate
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@1c96491669c39b9c89516edf2102abb6c175b501 # signed release guard candidate
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # Only a manual dispatch can request a dry run.
