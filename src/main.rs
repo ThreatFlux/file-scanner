@@ -198,6 +198,22 @@ struct ScopeArgs {
         value_name = "PROFILE"
     )]
     isolation: isolation::IsolationProfile,
+    /// Address-space ceiling in MiB per bubblewrap or worker process (default 1024)
+    #[arg(
+        long,
+        env = "FILE_SCANNER_ANALYSIS_MEMORY_MB",
+        value_parser = clap::value_parser!(u32).range(1..),
+        value_name = "MIB"
+    )]
+    analysis_memory_mb: Option<u32>,
+    /// Wall-clock deadline per sandboxed analysis in seconds (default 120)
+    #[arg(
+        long,
+        env = "FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS",
+        value_parser = clap::value_parser!(u32).range(1..),
+        value_name = "SECONDS"
+    )]
+    analysis_timeout_seconds: Option<u32>,
 }
 
 /// Network settings of mcp-http and mcp-sse.
@@ -247,6 +263,7 @@ impl HttpArgs {
 /// `--isolation bwrap` verifies and probes the sandbox first; a failure is a
 /// typed error before any transport starts, never a fall back to `none`.
 async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
+    const MIB: u64 = 1024 * 1024;
     let mut config = mcp_server::StateConfig::from_env();
     if !scope.allow_root.is_empty() {
         config.allow_roots = scope.allow_root;
@@ -256,16 +273,33 @@ async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
     }
     config.cache_enabled = !scope.no_cache;
     match scope.isolation {
-        isolation::IsolationProfile::None => {}
+        isolation::IsolationProfile::None => {
+            if scope.analysis_memory_mb.is_some() || scope.analysis_timeout_seconds.is_some() {
+                anyhow::bail!("analysis memory and deadline settings require --isolation bwrap");
+            }
+        }
         isolation::IsolationProfile::Bwrap => {
             // The roots are opened now; every file is later opened beneath them.
-            let sandbox = isolation::Sandbox::detect_running(&config.allow_roots).await?;
+            let memory_bytes = scope
+                .analysis_memory_mb
+                .map_or(isolation::DEFAULT_MEMORY_BYTES, |mb| u64::from(mb) * MIB);
+            let deadline = scope
+                .analysis_timeout_seconds
+                .map_or(isolation::DEFAULT_DEADLINE, |seconds| {
+                    std::time::Duration::from_secs(u64::from(seconds))
+                });
+            let sandbox = isolation::Sandbox::detect_running_with_limits(
+                &config.allow_roots,
+                deadline,
+                memory_bytes,
+            )
+            .await?;
             eprintln!(
                 "file-scanner: --isolation bwrap: only analyze_file sections [\"metadata\"] runs, \
                  in a sandbox ({}, {} MiB address space per process, {} s deadline); every other \
                  analysis is refused",
                 sandbox.bwrap_path().display(),
-                sandbox.memory_bytes() / (1024 * 1024),
+                sandbox.memory_bytes() / MIB,
                 sandbox.deadline().as_secs()
             );
             config.sandbox = Some(std::sync::Arc::new(sandbox));
