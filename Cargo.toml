@@ -31,7 +31,7 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 # File and system utilities
 jiff = { version = "1.1.0", default-features = false, features = ["std", "serde"] }
 memmap2 = "0.9.12"
-walkdir = "2.5.1"
+walkdir = "3.0.0"
 
 # Hashing algorithms
 sha2 = "0.11.3"
