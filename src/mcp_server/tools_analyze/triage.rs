@@ -100,10 +100,10 @@ const SKIPPED_LISTED: usize = 10;
 /// What a directory entry that is neither a regular file, a directory nor a
 /// symlink is, when it is one that could block a reader: a named pipe, a
 /// socket or a device. Such an entry is never opened.
-fn special_reason(file_type: std::fs::FileType) -> Option<&'static str> {
+fn special_reason(file_type: walkdir::FileType) -> Option<&'static str> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt;
+        use walkdir::os::unix::FileTypeExt;
         if file_type.is_fifo() {
             return Some("a named pipe (FIFO)");
         }
@@ -380,6 +380,8 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc/hosts", dir.path().join("a-link")).unwrap();
+            let _socket =
+                std::os::unix::net::UnixListener::bind(dir.path().join("a.sock")).unwrap();
             let refusing = |p: &Path| Err(format!("no: {}", p.display()));
             let value = table_of(&refusing).unwrap();
             assert_eq!(value["total"], 5, "{value}");
@@ -390,6 +392,9 @@ mod tests {
                 "{value}"
             );
             assert!(!value.to_string().contains("hosts"), "{value}");
+            assert_eq!(value["skipped_count"], 1);
+            assert_eq!(value["skipped"][0]["path"], "a.sock");
+            assert_eq!(value["skipped"][0]["skipped"], "a socket");
             // The next step names a file of the table, callable as it is.
             let step = &value["next_steps"][0]["arguments"]["file_path"];
             assert!(

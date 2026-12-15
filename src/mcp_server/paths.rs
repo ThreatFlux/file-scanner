@@ -121,12 +121,17 @@ impl PathPolicy {
             walker = walker.max_depth(1);
         }
         for entry in walker.into_iter().filter_map(Result::ok) {
-            self.check_entry(
-                dir,
-                entry.path(),
-                entry.file_type(),
-                entry.path_is_symlink(),
-            )?;
+            // Only links and special files need checking. Keep the public
+            // policy API on std types and inspect the link itself.
+            let kind = entry.file_type();
+            if kind.is_file() || kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = path
+                .symlink_metadata()
+                .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+            self.check_entry(dir, path, metadata.file_type(), metadata.is_symlink())?;
         }
         Ok(())
     }
