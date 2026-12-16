@@ -2186,22 +2186,33 @@ pub fn load_rule_sources(path: &Path) -> std::result::Result<Vec<(String, String
             path.display()
         ));
     }
-    let mut files: Vec<PathBuf> = WalkDir::new(path)
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(path)
         .follow_links(false)
         .max_open(10)
         .sort_by_file_name()
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .map(walkdir::DirEntry::into_path)
-        .filter(|file| {
-            file.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara")
-                })
-        })
-        .collect();
+    {
+        // A folder that cannot be read would leave out its rules without a
+        // word, so the load fails instead of returning part of the set.
+        let entry = entry.map_err(|error| {
+            let shown = error.path().unwrap_or(path);
+            format!(
+                "Cannot read {} while loading rules: {error}",
+                shown.display()
+            )
+        })?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let file = entry.into_path();
+        let is_rule = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"));
+        if is_rule {
+            files.push(file);
+        }
+    }
     if files.is_empty() {
         return Err(format!(
             "The directory {} holds no .yar or .yara files.",
@@ -3340,6 +3351,27 @@ mod tests {
         let text = "é".repeat(40);
         let (value, hex) = describe_matched_bytes(text.as_bytes());
         assert!(value.is_some() && hex.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rules_fail_to_load_when_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.yar"), "rule a { condition: true }").unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("b.yar"), "rule b { condition: true }").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the folder anyway, so there is nothing to test.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = load_rule_sources(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("locked"), "{error}");
     }
 
     #[test]

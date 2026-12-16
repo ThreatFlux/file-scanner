@@ -123,7 +123,16 @@ impl PathPolicy {
         if !recursive {
             walker = walker.max_depth(1);
         }
-        for entry in walker.into_iter().filter_map(Result::ok) {
+        for entry in walker {
+            // A part of the tree that cannot be read is not vetted, so the
+            // check fails rather than pass over it.
+            let entry = entry.map_err(|error| {
+                let shown = error.path().unwrap_or(dir);
+                format!(
+                    "Could not read {} while checking the directory: {error}",
+                    shown.display()
+                )
+            })?;
             // Only links and special files need checking. Keep the public
             // policy API on std types and inspect the link itself.
             let kind = entry.file_type();
@@ -534,6 +543,26 @@ mod tests {
             error.contains("alias") && error.contains("named pipe"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_tree_fails_on_a_folder_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the folder anyway, so there is nothing to test.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = PathPolicy::new([dir.clone()]).check_tree(&dir, true);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("locked"), "{error}");
     }
 
     #[test]
