@@ -328,7 +328,7 @@ impl FileScannerMcp {
         // A manifest file stands for its whole directory: the analysis reads
         // the sibling sources, so the cache key and the tree check cover them.
         let target = analysis_target(ecosystem, &path);
-        if let Err(message) = self.state.check_tree(&target, true) {
+        if let Err(message) = self.state.check_package_tree(&target) {
             return tool_error(message);
         }
 
@@ -398,7 +398,7 @@ impl FileScannerMcp {
         let path = self.confine_library_path(raw, "Package", Expect::FileOrDir)?;
         if !self.state.allowed_roots().is_empty() {
             self.state
-                .check_tree(&analysis_target(ecosystem, &path), true)?;
+                .check_package_tree(&analysis_target(ecosystem, &path))?;
         }
         Ok(path)
     }
