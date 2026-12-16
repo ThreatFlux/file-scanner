@@ -121,12 +121,13 @@ impl PathPolicy {
             walker = walker.max_depth(1);
         }
         for entry in walker.into_iter().filter_map(Result::ok) {
-            self.check_entry(
-                dir,
-                entry.path(),
-                entry.file_type(),
-                entry.path_is_symlink(),
-            )?;
+            let is_symlink = entry.path_is_symlink();
+            let special = if is_symlink {
+                None
+            } else {
+                special_kind_of_walked(entry.file_type())
+            };
+            self.vet_entry(dir, entry.path(), special, is_symlink)?;
         }
         Ok(())
     }
@@ -144,6 +145,24 @@ impl PathPolicy {
         dir: &Path,
         path: &Path,
         file_type: std::fs::FileType,
+        is_symlink: bool,
+    ) -> Result<(), String> {
+        let special = if is_symlink {
+            None
+        } else {
+            special_kind_of(file_type)
+        };
+        self.vet_entry(dir, path, special, is_symlink)
+    }
+
+    /// [`Self::check_entry`] with the entry's special kind already worked out,
+    /// so a walk can pass the type it read itself (walkdir has its own
+    /// `FileType`). `special` is ignored for a symlink.
+    fn vet_entry(
+        &self,
+        dir: &Path,
+        path: &Path,
+        special: Option<&'static str>,
         is_symlink: bool,
     ) -> Result<(), String> {
         let shown = path.strip_prefix(dir).unwrap_or(path);
@@ -170,7 +189,7 @@ impl PathPolicy {
                     return Err(special_in_tree(dir, shown, kind));
                 }
             }
-        } else if let Some(kind) = special_kind_of(file_type) {
+        } else if let Some(kind) = special {
             return Err(special_in_tree(dir, shown, kind));
         }
         Ok(())
@@ -257,22 +276,53 @@ fn special_in_tree(dir: &Path, shown: &Path, kind: &str) -> String {
     )
 }
 
+/// The name of a special file kind that blocks a reader, from its file type
+/// bits: a named pipe, a socket or a device.
 #[cfg(unix)]
-fn special_kind_of(file_type: std::fs::FileType) -> Option<&'static str> {
-    use std::os::unix::fs::FileTypeExt;
-    if file_type.is_fifo() {
+const fn special_kind_from(
+    is_fifo: bool,
+    is_socket: bool,
+    is_device: bool,
+) -> Option<&'static str> {
+    if is_fifo {
         Some("a named pipe (FIFO)")
-    } else if file_type.is_socket() {
+    } else if is_socket {
         Some("a socket")
-    } else if file_type.is_block_device() || file_type.is_char_device() {
+    } else if is_device {
         Some("a device file")
     } else {
         None
     }
 }
 
+#[cfg(unix)]
+fn special_kind_of(file_type: std::fs::FileType) -> Option<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    special_kind_from(
+        file_type.is_fifo(),
+        file_type.is_socket(),
+        file_type.is_block_device() || file_type.is_char_device(),
+    )
+}
+
 #[cfg(not(unix))]
 fn special_kind_of(_file_type: std::fs::FileType) -> Option<&'static str> {
+    None
+}
+
+/// [`special_kind_of`] for the file type a walkdir walk reports.
+#[cfg(unix)]
+pub(crate) fn special_kind_of_walked(file_type: walkdir::FileType) -> Option<&'static str> {
+    use walkdir::os::unix::FileTypeExt;
+    special_kind_from(
+        file_type.is_fifo(),
+        file_type.is_socket(),
+        file_type.is_block_device() || file_type.is_char_device(),
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn special_kind_of_walked(_file_type: walkdir::FileType) -> Option<&'static str> {
     None
 }
 

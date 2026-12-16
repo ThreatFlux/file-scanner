@@ -1867,8 +1867,20 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
             };
             if entry.depth() > 0 {
                 if let Some(check) = &options.entry_check {
-                    if let Err(reason) =
-                        (check.0)(entry.path(), entry.file_type(), entry.path_is_symlink())
+                    // `EntryCheck` takes std's file type, and walkdir has its
+                    // own, so read the entry's own type again (not following a
+                    // link). An entry gone since the walk listed it is skipped.
+                    let file_type = match fs::symlink_metadata(entry.path()) {
+                        Ok(metadata) => metadata.file_type(),
+                        Err(error) => {
+                            candidates.skip(
+                                entry.path().display().to_string(),
+                                format!("could not be read while walking: {error}"),
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(reason) = (check.0)(entry.path(), file_type, entry.path_is_symlink())
                     {
                         if entry.path_is_symlink() {
                             // A link that leaves the allowed folders refuses the call.

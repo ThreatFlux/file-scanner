@@ -574,7 +574,7 @@ fn hash_directory(hasher: &mut sha2::Sha256, path: &Path, max_entries: usize) ->
 
 /// Hash the size and the times of a file; `true` when the inode change time
 /// was among them (Unix), `false` when it is not available.
-fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &std::fs::Metadata) -> bool {
+fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &walkdir::Metadata) -> bool {
     use sha2::Digest as _;
 
     let modified = metadata
@@ -588,7 +588,7 @@ fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &std::fs::Metadata) 
     // so for a source file it stands in for reading the content.
     #[cfg(unix)]
     let changed_at = {
-        use std::os::unix::fs::MetadataExt as _;
+        use walkdir::os::unix::MetadataExt as _;
         Some((metadata.ctime(), metadata.ctime_nsec()))
     };
     #[cfg(not(unix))]
