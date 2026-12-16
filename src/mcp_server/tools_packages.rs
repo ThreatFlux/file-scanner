@@ -524,6 +524,7 @@ fn hash_file_content(hasher: &mut sha2::Sha256, path: &Path) -> Result<(), Strin
 fn package_walker(path: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>> {
     walkdir::WalkDir::new(path)
         .follow_links(false)
+        .max_open(10)
         .sort_by_file_name()
         .into_iter()
         // The directories the analysis does not enter are not read here either,

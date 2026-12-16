@@ -1846,6 +1846,7 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
     } else if path.is_dir() {
         let walker = WalkDir::new(path)
             .follow_links(false)
+            .max_open(10)
             .max_depth(if options.recursive { usize::MAX } else { 1 })
             .sort_by_file_name();
         for entry in walker {
@@ -2187,6 +2188,7 @@ pub fn load_rule_sources(path: &Path) -> std::result::Result<Vec<(String, String
     }
     let mut files: Vec<PathBuf> = WalkDir::new(path)
         .follow_links(false)
+        .max_open(10)
         .sort_by_file_name()
         .into_iter()
         .filter_map(std::result::Result::ok)

@@ -116,7 +116,10 @@ impl PathPolicy {
         if !dir.is_dir() {
             return Ok(());
         }
-        let mut walker = walkdir::WalkDir::new(dir).follow_links(false).min_depth(1);
+        let mut walker = walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .max_open(10)
+            .min_depth(1);
         if !recursive {
             walker = walker.max_depth(1);
         }

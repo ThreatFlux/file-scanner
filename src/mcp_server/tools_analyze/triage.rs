@@ -138,6 +138,7 @@ pub(super) fn table(
 ) -> Result<Value, String> {
     let mut walker = walkdir::WalkDir::new(root)
         .follow_links(false)
+        .max_open(10)
         .min_depth(1)
         .sort_by_file_name();
     if !recursive {
