@@ -29,8 +29,8 @@ def main():
     shim = [package for package in users if package["name"] == "threatflux-threat-detection"]
     # The published producer contributes the pkcs1v15 feature for YARA.
     # All 16 Rust files match the tagged source and invoke no RSA API.
-    require(len(users) == 2 and len(shim) == 1 and shim[0]["version"] == "0.3.0"
-            and shim[0].get("checksum") == "d31a0389d4c7c1bc8cf35aa031df610b7c70cd4ec5f7bc0d31b77fac46f37740",
+    require(len(users) == 2 and len(shim) == 1 and shim[0]["version"] == "0.3.1"
+            and shim[0].get("checksum") == "77f67edb22923c411055b14540750a45c7eb7cfe16ec906d6bad72499fc698ef",
             "RSA feature-only producer shim changed")
     for relative in (".cargo/audit.toml", "deny.toml"):
         require("RUSTSEC-2023-0071" not in (root / relative).read_text(),

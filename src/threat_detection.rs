@@ -1865,24 +1865,25 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
                     continue;
                 }
             };
+            let mut checked_size = None;
             if entry.depth() > 0 {
                 if let Some(check) = &options.entry_check {
-                    // `EntryCheck` takes std's file type, and walkdir has its
-                    // own, so read the entry's own type again (not following a
-                    // link). An entry gone since the walk listed it is skipped.
-                    let file_type = match fs::symlink_metadata(entry.path()) {
-                        Ok(metadata) => metadata.file_type(),
+                    // EntryCheck takes std file types. Use one non-following
+                    // lookup for both the callback and the size limit.
+                    let metadata = match entry.path().symlink_metadata() {
+                        Ok(metadata) => metadata,
                         Err(error) => {
                             candidates.skip(
                                 entry.path().display().to_string(),
-                                format!("could not be read while walking: {error}"),
+                                format!("could not inspect entry: {error}"),
                             );
                             continue;
                         }
                     };
-                    if let Err(reason) = (check.0)(entry.path(), file_type, entry.path_is_symlink())
+                    if let Err(reason) =
+                        (check.0)(entry.path(), metadata.file_type(), metadata.is_symlink())
                     {
-                        if entry.path_is_symlink() {
+                        if metadata.is_symlink() {
                             // A link that leaves the allowed folders refuses the call.
                             candidates.refused = Some(reason);
                             break;
@@ -1897,11 +1898,19 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
                         candidates.skip(entry.path().display().to_string(), reason);
                         continue;
                     }
+                    if entry.file_type().is_file() && !metadata.is_file() {
+                        candidates.skip(
+                            entry.path().display().to_string(),
+                            "file type changed during walk".to_string(),
+                        );
+                        continue;
+                    }
+                    checked_size = Some(metadata.len());
                 }
             }
             // `file_type` does not follow symlinks, so a link is skipped.
             if entry.file_type().is_file() {
-                let size = entry.metadata().ok().map(|m| m.len());
+                let size = checked_size.or_else(|| entry.metadata().ok().map(|m| m.len()));
                 if !candidates.consider(entry.path().to_path_buf(), size, options) {
                     break;
                 }
@@ -3471,13 +3480,16 @@ mod tests {
         {
             std::os::unix::fs::symlink("/etc/hosts", dir.path().join("a-link")).unwrap();
             let options = YaraScanOptions {
-                entry_check: Some(EntryCheck(Arc::new(|_, _, is_link| {
-                    if is_link {
-                        Err("link refused".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }))),
+                entry_check: Some(EntryCheck(Arc::new(
+                    |_, kind: std::fs::FileType, is_link| {
+                        assert_eq!(kind.is_symlink(), is_link);
+                        if is_link {
+                            Err("link refused".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ))),
                 ..YaraScanOptions::default()
             };
             let result = scan_path_with_rules(dir.path(), &rules, &options);

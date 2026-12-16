@@ -97,6 +97,27 @@ const WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 /// Most skipped special files named in the table; the rest are counted.
 const SKIPPED_LISTED: usize = 10;
 
+/// What a directory entry that is neither a regular file, a directory nor a
+/// symlink is, when it is one that could block a reader: a named pipe, a
+/// socket or a device. Such an entry is never opened.
+fn special_reason(file_type: walkdir::FileType) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use walkdir::os::unix::FileTypeExt;
+        if file_type.is_fifo() {
+            return Some("a named pipe (FIFO)");
+        }
+        if file_type.is_socket() {
+            return Some("a socket");
+        }
+        if file_type.is_block_device() || file_type.is_char_device() {
+            return Some("a device file");
+        }
+    }
+    let _ = file_type;
+    None
+}
+
 /// `vet` checks the path policy on one entry of an unusual type, as the walk
 /// reaches it, so a huge tree is not read to the end before the first row (an
 /// `Err` fails the whole table, naming the entry). A symbolic link is never
@@ -142,9 +163,7 @@ pub(super) fn table(
             break;
         }
         if !entry.path_is_symlink() {
-            if let Some(reason) =
-                crate::mcp_server::paths::special_kind_of_walked(entry.file_type())
-            {
+            if let Some(reason) = special_reason(entry.file_type()) {
                 special_count += 1;
                 if special_skipped.len() < SKIPPED_LISTED {
                     let shown = entry.path().strip_prefix(root).unwrap_or(entry.path());
@@ -361,6 +380,8 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc/hosts", dir.path().join("a-link")).unwrap();
+            let _socket =
+                std::os::unix::net::UnixListener::bind(dir.path().join("a.sock")).unwrap();
             let refusing = |p: &Path| Err(format!("no: {}", p.display()));
             let value = table_of(&refusing).unwrap();
             assert_eq!(value["total"], 5, "{value}");
@@ -371,6 +392,9 @@ mod tests {
                 "{value}"
             );
             assert!(!value.to_string().contains("hosts"), "{value}");
+            assert_eq!(value["skipped_count"], 1);
+            assert_eq!(value["skipped"][0]["path"], "a.sock");
+            assert_eq!(value["skipped"][0]["skipped"], "a socket");
             // The next step names a file of the table, callable as it is.
             let step = &value["next_steps"][0]["arguments"]["file_path"];
             assert!(
