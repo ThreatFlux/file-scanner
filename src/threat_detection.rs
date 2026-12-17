@@ -1846,6 +1846,7 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
     } else if path.is_dir() {
         let walker = WalkDir::new(path)
             .follow_links(false)
+            .max_open(10)
             .max_depth(if options.recursive { usize::MAX } else { 1 })
             .sort_by_file_name();
         for entry in walker {
@@ -1865,12 +1866,25 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
                     continue;
                 }
             };
+            let mut checked_size = None;
             if entry.depth() > 0 {
                 if let Some(check) = &options.entry_check {
+                    // EntryCheck takes std file types. Use one non-following
+                    // lookup for both the callback and the size limit.
+                    let metadata = match entry.path().symlink_metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            candidates.skip(
+                                entry.path().display().to_string(),
+                                format!("could not inspect entry: {error}"),
+                            );
+                            continue;
+                        }
+                    };
                     if let Err(reason) =
-                        (check.0)(entry.path(), entry.file_type(), entry.path_is_symlink())
+                        (check.0)(entry.path(), metadata.file_type(), metadata.is_symlink())
                     {
-                        if entry.path_is_symlink() {
+                        if metadata.is_symlink() {
                             // A link that leaves the allowed folders refuses the call.
                             candidates.refused = Some(reason);
                             break;
@@ -1885,11 +1899,19 @@ fn collect_files_to_scan(path: &Path, options: &YaraScanOptions, deadline: Insta
                         candidates.skip(entry.path().display().to_string(), reason);
                         continue;
                     }
+                    if entry.file_type().is_file() && !metadata.is_file() {
+                        candidates.skip(
+                            entry.path().display().to_string(),
+                            "file type changed during walk".to_string(),
+                        );
+                        continue;
+                    }
+                    checked_size = Some(metadata.len());
                 }
             }
             // `file_type` does not follow symlinks, so a link is skipped.
             if entry.file_type().is_file() {
-                let size = entry.metadata().ok().map(|m| m.len());
+                let size = checked_size.or_else(|| entry.metadata().ok().map(|m| m.len()));
                 if !candidates.consider(entry.path().to_path_buf(), size, options) {
                     break;
                 }
@@ -2164,21 +2186,33 @@ pub fn load_rule_sources(path: &Path) -> std::result::Result<Vec<(String, String
             path.display()
         ));
     }
-    let mut files: Vec<PathBuf> = WalkDir::new(path)
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(path)
         .follow_links(false)
+        .max_open(10)
         .sort_by_file_name()
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .map(walkdir::DirEntry::into_path)
-        .filter(|file| {
-            file.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara")
-                })
-        })
-        .collect();
+    {
+        // A folder that cannot be read would leave out its rules without a
+        // word, so the load fails instead of returning part of the set.
+        let entry = entry.map_err(|error| {
+            let shown = error.path().unwrap_or(path);
+            format!(
+                "Cannot read {} while loading rules: {error}",
+                shown.display()
+            )
+        })?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let file = entry.into_path();
+        let is_rule = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"));
+        if is_rule {
+            files.push(file);
+        }
+    }
     if files.is_empty() {
         return Err(format!(
             "The directory {} holds no .yar or .yara files.",
@@ -3319,6 +3353,27 @@ mod tests {
         assert!(value.is_some() && hex.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rules_fail_to_load_when_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.yar"), "rule a { condition: true }").unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("b.yar"), "rule b { condition: true }").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the folder anyway, so there is nothing to test.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = load_rule_sources(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+    }
+
     #[test]
     fn rules_are_loaded_from_a_directory_in_name_order() {
         let dir = tempdir().unwrap();
@@ -3459,13 +3514,16 @@ mod tests {
         {
             std::os::unix::fs::symlink("/etc/hosts", dir.path().join("a-link")).unwrap();
             let options = YaraScanOptions {
-                entry_check: Some(EntryCheck(Arc::new(|_, _, is_link| {
-                    if is_link {
-                        Err("link refused".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }))),
+                entry_check: Some(EntryCheck(Arc::new(
+                    |_, kind: std::fs::FileType, is_link| {
+                        assert_eq!(kind.is_symlink(), is_link);
+                        if is_link {
+                            Err("link refused".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ))),
                 ..YaraScanOptions::default()
             };
             let result = scan_path_with_rules(dir.path(), &rules, &options);

@@ -328,7 +328,7 @@ impl FileScannerMcp {
         // A manifest file stands for its whole directory: the analysis reads
         // the sibling sources, so the cache key and the tree check cover them.
         let target = analysis_target(ecosystem, &path);
-        if let Err(message) = self.state.check_tree(&target, true) {
+        if let Err(message) = self.state.check_package_tree(&target) {
             return tool_error(message);
         }
 
@@ -398,7 +398,7 @@ impl FileScannerMcp {
         let path = self.confine_library_path(raw, "Package", Expect::FileOrDir)?;
         if !self.state.allowed_roots().is_empty() {
             self.state
-                .check_tree(&analysis_target(ecosystem, &path), true)?;
+                .check_package_tree(&analysis_target(ecosystem, &path))?;
         }
         Ok(path)
     }
@@ -524,6 +524,7 @@ fn hash_file_content(hasher: &mut sha2::Sha256, path: &Path) -> Result<(), Strin
 fn package_walker(path: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>> {
     walkdir::WalkDir::new(path)
         .follow_links(false)
+        .max_open(10)
         .sort_by_file_name()
         .into_iter()
         // The directories the analysis does not enter are not read here either,
@@ -574,7 +575,7 @@ fn hash_directory(hasher: &mut sha2::Sha256, path: &Path, max_entries: usize) ->
 
 /// Hash the size and the times of a file; `true` when the inode change time
 /// was among them (Unix), `false` when it is not available.
-fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &std::fs::Metadata) -> bool {
+fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &walkdir::Metadata) -> bool {
     use sha2::Digest as _;
 
     let modified = metadata
@@ -588,7 +589,7 @@ fn hash_size_and_times(hasher: &mut sha2::Sha256, metadata: &std::fs::Metadata) 
     // so for a source file it stands in for reading the content.
     #[cfg(unix)]
     let changed_at = {
-        use std::os::unix::fs::MetadataExt as _;
+        use walkdir::os::unix::MetadataExt as _;
         Some((metadata.ctime(), metadata.ctime_nsec()))
     };
     #[cfg(not(unix))]

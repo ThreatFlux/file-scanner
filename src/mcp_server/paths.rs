@@ -113,20 +113,53 @@ impl PathPolicy {
     /// set, a symlink whose target is outside every root. `recursive: false`
     /// looks at the direct members only. A file argument passes.
     pub fn check_tree(&self, dir: &Path, recursive: bool) -> Result<(), String> {
+        self.check_tree_skipping(dir, recursive, &[])
+    }
+
+    /// [`Self::check_tree`] for a reader that never enters the subdirectories
+    /// named in `skipped_dirs` (at any depth): those are left out of the check
+    /// too, so a folder the reader ignores cannot fail it.
+    pub fn check_tree_skipping(
+        &self,
+        dir: &Path,
+        recursive: bool,
+        skipped_dirs: &[&str],
+    ) -> Result<(), String> {
         if !dir.is_dir() {
             return Ok(());
         }
-        let mut walker = walkdir::WalkDir::new(dir).follow_links(false).min_depth(1);
+        let mut walker = walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .max_open(10)
+            .min_depth(1);
         if !recursive {
             walker = walker.max_depth(1);
         }
-        for entry in walker.into_iter().filter_map(Result::ok) {
-            self.check_entry(
-                dir,
-                entry.path(),
-                entry.file_type(),
-                entry.path_is_symlink(),
-            )?;
+        let walker = walker.into_iter().filter_entry(|entry| {
+            !(entry.file_type().is_dir()
+                && skipped_dirs.contains(&entry.file_name().to_string_lossy().as_ref()))
+        });
+        for entry in walker {
+            // A part of the tree that cannot be read is not vetted, so the
+            // check fails rather than pass over it.
+            let entry = entry.map_err(|error| {
+                let shown = error.path().unwrap_or(dir);
+                format!(
+                    "Could not read {} while checking the directory: {error}",
+                    shown.display()
+                )
+            })?;
+            // Only links and special files need checking. Keep the public
+            // policy API on std types and inspect the link itself.
+            let kind = entry.file_type();
+            if kind.is_file() || kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = path
+                .symlink_metadata()
+                .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+            self.check_entry(dir, path, metadata.file_type(), metadata.is_symlink())?;
         }
         Ok(())
     }
@@ -526,6 +559,48 @@ mod tests {
             error.contains("alias") && error.contains("named pipe"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_tree_fails_on_a_folder_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the folder anyway, so there is nothing to test.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = PathPolicy::new([dir.clone()]).check_tree(&dir, true);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_tree_skipping_leaves_out_the_named_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        std::fs::write(dir.join("package.json"), b"{}").unwrap();
+        let ignored = dir.join("node_modules");
+        std::fs::create_dir(&ignored).unwrap();
+        mkfifo(&ignored.join("pipe"));
+        let policy = PathPolicy::new([dir.clone()]);
+        assert!(policy.check_tree(&dir, true).is_err());
+        assert!(policy
+            .check_tree_skipping(&dir, true, &["node_modules"])
+            .is_ok());
+        // An unreadable ignored folder does not fail the check either.
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = policy.check_tree_skipping(&dir, true, &["node_modules"]);
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

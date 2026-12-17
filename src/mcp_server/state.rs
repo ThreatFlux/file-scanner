@@ -1271,6 +1271,14 @@ impl ServerState {
         self.policy.check_tree(dir, recursive)
     }
 
+    /// Vet a package directory the way the package analysis reads it: the
+    /// directories it never enters (`node_modules`, `.git` and the like) are
+    /// left out (see [`PathPolicy::check_tree_skipping`]).
+    pub fn check_package_tree(&self, dir: &std::path::Path) -> Result<(), String> {
+        self.policy
+            .check_tree_skipping(dir, true, crate::package_scan::SKIPPED_DIRS)
+    }
+
     /// Run blocking work off the async workers; a panic becomes an error text
     /// that names the section (`section` is the tool or step, and the
     /// analysis may refine it with [`mark_section`]).

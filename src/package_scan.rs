@@ -795,6 +795,7 @@ fn list_dir(dir: &Path, notes: &mut Vec<String>) -> Result<Listing> {
     let mut skipped_dirs: BTreeSet<String> = BTreeSet::new();
     let walker = walkdir::WalkDir::new(dir)
         .follow_links(false)
+        .max_open(10)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| {
