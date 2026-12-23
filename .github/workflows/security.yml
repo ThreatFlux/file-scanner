@@ -99,7 +99,7 @@ jobs:
       - name: Verify reviewed CodeQL source conditions and guard tests
         run: make codeql-review-check
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
 
@@ -117,7 +117,7 @@ jobs:
 
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{matrix.language}}"
           output: ${{ runner.temp }}/codeql-raw
@@ -130,7 +130,7 @@ jobs:
             --annotated "$RUNNER_TEMP/codeql-review/annotated" --report "$RUNNER_TEMP/codeql-review/report.json"
 
       - name: Upload reviewed CodeQL analysis
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ runner.temp }}/codeql-reviewed
           category: "/language:${{matrix.language}}"
@@ -225,7 +225,7 @@ jobs:
           WORKFLOW_VALUE_3: ${{ github.event.pull_request.base.sha }}
           WORKFLOW_VALUE_4: ${{ github.event.pull_request.head.sha }}
       - name: Report informational verified TruffleHog findings
-        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # v3.100.2
         with:
           path: ./
           base: ${{ steps.scan-strategy.outputs.base }}

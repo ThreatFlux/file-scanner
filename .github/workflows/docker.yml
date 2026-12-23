@@ -354,7 +354,7 @@ jobs:
           cp .cache/trivy/db/metadata.json trivy-db-metadata.json
           trivy --version > trivy-version.txt
       - name: Upload amd64 Trivy results
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results.sarif
           # Preserve the existing main analysis identity so resolved alerts close.
@@ -373,7 +373,7 @@ jobs:
           python3 scripts/check-container-scan.py --architecture arm64 --reference "${IMAGE_REF}" --validate-only trivy-results-arm64.json
           trivy convert --format sarif --output trivy-results-arm64.sarif trivy-results-arm64.json
       - name: Upload arm64 Trivy results
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results-arm64.sarif
           category: .github/workflows/docker.yml:scan-arm64
