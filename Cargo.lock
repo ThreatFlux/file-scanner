@@ -1580,17 +1580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "git2"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
-dependencies = [
- "bitflags",
- "libc",
- "libgit2-sys",
-]
-
-[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2191,18 +2180,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libgit2-sys"
-version = "0.19.0+2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
-dependencies = [
- "cc",
- "libc",
- "libz-sys",
- "pkg-config",
-]
 
 [[package]]
 name = "libm"
@@ -4218,11 +4195,11 @@ dependencies = [
  "criterion",
  "encoding_rs",
  "flate2",
- "git2",
  "goblin",
  "hyper",
  "jiff",
  "libc",
+ "libz-sys",
  "md-5 0.11.0",
  "memmap2",
  "mockall",
