@@ -78,7 +78,7 @@ yara-x = "=1.25.0"
 # Not used by src/ since the repository-integrity module was removed. Kept because it
 # is what links the reviewed, patched libz-sys (scripts/check-native-zlib.py); remove
 # both together.
-git2 = "0.21.0"
+git2 = "0.22.0"
 # HTTP client (tests only)
 reqwest = { version = "0.13.5", features = ["json", "blocking"] }
 

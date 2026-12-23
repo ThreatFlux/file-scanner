@@ -52,7 +52,7 @@
  
  [target.'cfg(not(target_family = "wasm"))'.dependencies.wasmtime]
 -version = "48.0.10"
-+version = "50.0.4"
++version = "50.0.5"
  features = [
      "cranelift",
      "runtime",
