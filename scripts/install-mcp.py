@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SMOKE = runpy.run_path(str(ROOT / "scripts/mcp-smoke.py"))
 EXE = "file-scanner.exe" if os.name == "nt" else "file-scanner"
 MAX_BYTES = 512 << 20
+HOST_TARGET = r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)+"
+SERVER_NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
 DEFAULT_DIR = Path.home() / ".local/share/threatflux/file-scanner"
 
 
@@ -186,16 +188,48 @@ def verify(binary, args):
             raise RuntimeError("Single-file boundary failed")
 
 
-async def run_tool(program, args, *, capture, timeout):
-    # Only these local tools may run. Avoid a shell, relative PATH entries,
-    # sample-derived executable names and inherited working directories.
-    if program not in {"cargo", "rustc", "codex"}:
-        raise ValueError("Unknown installer tool")
-    exe = shutil.which(program)
+def tool_options(name, capture):
+    # Pin resolution to the absolute location chosen by the operator's PATH.
+    # Preserve the executable name so rustup's toolchain proxies work.
+    exe = shutil.which(name)
     if not exe or not Path(exe).is_absolute():
-        raise ValueError(f"Missing absolute path to {program}")
-    pipe = asyncio.subprocess.PIPE if capture else None
-    child = await asyncio.create_subprocess_exec(exe, *args, cwd=ROOT, stdout=pipe)
+        raise ValueError(f"Missing absolute path to {name}")
+    return {"executable": exe, "cwd": ROOT, "stdout": asyncio.subprocess.PIPE if capture else None}
+
+
+async def start_tool(program, args, capture):
+    """Only allow the five operations the installer needs. No shell or command strings."""
+    if program == "rustc" and args == ("-vV",):
+        return await asyncio.create_subprocess_exec("rustc", "-vV", **tool_options("rustc", capture))
+    if program == "cargo" and args == ("metadata", "--format-version=1", "--locked", "--no-deps"):
+        return await asyncio.create_subprocess_exec(
+            "cargo", "metadata", "--format-version=1", "--locked", "--no-deps", **tool_options("cargo", capture))
+    if program == "cargo" and len(args) == 7 and args[:4] == ("build", "--locked", "--release", "--target"):
+        if args[5:] == ("--bin", "file-scanner") and re.fullmatch(HOST_TARGET, args[4]):
+            return await asyncio.create_subprocess_exec(
+                "cargo", "build", "--locked", "--release", "--target", args[4], "--bin", "file-scanner",
+                **tool_options("cargo", capture))
+    if program == "codex" and args == ("mcp", "list", "--json"):
+        return await asyncio.create_subprocess_exec(
+            "codex", "mcp", "list", "--json", **tool_options("codex", capture))
+    if program == "codex" and args[:2] == ("mcp", "add"):
+        return await add_server(args[2:], capture)
+    raise ValueError("Unsupported installer operation")
+
+
+async def add_server(args, capture):
+    name, separator, binary, transport, *scope = args
+    if separator != "--" or transport != "mcp-stdio" or not re.fullmatch(SERVER_NAME, name):
+        raise ValueError("Invalid server registration")
+    if not Path(binary).is_absolute() or Path(binary).name != EXE or not Path(binary).is_file():
+        raise ValueError("Expected an installed scanner binary")
+    SMOKE["validate_scope_args"](scope)
+    return await asyncio.create_subprocess_exec(
+        "codex", "mcp", "add", name, "--", binary, "mcp-stdio", *scope, **tool_options("codex", capture))
+
+
+async def run_tool(program, args, *, capture, timeout):
+    child = await start_tool(program, args, capture)
     try:
         output, _ = await asyncio.wait_for(child.communicate(), timeout)
     except asyncio.TimeoutError as error:
@@ -270,7 +304,7 @@ def parse_options():
     mode.add_argument("--catalog-only", type=Path, help="Write a new catalog and exit")
     mode.add_argument("--verify-only", action="store_true", help="Skip installation and Codex registration")
     options = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", options.name):
+    if not re.fullmatch(SERVER_NAME, options.name):
         parser.error("Invalid server name")
     if options.catalog_only and not options.github_release:
         parser.error("--catalog-only requires --github-release")
@@ -294,7 +328,7 @@ def native_binary():
     target = Path(metadata["target_directory"])
     rustc = invoke("rustc", "-vV")
     native = next((line[6:] for line in rustc.splitlines() if line.startswith("host: ")), "")
-    if not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)+", native):
+    if not re.fullmatch(HOST_TARGET, native):
         raise ValueError("Invalid Rust host target")
     invoke("cargo", "build", "--locked", "--release", "--target", native,
            "--bin", "file-scanner", capture=False, timeout=3600)

@@ -56,6 +56,34 @@ class Installer(unittest.TestCase):
         self.assertEqual(calls, [["codex", "mcp", "add", "scanner", "--",
                                   str(self.path), "mcp-stdio", *args]])
 
+    def test_process_operations_are_limited_to_the_installer(self):
+        for cmd in [
+                ("other", "--version"), ("cargo", "run"), ("codex", "mcp", "remove", "scanner"),
+                ("codex", "mcp", "add", "--wrong", "--", str(self.path), "mcp-stdio"),
+                ("cargo", "build", "--locked", "--release", "--target", "../other", "--bin", "file-scanner")]:
+            with self.assertRaises(ValueError):
+                INSTALL["invoke"](*cmd)
+
+    def test_supported_tools_launch_with_fixed_operations(self):
+        from unittest.mock import AsyncMock
+        exe = self.root / INSTALL["EXE"]
+        exe.write_bytes(SAMPLE)
+        child = AsyncMock()
+        child.communicate.return_value = (b"ok", b"")
+        child.returncode = 0
+        calls = [("rustc", "-vV"), ("cargo", "metadata", "--format-version=1", "--locked", "--no-deps"),
+                 ("cargo", "build", "--locked", "--release", "--target", "aarch64-apple-darwin", "--bin", "file-scanner"),
+                 ("codex", "mcp", "list", "--json"),
+                 ("codex", "mcp", "add", "scanner", "--", str(exe), "mcp-stdio", "--allow-root", str(self.root))]
+        with patch("asyncio.create_subprocess_exec", return_value=child) as start, \
+                patch("shutil.which", return_value=str(exe)):
+            for cmd in calls:
+                self.assertEqual(INSTALL["invoke"](*cmd), "ok")
+                self.assertEqual(start.call_args.args, cmd)
+            with self.assertRaises(ValueError):
+                INSTALL["invoke"](*calls[-1][:-2], "--no-cache", "bad")
+            self.assertEqual(start.call_count, len(calls))
+
     def test_release_requires_a_digest_and_checks_archive_before_use(self):
         with zipfile.ZipFile(self.path, "w") as archive:
             archive.writestr("bin/scanner", SAMPLE)

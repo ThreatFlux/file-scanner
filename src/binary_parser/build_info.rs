@@ -52,7 +52,7 @@ fn field(s: &str) -> Option<String> {
         .then(|| s.to_owned())
 }
 
-fn parse_record(offset: usize, data: &[u8]) -> Option<BuildIdentity> {
+fn inline_fields(data: &[u8]) -> Option<(String, &str)> {
     if !matches!(data.get(14)?, 4 | 8) || !matches!(data.get(15)?, 2 | 3) {
         return None;
     }
@@ -64,7 +64,12 @@ fn parse_record(offset: usize, data: &[u8]) -> Option<BuildIdentity> {
     let module_data = length_prefixed(&mut data, 4 << 20)?
         .strip_prefix(MOD_START)?
         .strip_suffix(MOD_END)?;
-    let mut lines = std::str::from_utf8(module_data).ok()?.lines();
+    Some((compiler, std::str::from_utf8(module_data).ok()?))
+}
+
+fn parse_record(offset: usize, data: &[u8]) -> Option<BuildIdentity> {
+    let (compiler, module_data) = inline_fields(data)?;
+    let mut lines = module_data.lines();
     let command = field(lines.next()?.strip_prefix("path\t")?)?;
     let mut identity = BuildIdentity {
         product: command.rsplit('/').next().unwrap_or(&command).to_owned(),
