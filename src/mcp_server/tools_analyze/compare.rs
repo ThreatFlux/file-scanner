@@ -230,30 +230,31 @@ impl FileScannerMcp {
                 Err(error) => return *error,
             }
         }
-        let (b_path, b_sha, b_size, b_mtime) = identities.pop().expect("two identities");
-        let (a_path, a_sha, a_size, a_mtime) = identities.pop().expect("two identities");
+        let second = identities.pop().expect("two identities");
+        let first = identities.pop().expect("two identities");
+        let (a_size, b_size) = (first.stat.len(), second.stat.len());
         let state = std::sync::Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
         let outcome = self
             .state
             .run_blocking("compare_files", move || {
                 let mut a = Side {
-                    path: a_path.to_string_lossy().into_owned(),
-                    sha256: a_sha.clone(),
+                    path: first.source.to_string_lossy().into_owned(),
+                    sha256: first.sha256.clone(),
                     size: a_size,
                     ..Side::default()
                 };
                 let mut b = Side {
-                    path: b_path.to_string_lossy().into_owned(),
-                    sha256: b_sha.clone(),
+                    path: second.source.to_string_lossy().into_owned(),
+                    sha256: second.sha256.clone(),
                     size: b_size,
                     ..Side::default()
                 };
-                if a_sha == b_sha {
+                if first.sha256 == second.sha256 {
                     return render(
                         json!({
                             "identical": true,
-                            "sha256": a_sha,
+                            "sha256": first.sha256,
                             "size": a_size,
                             "file_a": a.path,
                             "file_b": b.path,
@@ -264,12 +265,13 @@ impl FileScannerMcp {
                 }
                 let options = Options::default();
                 let (mut computed, mut cached) = (0, 0);
-                for (side, path, sha, mtime, label) in [
-                    (&mut a, &a_path, &a_sha, a_mtime, "file_a"),
-                    (&mut b, &b_path, &b_sha, b_mtime, "file_b"),
+                for (side, input, label) in [
+                    (&mut a, &first, "file_a"),
+                    (&mut b, &second, "file_b"),
                 ] {
-                    let ctx = Ctx::new(path, &runtime, options.clone(), Some(state.path_policy()));
-                    let mut engine = Engine::new(state.section_cache(), sha, ctx, state.cache_enabled());
+                    let mtime=super::mtime_ns_of(&input.stat);
+                    let ctx = Ctx::new(input, &runtime, options.clone(), state.path_policy());
+                    let mut engine = Engine::new(state.section_cache(), ctx, state.cache_enabled());
                     load_side(&mut engine, side, label, &options, mtime);
                     computed += engine.computed;
                     cached += engine.cached;

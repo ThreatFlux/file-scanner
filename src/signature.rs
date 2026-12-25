@@ -192,6 +192,16 @@ pub fn verify_signature_with(
     path: &Path,
     resolve: &dyn Fn(&Path) -> SideFile,
 ) -> Result<SignatureInfo> {
+    verify_signature_at(path, path, resolve)
+}
+
+/// Read sample bytes from the snapshot and look up detached signatures
+/// beside the original file under the caller's policy.
+pub(crate) fn verify_signature_at(
+    path: &Path,
+    source: &Path,
+    resolve: &dyn Fn(&Path) -> SideFile,
+) -> Result<SignatureInfo> {
     // Try different signature verification methods based on the platform and file type
     // Checks that could not run (missing external tool) are remembered so the
     // final answer can say "not checked" instead of "no signature found".
@@ -203,7 +213,7 @@ pub fn verify_signature_with(
     }
 
     // Check for GPG signatures
-    let (side_file, refused, unreadable) = pick_side_file_full(path, resolve);
+    let (side_file, refused, unreadable) = pick_side_file_full(source, resolve);
     if let Some(side_file) = &side_file {
         if let Ok(gpg_info) = run_gpg_verify(path, "gpg", side_file) {
             return Ok(gpg_info);
@@ -564,7 +574,10 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
         {
             let stderr = String::from_utf8_lossy(&output.stderr);
 
-            if stderr.contains("Good signature") {
+            let rejected = stderr
+                .lines()
+                .find(|line| line.trim_start().starts_with("gpg: BAD signature"));
+            if rejected.is_none() && output.status.success() && stderr.contains("Good signature") {
                 return Ok(SignatureInfo {
                     is_signed: true,
                     signature_type: Some("GPG".to_string()),
@@ -574,7 +587,10 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
                     verification_status: "Valid".to_string(),
                 });
             }
-            let first = stderr.lines().next().unwrap_or("no output").trim();
+            let first = rejected
+                .or_else(|| stderr.lines().next())
+                .unwrap_or("no output")
+                .trim();
             return Ok(SignatureInfo {
                 is_signed: false,
                 signature_type: Some("GPG".to_string()),
@@ -1052,6 +1068,24 @@ mod tests {
         assert_eq!(info.signature_type.as_deref(), Some("GPG"));
         assert_eq!(info.verification_status, "Valid");
         drop(file_path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_multiline_gpg_rejection_is_preserved() {
+        let dir = TempDir::new().unwrap();
+        let stub = stub_gpg(
+            dir.path(),
+            "gpg: Signature made Mon 01 Jan 2024\ngpg: BAD signature from someone",
+        );
+        let info = run_gpg_verify(
+            &dir.path().join("sample"),
+            stub.to_str().unwrap(),
+            &dir.path().join("sample.asc"),
+        )
+        .unwrap();
+        assert!(!info.is_signed);
+        assert!(info.verification_status.contains("BAD signature"));
     }
 
     #[test]

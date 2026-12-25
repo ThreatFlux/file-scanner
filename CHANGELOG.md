@@ -150,8 +150,11 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 ### Changed
 
 - `search_strings` and `query_analysis` accept shared filter and regex forms. The default raw string list
-  stays in file order. Rust callers constructing `BinaryInfo`, `StringScan` or `StateConfig` with exhaustive
-  struct literals need to supply the new fields.
+  stays in file order. Rust callers constructing `BinaryInfo`, `StringScan`, `QueryAnalysisRequest` or
+  `StateConfig` with exhaustive struct literals need to supply the new fields.
+- MCP file analysis uses a private temporary copy per input to bind cached results to the reported
+  SHA-256. Provision temporary space for concurrent scans. Evidence queries check the original digest,
+  and older section cache entries are recomputed on first use.
 
 - Public Rust timestamp fields now use `jiff::Timestamp`. Existing serialized
   UTC timestamps remain RFC 3339 strings.

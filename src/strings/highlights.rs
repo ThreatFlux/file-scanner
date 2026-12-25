@@ -13,7 +13,7 @@ const MAX_VALUE: usize = 144;
 // in particular in Go binaries, where the strings are stored back to back.
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-    r"(?P<url>(?i:https?)://(?:(?i:localhost)\b|(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,15})(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
+    r"(?P<url>(?i:https?)://(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|(?i:localhost)\b|(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b)(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
     r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET))",
     r"|(?P<command>(?:^|\$ )(?:[a-z][\w.-]{1,19} [a-z][a-z-]{1,20} (?:[a-z-][\w-]*|--[\w-]+))(?: --[\w-]+)?)",
@@ -253,6 +253,20 @@ mod tests {
             );
         }
         assert!(!top.iter().any(|row| row.value.contains("sample")));
+    }
+
+    #[test]
+    fn review_ranks_complete_hostnames_with_numeric_or_local_prefixes() {
+        for url in [
+            "http://localhost.evil.example/path",
+            "http://127.0.0.1.example.org/app",
+            "https://localhost:9443/test",
+            "http://127.0.0.1/ready",
+        ] {
+            let mut ranked = Highlights::default();
+            ranked.observe(0, StringEncoding::Ascii, url, None);
+            assert_eq!(ranked.finish()[0].value, url);
+        }
     }
 
     #[test]

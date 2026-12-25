@@ -106,6 +106,7 @@ fn signature_failed(status: &Value) -> bool {
         s == "Invalid"
             || s.starts_with("Malformed:")
             || s.contains("verification failed")
+            || s.starts_with("Detached signature present, not verified (gpg: BAD signature")
             || s.starts_with("Code signature load command present but codesign could not read it")
     })
 }
@@ -214,6 +215,7 @@ fn suggest_evidence(value: &mut Value, unconfirmed: bool) {
             "tool": "query_analysis",
             "arguments": {
                 "file_path": value["file_path"], "section": section,
+                "expected_sha256": value["sha256"],
                 "list": if unconfirmed { "engine_evidence" } else { "evidence" },
                 "detail": true, "limit": 3
             },
@@ -330,6 +332,15 @@ mod tests {
         enrich(&mut value, &catalog, None);
         assert_eq!(value["assessment"]["verdict"], "review");
         assert_eq!(value["assessment"]["reasons"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn review_bad_gpg_signature_overrides_clean_rules() {
+        let mut value = json!({"signature":{"verification_status":
+            "Detached signature present, not verified (gpg: BAD signature from someone)"},
+            "threats":{"threat_level":"Clean"}});
+        enrich(&mut value, &ReleaseCatalog::default(), None);
+        assert_eq!(value["assessment"]["verdict"], "review");
     }
 
     #[test]

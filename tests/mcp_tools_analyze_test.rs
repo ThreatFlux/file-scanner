@@ -2597,6 +2597,26 @@ async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
 }
 
 #[tokio::test]
+async fn review_evidence_is_bound_to_the_original_digest() {
+    let h = Harness::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample");
+    std::fs::copy(sample("c_advanced_binary"), &path).unwrap();
+    let (report, _) = h
+        .ok("analyze_file", json!({"file_path":path,"profile":"triage"}))
+        .await;
+    let args = report["next_steps"][0]["arguments"].clone();
+    assert_eq!(args["expected_sha256"], report["sha256"]);
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], report["sha256"]);
+    std::fs::write(&path, "replacement").unwrap();
+    assert!(h
+        .err("query_analysis", args)
+        .await
+        .contains("expected_sha256"));
+}
+
+#[tokio::test]
 async fn review_manifest_grants_do_not_expand_to_package_trees() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("private.js"), b"unrelated sibling").unwrap();

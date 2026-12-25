@@ -884,15 +884,22 @@ fn mach_covered_ranges(mach: &Mach, data: &[u8], budget: &mut Budget) -> Vec<(u6
     };
     let header = if macho.is_64 { 32u64 } else { 28 };
     let mut covered = vec![(0, header + u64::from(macho.header.sizeofcmds))];
-    for lc in &macho.load_commands {
-        if let goblin::mach::load_command::CommandVariant::CodeSignature(sig) = &lc.command {
-            let (off, size) = (u64::from(sig.dataoff), u64::from(sig.datasize));
-            if macho_signature_is_valid(data, off, size) {
-                covered.push((off, off + size));
-                budget.info.push(format!(
+    // A slice has a single embedded signature. Multiple commands are
+    // ambiguous. Measure their bytes, without walking overlapping blobs.
+    let mut signatures = macho
+        .load_commands
+        .iter()
+        .filter_map(|lc| match &lc.command {
+            goblin::mach::load_command::CommandVariant::CodeSignature(sig) => Some(sig),
+            _ => None,
+        });
+    if let (Some(sig), None) = (signatures.next(), signatures.next()) {
+        let (off, size) = (u64::from(sig.dataoff), u64::from(sig.datasize));
+        if macho_signature_is_valid(data, off, size) {
+            covered.push((off, off + size));
+            budget.info.push(format!(
                     "The embedded code signature ({size} bytes at offset {off}) has the layout of a code signature (hash slots that match the code size, at most {} KiB of other blobs) and was not measured.", MAX_EXEMPT_SIGNATURE_EXTRAS >> 10
                 ));
-            }
         }
     }
     covered
@@ -1615,6 +1622,26 @@ mod tests {
             b.push(0);
         }
         b
+    }
+
+    #[test]
+    fn review_duplicate_signature_commands_are_not_exempt() {
+        for count in [1_u32, 5] {
+            let mut data = vec![0_u8; 8192];
+            let blob = signature_blob(2, 8192, 12);
+            data.extend_from_slice(&blob);
+            data.resize(data.len() + 64000, 0);
+            let mut words = vec![0xfeed_facf_u32, 0x0100_0007, 3, 2, count, 16 * count, 0, 0];
+            for _ in 0..count {
+                words.extend([0x1d, 16, 8192, (data.len() - 8192) as u32]);
+            }
+            for (out, word) in data.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+            let mach = Mach::parse(&data).unwrap();
+            let ranges = mach_covered_ranges(&mach, &data, &mut Budget::new());
+            assert_eq!(ranges.len(), if count == 1 { 2 } else { 1 });
+        }
     }
 
     #[test]

@@ -28,15 +28,21 @@ pub struct PathPolicy {
     home: Option<PathBuf>,
 }
 
+// Preserve native bytes even when a UTF-8 grant resolves through a symlink.
+fn normalize_grant(path: PathBuf) -> PathBuf {
+    let expanded = path
+        .strip_prefix("~")
+        .ok()
+        .and_then(|rest| expand_tilde("~").ok().map(|home| home.join(rest)))
+        .unwrap_or(path);
+    std::fs::canonicalize(&expanded).unwrap_or(expanded)
+}
+
 impl PathPolicy {
     /// A policy limited to `roots` (empty: unrestricted). Roots are canonicalized
     /// when they exist; a root that does not exist yet is kept as written.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        let allow_roots: Vec<_> = roots
-            .into_iter()
-            .map(|root| expand_tilde(&root.to_string_lossy()).unwrap_or(root))
-            .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
-            .collect();
+        let allow_roots: Vec<_> = roots.into_iter().map(normalize_grant).collect();
         Self {
             directory_count: allow_roots.len(),
             allow_roots,
@@ -54,10 +60,8 @@ impl PathPolicy {
     pub(crate) fn with_files(mut self, files: &[PathBuf]) -> Self {
         // Library callers may pass relative paths. A failed grant must remain
         // restrictive, so never drop the last entry on a resolution error.
-        self.allow_roots.extend(files.iter().map(|file| {
-            let expanded = expand_tilde(&file.to_string_lossy()).unwrap_or_else(|_| file.clone());
-            std::fs::canonicalize(&expanded).unwrap_or(expanded)
-        }));
+        self.allow_roots
+            .extend(files.iter().cloned().map(normalize_grant));
         self
     }
 
@@ -685,6 +689,40 @@ mod tests {
     fn a_relative_tilde_without_home_is_an_error_that_names_the_fix() {
         let error = expand_tilde_with("~/x", Some(Path::new("relative-home"))).unwrap_err();
         assert!(error.contains("Pass an absolute path"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_grants_preserve_native_symlink_targets() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(std::ffi::OsStr::from_bytes(b"native-\xff"));
+        // Even a missing grant must not authorize its lossy UTF-8 spelling.
+        // APFS rejects the raw filename, while Linux can test the symlink too.
+        let other = dir.path().join("native-�");
+        std::fs::write(&other, "other").unwrap();
+        let policy = PathPolicy::default().with_files(std::slice::from_ref(&file));
+        assert_eq!(policy.roots(), std::slice::from_ref(&file));
+        assert!(policy
+            .resolve(other.to_str().unwrap(), "File", Expect::File)
+            .is_err());
+        if let Err(error) = std::fs::write(&file, "sample") {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            return;
+        }
+        let link = dir.path().join("alias");
+        symlink(&file, &link).unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let policy = PathPolicy::default().with_files(std::slice::from_ref(&canonical));
+        assert_eq!(
+            policy
+                .resolve(link.to_str().unwrap(), "File", Expect::File)
+                .unwrap(),
+            canonical
+        );
+        assert!(policy
+            .resolve(other.to_str().unwrap(), "File", Expect::File)
+            .is_err());
     }
 
     #[test]

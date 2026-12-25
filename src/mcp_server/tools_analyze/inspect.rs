@@ -1236,16 +1236,16 @@ impl FileScannerMcp {
                 return tool_error(message);
             }
         }
-        let (path, sha256, _size, mtime_ns) =
-            match identify(self, &request.file_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let input = match identify(self, &request.file_path, Expect::File).await {
+            Ok(identity) => identity,
+            Err(error) => return *error,
+        };
         let state = std::sync::Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let mtime_ns = super::mtime_ns_of(&input.stat);
+        let file_path = input.source.to_string_lossy().into_owned();
         let arch = super::sections::resolve_arch(
-            &path,
+            &input.data,
             super::sections::arch_option(request.arch.as_deref()),
         );
         let outcome = self
@@ -1255,9 +1255,8 @@ impl FileScannerMcp {
                     arch: arch.clone(),
                     ..Options::default()
                 };
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
-                let mut engine =
-                    Engine::new(state.section_cache(), &sha256, ctx, state.cache_enabled());
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
+                let mut engine = Engine::new(state.section_cache(), ctx, state.cache_enabled());
                 super::sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let planned = plan("disassembly", &options, &file_path, mtime_ns);
                 let section = engine.load(&planned).map_err(|failure| match failure {

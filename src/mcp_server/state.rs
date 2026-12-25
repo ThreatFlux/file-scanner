@@ -1358,7 +1358,9 @@ impl ServerState {
                     super::tools_services::track_analyzed_strings(
                         &cache,
                         &tracker,
-                        resolved.as_deref(),
+                        resolved
+                            .and_then(|source| super::snapshot::Snapshot::capture(source).ok())
+                            .as_ref(),
                         &path,
                         &hash,
                         &strings,
@@ -1483,7 +1485,7 @@ impl FileIdentity {
         Self::from_metadata(&meta)
     }
 
-    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         let (inode, device, changed) = {
             use std::os::unix::fs::MetadataExt;

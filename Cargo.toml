@@ -234,9 +234,11 @@ tar = { workspace = true }
 quick-xml = { workspace = true }
 base64 = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# `--isolation bwrap`: setrlimit and close_range between fork and exec of the
-# sandbox (src/isolation.rs). Already in the tree; same pinned version.
+# Private input copies bind MCP analysis and cache keys to identical bytes.
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Nonblocking file admission and Linux sandbox setup (src/isolation.rs).
 libc = { workspace = true }
 
 [dev-dependencies]
@@ -244,7 +246,6 @@ libc = { workspace = true }
 rmcp = { workspace = true, features = ["client"] }
 # `ServiceExt::oneshot` drives the axum Router in-process.
 tower = { workspace = true, features = ["util"] }
-tempfile = { workspace = true }
 mockall = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
@@ -256,7 +257,6 @@ predicates = { workspace = true }
 assert_fs = { workspace = true }
 assert_cmd = { workspace = true }
 rand = { workspace = true }
-libc = { workspace = true }
 tokio-test = { workspace = true }
 reqwest = { workspace = true }
 wiremock = { workspace = true }

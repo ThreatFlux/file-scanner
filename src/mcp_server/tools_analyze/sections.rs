@@ -25,13 +25,14 @@ use crate::{
     hash::{calculate_all_hashes, Hashes},
     hexdump::{generate_hex_dump, HexDumpOptions},
     mcp_server::{
-        state::{mark_section, FileIdentity, SectionCache},
+        snapshot::Snapshot,
+        state::{mark_section, SectionCache},
         tools_formats::{detect_file_kind, format_overview},
     },
     metadata::FileMetadata,
-    signature::{verify_signature, verify_signature_with},
+    signature::verify_signature_at,
     strings::{scan_strings, StringScan},
-    taint_tracking::taint_report_for_path,
+    taint_tracking::taint_report_for_input,
     threat_detection::{analyze_threats, analyze_threats_enhanced},
     vulnerability_detection::analyze_vulnerabilities_with_arch,
 };
@@ -231,7 +232,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
     let key = match name {
         "metadata" => format!("metadata:{path}:{mtime_ns}"),
         "strings" => format!("strings:r3:min={}", options.min),
-        "entropy" => "entropy:r2".to_string(),
+        "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
@@ -268,7 +269,9 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
     let cacheable = name != "signatures" || !has_detached_signature(Path::new(path));
     Planned {
         name,
-        key,
+        // Entries from before snapshots could describe a different version
+        // of the public path, even if their digest key matches.
+        key: format!("{key}:snapshot1"),
         cacheable,
     }
 }
@@ -341,6 +344,7 @@ fn error(e: impl std::fmt::Display) -> Failure {
 /// What several sections of one file share while they are computed, so the
 /// symbol table or the string scan is built once per call.
 pub(super) struct Ctx<'a> {
+    input: &'a Snapshot,
     path: &'a Path,
     runtime: &'a tokio::runtime::Handle,
     options: Options,
@@ -352,24 +356,19 @@ pub(super) struct Ctx<'a> {
     entropy: Option<Result<Arc<EntropyAnalysis>, String>>,
     binary_info: Option<Result<Arc<BinaryInfo>, String>>,
     hashes: Option<Arc<Hashes>>,
-    /// The roots policy of the call this context was built in (none: the
-    /// command line or a test), for paths derived from `path`.
-    policy: Option<crate::mcp_server::paths::PathPolicy>,
+    policy: crate::mcp_server::paths::PathPolicy,
 }
 
 impl<'a> Ctx<'a> {
-    /// `policy` is the roots policy of the server call this context serves, or
-    /// `None` on purpose where there is no server (the command line, a test):
-    /// a detached signature link is then followed as the command-line scanner
-    /// does. A server path passes `Some(state.path_policy())`.
     pub(super) fn new(
-        path: &'a Path,
+        input: &'a Snapshot,
         runtime: &'a tokio::runtime::Handle,
         options: Options,
-        policy: Option<crate::mcp_server::paths::PathPolicy>,
+        policy: crate::mcp_server::paths::PathPolicy,
     ) -> Self {
         Self {
-            path,
+            input,
+            path: &input.data,
             runtime,
             options,
             scan: None,
@@ -481,12 +480,9 @@ impl<'a> Ctx<'a> {
     /// The signatures section: a detached signature file beside the path is
     /// read only when the roots policy of the call allows where it resolves.
     fn verify_signature(&self) -> anyhow::Result<crate::signature::SignatureInfo> {
-        match &self.policy {
-            Some(policy) => {
-                verify_signature_with(self.path, &|candidate| policy.side_file(candidate))
-            }
-            None => verify_signature(self.path),
-        }
+        verify_signature_at(self.path, &self.input.source, &|candidate| {
+            self.policy.side_file(candidate)
+        })
     }
 
     /// Compute section `name` in full.
@@ -520,6 +516,8 @@ impl<'a> Ctx<'a> {
                 self.runtime
                     .block_on(metadata.calculate_hashes())
                     .map_err(error)?;
+                metadata.apply_stat(&self.input.stat);
+                metadata.file_path = self.input.source.clone();
                 to_value(&metadata)
             }
             "hashes" => to_value(&*self.hashes()?),
@@ -573,7 +571,7 @@ impl<'a> Ctx<'a> {
                 bounded_disassembly(&result, self.coverage.as_ref())
             }
             "call_graph" => self.call_graph(),
-            "taint" => match taint_report_for_path(path) {
+            "taint" => match taint_report_for_input(path, &self.input.source) {
                 Ok(report) => to_value(&report),
                 // Source text only; the analyzer's own reason is the note.
                 Err(e) => Err(Failure::NotApplicable(format!("{e:#}"))),
@@ -1132,7 +1130,6 @@ pub(super) struct Engine<'a> {
     cache: &'a SectionCache,
     sha: &'a str,
     ctx: Ctx<'a>,
-    version: Option<FileIdentity>,
     /// Sections answered from the cache.
     pub cached: usize,
     /// Sections computed (and stored).
@@ -1147,17 +1144,11 @@ pub(super) struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    pub(super) fn new(
-        cache: &'a SectionCache,
-        sha: &'a str,
-        ctx: Ctx<'a>,
-        cache_enabled: bool,
-    ) -> Self {
+    pub(super) fn new(cache: &'a SectionCache, ctx: Ctx<'a>, cache_enabled: bool) -> Self {
         Self {
             cache_enabled,
             cache,
-            sha,
-            version: FileIdentity::stat(ctx.path),
+            sha: &ctx.input.sha256,
             ctx,
             cached: 0,
             computed: 0,
@@ -1175,13 +1166,7 @@ impl<'a> Engine<'a> {
     // Fail closed on disappearance or replacement, including when a cache
     // hit would otherwise make the analysis appear to have succeeded.
     fn verify_version(&self) -> Result<(), Failure> {
-        self.version
-            .as_ref()
-            .ok_or_else(|| {
-                Failure::Error("Cannot establish file identity. Retry with a stable copy.".into())
-            })?
-            .verify(self.ctx.path)
-            .map_err(Failure::Error)
+        self.ctx.input.verify_source().map_err(Failure::Error)
     }
 
     /// The section: from the cache when this unchanged file has it, otherwise

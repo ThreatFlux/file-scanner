@@ -486,26 +486,27 @@ const MAX_OFFSETS_TRACKED: usize = 10;
 /// scan and count limits) is tracked without an offset, and `string_details`
 /// says so for that file. Returns the tracker's error for values outside its
 /// bounds, as `track_strings_from_results` does.
-pub(crate) fn track_analyzed_strings(
+pub(super) fn track_analyzed_strings(
     cache: &super::state::SectionCache,
     tracker: &StringTracker,
-    resolved: Option<&Path>,
+    input: Option<&super::snapshot::Snapshot>,
     raw_path: &str,
     sha256: &str,
     strings: &[String],
 ) -> anyhow::Result<()> {
-    let display = resolved.map_or_else(
+    let input = input.filter(|snapshot| snapshot.sha256 == sha256);
+    let display = input.map_or_else(
         || raw_path.to_string(),
-        |p| p.to_string_lossy().into_owned(),
+        |snapshot| snapshot.source.to_string_lossy().into_owned(),
     );
     let mut leftover: Option<Vec<String>> = None;
-    if let Some(path) = resolved {
-        let key = format!("strings_index:min={DEFAULT_MIN_LEN}");
+    if let Some(snapshot) = input {
+        let key = format!("strings_index:r2:min={DEFAULT_MIN_LEN}");
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
                     hit
-                } else if let Ok(built) = build_string_index(path, DEFAULT_MIN_LEN) {
+                } else if let Ok(built) = build_string_index(&snapshot.data, DEFAULT_MIN_LEN) {
                     let built = Arc::new(built);
                     cache.put(sha256, &key, &built);
                     built
@@ -875,8 +876,7 @@ impl FileScannerMcp {
             ));
         }
         let path = self.state.resolve_path(raw, "File", Expect::File)?;
-        let sha256 = self.state.file_sha256(&path).await?;
-        let key = format!("strings_index:min={min_len}");
+        let key = format!("strings_index:r2:min={min_len}");
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);
@@ -888,11 +888,13 @@ impl FileScannerMcp {
         let outcome = self
             .state
             .run_blocking("search_strings", move || -> Result<Value, String> {
+                let input = super::snapshot::Snapshot::capture(path)?;
+                let sha256 = input.sha256.clone();
                 let cache = state.section_cache();
                 let (index, cache_state) = if let Some(hit) = cache.get(&sha256, &key) {
                     (hit, "hit")
                 } else {
-                    let built = Arc::new(build_string_index(&path, min_len)?);
+                    let built = Arc::new(build_string_index(&input.data, min_len)?);
                     let put = cache.put(&sha256, &key, &built);
                     let state_text = if put.kept { "miss" } else { "miss_not_cached" };
                     (built, state_text)
@@ -938,7 +940,7 @@ impl FileScannerMcp {
                                         entry_accepted(&entry, Some(wanted), None, false))
                             })
                     };
-                    let scan = crate::strings::scan_strings_limited(&path, min_len, &crate::strings::ScanLimits {
+                    let scan = crate::strings::scan_strings_limited(&input.data, min_len, &crate::strings::ScanLimits {
                         only: Some(&accept), ..Default::default()
                     }).map_err(|e| format!("Could not rescan strings: {e}"))?;
                     if scan.input_truncated || scan.kept >= crate::strings::KEEP_PLAIN.min(crate::strings::KEEP_CATEGORIZED) {
@@ -1149,6 +1151,7 @@ impl FileScannerMcp {
                         }]);
                     }
                 }
+                input.verify_source()?;
                 Ok(out)
             })
             .await;

@@ -41,6 +41,7 @@ use super::{
         DEFAULT_LIMIT,
     },
     paths::Expect,
+    snapshot::Snapshot,
     state::mark_section,
     FileScannerMcp,
 };
@@ -53,7 +54,7 @@ use crate::{
     disassembly::{disassemble_binary, DisassemblyResult},
     entropy_analysis::{analyze_entropy, EntropyAnalysis},
     function_analysis::{analyze_symbols, SymbolTable},
-    hash::{calculate_all_hashes, calculate_sha256_only, Hashes},
+    hash::{calculate_all_hashes, Hashes},
     hexdump::{format_hex_dump_text, generate_hex_dump, HexDumpOptions},
     metadata::FileMetadata,
     signature::verify_signature_with,
@@ -357,22 +358,23 @@ fn mtime_ns_of(meta: &std::fs::Metadata) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Resolve and hash the file of a call. `Err` is a finished tool error.
+/// Resolve the admitted file once. Every section, even a targeted rescan,
+/// reads the private copy whose bytes produced the cache key.
 async fn identify(
     server: &FileScannerMcp,
     raw_path: &str,
     expect: Expect,
-) -> Result<(PathBuf, String, u64, u128), Box<CallToolResult>> {
+) -> Result<Snapshot, Box<CallToolResult>> {
     let path = server
         .state
         .resolve_path(raw_path, "File", expect)
         .map_err(|m| Box::new(tool_error(m)))?;
-    let sha256 = calculate_sha256_only(&path)
+    server
+        .state
+        .run_blocking("capture input", move || Snapshot::capture(path))
         .await
-        .map_err(|error| Box::new(tool_error(format!("Cannot read {raw_path}: {error:#}"))))?;
-    let meta = std::fs::metadata(&path)
-        .map_err(|error| Box::new(tool_error(format!("Cannot read {raw_path}: {error}"))))?;
-    Ok((path, sha256, meta.len(), mtime_ns_of(&meta)))
+        .and_then(|result| result)
+        .map_err(|m| Box::new(tool_error(m)))
 }
 
 impl FileScannerMcp {
@@ -489,22 +491,24 @@ impl FileScannerMcp {
                 ));
             }
         }
-        // Capture the same version across hashing, analysis and recording.
-        let Some(original) = super::state::FileIdentity::stat(&path) else {
-            return tool_error("Cannot identify the file. Retry with a stable copy.");
+        let input = match identify(self, &raw_path, Expect::File).await {
+            Ok(input) => input,
+            Err(error) => return *error,
         };
-        let (path, sha256, file_size, mtime_ns) =
-            match identify(self, &raw_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let stat = input.stat.clone();
+        let sha256 = input.sha256.clone();
+        let file_size = stat.len();
+        let mtime_ns = mtime_ns_of(&stat);
         let options = Options {
             min: request
                 .min_string_length
                 .unwrap_or(sections::DEFAULT_MIN_STRING),
             hex_size,
             hex_offset: absolute_offset(request.hex_dump_offset.unwrap_or(0), file_size),
-            arch: sections::resolve_arch(&path, sections::arch_option(request.arch.as_deref())),
+            arch: sections::resolve_arch(
+                &input.data,
+                sections::arch_option(request.arch.as_deref()),
+            ),
         };
         if names.contains(&"hex_dump") && file_size > 0 && options.hex_offset >= file_size {
             return tool_error(format!(
@@ -525,22 +529,21 @@ impl FileScannerMcp {
         .collect();
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let file_path = input.source.to_string_lossy().into_owned();
         let sha = sha256.clone();
         let outcome = self
             .state
             .run_blocking("analyze_file", move || {
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
-                let mut engine =
-                    Engine::new(state.section_cache(), &sha, ctx, state.cache_enabled());
-                original.verify(&path)?;
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
+                let mut engine = Engine::new(state.section_cache(), ctx, state.cache_enabled());
+                input.verify_source()?;
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let mut tracker_source: Option<Arc<Value>> = None;
                 let mut value;
                 if names.is_empty() || request.profile.is_some() {
                     let overview = sections::overview(
                         &mut engine,
-                        &path,
+                        &input.data,
                         &file_path,
                         file_size,
                         &sha,
@@ -689,25 +692,24 @@ impl FileScannerMcp {
                     )
                     .into();
                 }
-                original.verify(&path)?;
-                if value.get("trust").is_some() || request.expected_sha256.is_some() {
-                    // Recheck bytes for provenance even on a coarse filesystem.
-                    let final_sha = runtime
-                        .block_on(calculate_sha256_only(&path))
-                        .map_err(|error| format!("Could not recheck file digest: {error}"))?;
-                    original.verify(&path)?;
-                    if final_sha != sha {
-                        return Err(
-                            "The file changed during analysis. Retry with a stable copy.".into(),
-                        );
+                input.verify_source()?;
+                if let Some(section) = tracker_source {
+                    if let Err(error) = super::tools_services::track_analyzed_strings(
+                        state.section_cache(),
+                        &state.string_tracker(),
+                        Some(&input),
+                        &file_path,
+                        &sha,
+                        &sections::tracker_strings(&section),
+                    ) {
+                        eprintln!("String indexing skipped values outside tracker bounds: {error}");
                     }
                 }
-                let strings = tracker_source.as_deref().map(sections::tracker_strings);
                 let entry = value.clone();
-                Ok((render(value, budget), entry, strings))
+                Ok((render(value, budget), entry))
             })
             .await;
-        let (text, entry, strings) = match outcome {
+        let (text, entry) = match outcome {
             Err(crash) => return tool_error(crash),
             Ok(Err(message)) => return tool_error(message),
             Ok(Ok(done)) => done,
@@ -716,10 +718,10 @@ impl FileScannerMcp {
             .record_analyze_file(
                 &raw_args,
                 &raw_path,
-                strings,
+                None,
                 entry,
                 &sha256,
-                (file_size, None),
+                (file_size, Some(&stat)),
                 started,
             )
             .await;
@@ -772,27 +774,37 @@ impl FileScannerMcp {
                 ));
             }
         }
-        let (path, sha256, _size, mtime_ns) =
-            match identify(self, &request.file_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let input = match identify(self, &request.file_path, Expect::File).await {
+            Ok(input) => input,
+            Err(error) => return *error,
+        };
+        if request
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&input.sha256))
+        {
+            return tool_error("The file does not match expected_sha256. Run analyze_file again before querying its evidence.");
+        }
+        let mtime_ns = mtime_ns_of(&input.stat);
         let options = Options {
             min: request
                 .min_string_length
                 .unwrap_or(sections::DEFAULT_MIN_STRING),
-            arch: sections::resolve_arch(&path, sections::arch_option(request.arch.as_deref())),
+            arch: sections::resolve_arch(
+                &input.data,
+                sections::arch_option(request.arch.as_deref()),
+            ),
             ..Options::default()
         };
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let file_path = input.source.to_string_lossy().into_owned();
         let outcome = self
             .state
             .run_blocking("query_analysis", move || {
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
                 let mut engine =
-                    Engine::new(state.section_cache(), &sha256, ctx, state.cache_enabled());
+                    Engine::new(state.section_cache(), ctx, state.cache_enabled());
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let planned = sections::plan(name, &options, &file_path, mtime_ns);
                 let section = engine.load(&planned).map_err(|failure| match failure {
@@ -829,7 +841,7 @@ impl FileScannerMcp {
                         only: Some(&accept),
                         ..Default::default()
                     };
-                    let scan = crate::strings::scan_strings_limited(&path, options.min, &limits)
+                    let scan = crate::strings::scan_strings_limited(&input.data, options.min, &limits)
                         .map_err(|e| format!("{e:#}"))?;
                     let value = serde_json::to_value(&scan).map_err(|e| e.to_string())?;
                     section = Arc::new(value);
@@ -924,6 +936,8 @@ impl FileScannerMcp {
                         }]);
                     }
                     value["file_path"] = file_path.clone().into();
+                    input.verify_source()?;
+                    value["sha256"] = input.sha256.clone().into();
                     value["cache"] = cache_state.into();
                     if let Some(note) = &cache_note {
                         value["cache_note"] = note.clone().into();
@@ -984,6 +998,12 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn review_retire_old_entropy_classification() {
+        let key = super::sections::plan("entropy", &super::Options::default(), "sample", 0).key;
+        assert_ne!(key, "entropy:r2");
+    }
+
+    #[tokio::test]
     async fn review_replaced_file_cannot_populate_the_original_digest_cache() {
         use super::{sections, Ctx, Engine, Options};
         use crate::mcp_server::state::SectionCache;
@@ -995,8 +1015,9 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         let options = Options::default();
         let planned = sections::plan("strings", &options, "input", 0);
-        let ctx = Ctx::new(&path, &runtime, options, None);
-        let mut engine = Engine::new(&cache, &sha, ctx, true);
+        let input = super::Snapshot::capture(path.clone()).unwrap();
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, true);
         let replacement = dir.path().join("replacement");
         std::fs::write(&replacement, "other version").unwrap();
         std::fs::rename(&replacement, &path).unwrap();
@@ -1297,6 +1318,10 @@ pub struct AnalyzeFileArgs {
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryAnalysisRequest {
+    #[schemars(
+        description = "Require the SHA-256 from analyze_file so that paging and evidence refer to the same bytes"
+    )]
+    pub expected_sha256: Option<String>,
     #[schemars(description = "Absolute path of the file (a leading ~/ is expanded)")]
     pub file_path: String,
     #[schemars(

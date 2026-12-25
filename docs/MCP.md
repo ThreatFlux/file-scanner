@@ -464,7 +464,13 @@ still names `int64` and `double` for some route fields.)
 
 ### analyze_file
 
-Start here. Triage overview of a file or directory.
+Start here for a triage overview of a file or directory.
+
+For a single file, `analyze_file`, `query_analysis`, `disassemble`, `compare_files` and file-scoped
+`search_strings` hash the bytes as they make a private temporary copy. Readers and rescans use that copy.
+Allow space in the server's temporary directory for the files being analyzed concurrently, including
+both inputs to a comparison. The server removes each copy after the request. A detected change to the
+source can require a retry. The isolated metadata worker continues to use its admitted file descriptor.
 
 | Argument | Notes |
 | --- | --- |
@@ -621,10 +627,13 @@ and for it the `arch` check does not apply; `disassemble` still lists its functi
 ### query_analysis
 
 Page and filter the lists inside one section of a file. Runs the section if it is not cached.
+Each page includes the file's `sha256`. Evidence links from a profile supply that digest automatically.
+Pass it again when paging to keep all results tied to one version.
 
 | Argument | Notes |
 | --- | --- |
 | `file_path`*, `section`* | One of the sections above except `hashes`, `metadata`, `hex_dump`, `signatures`. |
+| `expected_sha256` | Optional SHA-256 from the original analysis. The query fails if the file has changed. |
 | `list` | List inside the section; default is its main list. The answer names `available_lists`. |
 | `filter` | Case-insensitive substring; with `regex: true`, a regular expression. On `threats` and `enhanced_threats` rows it also searches the metadata values. |
 | `category` | Strings: `URL`, `IP Address`, ... Vulnerabilities: category or severity. Threats: `metadata.category`. |
@@ -914,11 +923,8 @@ files you have not touched are not searched. `next_steps` are `{tool, arguments,
 the first string and, in session scope, the same search on one file. With `--allow-root` the session search lists
 only strings of files inside a root.
 
-A file is known to the index by its SHA-256. The remembered hash of a path is reused only while the file is the same
-file: on Unix its length, modification time, change time, device and inode must all match, so a file rewritten in
-place with the same length and its modification time put back is hashed again, and so is a file after `chmod`, `chown`
-or a new hard link (an unchanged file is still answered from the remembered hash). On Windows the check uses length,
-write time and creation time, so a same-length rewrite with the write time set back is not detected there.
+The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
+including searches that reuse an existing index or rescan to match a particular encoding.
 
 Indexing stops at 200,000 strings, 32 MiB of text or 256 MiB of input. Targeted searches of a truncated
 index on files up to 256 MiB, and searches with an encoding filter, rescan with the full string scanner
