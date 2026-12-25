@@ -3213,32 +3213,26 @@ mod tests {
             .all(|n| n.starts_with("built on a partial control-flow analysis. Limit:")));
     }
 
-    #[test]
-    fn review_parser_cache_uses_the_captured_name_not_the_replay_alias() {
+    fn capture_parser_input(path: &Path) -> Snapshot {
         use crate::mcp_server::snapshot::Admission;
 
-        let dir = tempfile::tempdir().unwrap();
-        let capture = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::copy(
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/test_programs/c_advanced_binary"
-                ),
-                &path,
-            )
-            .unwrap();
-            Snapshot::capture(Admission::new(&Default::default(), path.to_str().unwrap()).unwrap())
-                .unwrap()
-        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_programs/c_advanced_binary");
+        std::fs::copy(fixture, path).unwrap();
+        let admitted = Admission::new(&Default::default(), path.to_str().unwrap()).unwrap();
+        Snapshot::capture(admitted).unwrap()
+    }
+
+    #[test]
+    fn review_parser_cache_uses_the_captured_name_not_the_replay_alias() {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let raw = std::ffi::OsStr::from_bytes(b"input-\xff.JAR");
             assert_eq!(name_class(Path::new(raw)), "java-archive");
         }
-        let native = capture("native.py");
-        let archive = capture("real.jar");
+        let dir = tempfile::tempdir().unwrap();
+        let native = capture_parser_input(&dir.path().join("native.py"));
+        let archive = capture_parser_input(&dir.path().join("real.jar"));
         assert_eq!(native.sha256, archive.sha256);
         let cache = SectionCache::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
