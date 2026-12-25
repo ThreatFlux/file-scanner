@@ -2909,6 +2909,39 @@ async fn ranked_evidence_only_suggests_literal_ascii_rule_strings() {
 }
 
 #[tokio::test]
+async fn review_round_compound_secrets_remain_in_raw_evidence_only() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let rows = [
+        "secret_key=fixture-value",
+        "AWS_SECRET_ACCESS_KEY=fixture-value",
+        "API_KEY_ID=fixture-value",
+        r#"{"secret_key": "https://private.test/hidden"}"#,
+        r#"'API_KEY_ID' = 'curl --private'"#,
+        "API_KEY_ID",
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path":path});
+    let (overview, _) = h.ok("analyze_file", args.clone()).await;
+    let (digest, _) = h.ok("llm_analyze_file", args).await;
+    for value in ["private", "fixture-value"] {
+        assert!(!overview["interesting_strings"].to_string().contains(value));
+        assert!(!digest["key_strings"].to_string().contains(value));
+    }
+    assert_eq!(digest["key_strings"], json!(["API_KEY_ID"]));
+    let (raw, _) = h
+        .ok(
+            "query_analysis",
+            json!({"file_path":path,"section":"strings","list":"strings"}),
+        )
+        .await;
+    for (i, expected) in rows.iter().enumerate() {
+        assert_eq!(raw["items"][i]["value"], *expected);
+    }
+}
+
+#[tokio::test]
 async fn review_safeguard_quoted_keys_hide_values_but_keep_raw_rows() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("sample");

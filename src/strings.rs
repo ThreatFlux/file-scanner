@@ -446,15 +446,15 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         (r"(?i)https?://[^\s]+", "URL"),
         (r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "Email"),
         (
-            r#"(?i)(?:password|passwd|pwd)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            r#"(?i)(?:password|passwd|pwd)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
             "Password",
         ),
         (
-            r#"(?i)(?:api[_-]?key|apikey)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            r#"(?i)(?:api[_-]?key|apikey)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
             "API Key",
         ),
         (
-            r#"(?i)(?:secret|token)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            r#"(?i)(?:secret|token)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
             "Secret/Token",
         ),
         (r"[A-Z]{2,}_[A-Z_]{3,}", "Environment Variable"),
@@ -553,6 +553,35 @@ mod tests {
         let mut file = fs::File::create(&file_path)?;
         file.write_all(content)?;
         Ok((temp_dir, file_path))
+    }
+
+    #[test]
+    fn review_round_compound_credentials_share_categories_and_redaction() {
+        for (name, label) in [
+            ("AWS_SECRET_ACCESS_KEY", "Secret/Token"),
+            ("secret_key", "Secret/Token"),
+            ("API_KEY_ID", "API Key"),
+            ("db.password.value", "Password"),
+            ("secretAccessKey", "Secret/Token"),
+            ("auth-token-id", "Secret/Token"),
+        ] {
+            assert!(!contains_credentials(name), "{name}");
+            for text in [
+                format!("{name}=fixture-value"),
+                format!(r#""{name}": "fixture-value""#),
+            ] {
+                assert_eq!(credential_assignment(&text), Some(label), "{text}");
+                assert_eq!(category_of(&text), Some(label), "{text}");
+            }
+        }
+        for ordinary in [
+            "tokenizer=demo",
+            "secretary=word",
+            "password prompt",
+            "API_KEY_ID",
+        ] {
+            assert!(!contains_credentials(ordinary), "{ordinary}");
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     r"|(?P<ipv4>(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b|\[(?P<ipv6>[a-fA-F0-9:.]{2,45})\])",
     r"(?::(?P<port>[0-9]{1,5}))?(?P<path>/[A-Za-z0-9_./@~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
-    r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET))",
+    r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET)(?:_[A-Z0-9]{1,24}){0,3})",
     r"|(?P<command>(?:^|\$ )(?:[a-z][\w.-]{1,19} [a-z][a-z-]{1,20} (?:[a-z-][\w-]*|--[\w-]+))(?: --[\w-]+)?)",
     r"|(?P<shell>(?i:(?:\b(?:powershell(?:\.exe)?|cmd\.exe|curl|wget|ssh|sudo)|/bin/(?:ba)?sh)\s+[-/][-\w./]{1,60}))",
 )).expect("fixed highlight patterns")

@@ -86,6 +86,7 @@ safe. Choose a different `--name` for a parallel installation. A matching entry 
 
 With `--replace` the installer checks both `codex mcp get --json` and the saved entry in
 `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`) before and after replacement.
+A relative `CODEX_HOME` is interpreted from the checkout root for both the saved file and the Codex CLI.
 For this option use Python 3.11+ or install `tomli` on Python 3.9 or 3.10. Settings such as `required`
 can be absent from both CLI views. Any saved key beyond `command`, `args` and optional `enabled = true`
 prevents replacement. The installer accepts an enabled direct stdio scanner using this binary or a verified
@@ -707,7 +708,8 @@ A DNS root dot before a port or path is retained.
 Long paths may be shortened. An endpoint is omitted if the full host and port do not fit.
 Highlights and LLM key strings omit printable runs containing URL user information, such as a username
 before the host. The rule generator needs literal bytes, so it cannot substitute a rewritten URL.
-Use raw rows only when needed, since they may contain credentials.
+The same filter covers quoted and compound assignments such as `secret_key` and `API_KEY_ID`.
+Unassigned variable names remain available. Use raw rows only when needed, since they may contain credentials.
 
 ```json
 {"name":"query_analysis","arguments":{"file_path":"/samples/app","section":"strings","list":"highlights","limit":10}}

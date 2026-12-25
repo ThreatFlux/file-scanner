@@ -30,9 +30,21 @@ class Installer(unittest.TestCase):
 
     def save_entry(self, entry, extra=""):
         transport = entry["transport"]
-        text = ("[mcp_servers.scanner]\ncommand=" + json.dumps(transport["command"])
-                + "\nargs=" + json.dumps(transport["args"]) + "\n" + extra)
+        text = ("[mcp_servers.scanner]\ncommand=" + json.dumps(transport["command"], ensure_ascii=False)
+                + "\nargs=" + json.dumps(transport["args"], ensure_ascii=False) + "\n" + extra)
         (self.root / "config.toml").write_text(text, encoding="utf-8")
+
+    def test_relative_and_absolute_codex_home_match_saved_unicode_entry(self):
+        command = str(self.root / "🧪" / "file-scanner")
+        entry = dict(transport=dict(command=command, args=["mcp-stdio", "--allow-file", command]))
+        self.save_entry(entry)
+        for home in (self.root.name, str(self.root)):
+            with self.subTest(home=home), patch.dict(os.environ, CODEX_HOME=home), \
+                    patch.dict(INSTALL["saved_entry"].__globals__, ROOT=self.root.parent), \
+                    patch("shutil.which", return_value=str(self.path)):
+                options = INSTALL["tool_options"]("codex", True)
+                self.assertEqual(options["env"]["CODEX_HOME"], str(self.root))
+                self.assertEqual(INSTALL["saved_entry"]("scanner"), entry["transport"])
 
     def test_scope_and_idempotent_publication(self):
         self.assertEqual(INSTALL["scopes"]([], [self.path]),

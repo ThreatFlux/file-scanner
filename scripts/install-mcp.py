@@ -228,13 +228,22 @@ def verify(binary, args):
             raise RuntimeError("Single-file boundary failed")
 
 
+def codex_home():
+    """Codex runs in ROOT even if the installer was launched from elsewhere."""
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    return path if path.is_absolute() else ROOT / path
+
+
 def tool_options(name, capture):
     # Pin resolution to the absolute location chosen by the operator's PATH.
     # Preserve the executable name so rustup's toolchain proxies work.
     exe = shutil.which(name)
     if not exe or not Path(exe).is_absolute():
         raise ValueError(f"Missing absolute path to {name}")
-    return {"executable": exe, "cwd": ROOT, "stdout": asyncio.subprocess.PIPE if capture else None}
+    options = {"executable": exe, "cwd": ROOT, "stdout": asyncio.subprocess.PIPE if capture else None}
+    if name == "codex":
+        options["env"] = dict(os.environ, CODEX_HOME=str(codex_home()))
+    return options
 
 
 async def start_tool(program, args, capture):
@@ -349,9 +358,8 @@ def saved_entry(name):
             import tomli as tomllib
     except ImportError as error:
         raise RuntimeError("Checking replacement settings requires Python 3.11+ or tomli.") from error
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
-        with (home / "config.toml").open("rb") as config:
+        with (codex_home() / "config.toml").open("rb") as config:
             return tomllib.load(config).get("mcp_servers", {}).get(name)
     except FileNotFoundError:
         return None

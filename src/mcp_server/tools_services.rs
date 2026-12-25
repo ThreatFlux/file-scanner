@@ -512,7 +512,7 @@ pub(super) fn track_analyzed_strings(
     let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
     if let Some(snapshot) = input {
-        let key = format!("strings_index:r4:min={DEFAULT_MIN_LEN}");
+        let key = format!("strings_index:r5:min={DEFAULT_MIN_LEN}");
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
@@ -746,6 +746,30 @@ fn search_session_blocking(
     Ok(out)
 }
 
+fn publish_search_index(
+    input: &super::snapshot::Snapshot,
+    tracker: &StringTracker,
+    index: &Value,
+    key: &str,
+) -> Result<usize, String> {
+    // Publish only the complete content index, never a filtered subset. A
+    // rejected search must not leave rows in session searches or string_details.
+    input.verify_source()?;
+    let rows = index["strings"].as_array().map_or(&[][..], Vec::as_slice);
+    let report = tracker.track_strings_at(
+        || {
+            rows.iter()
+                .filter_map(|row| Some((row[2].as_str()?.to_string(), row[0].as_u64()? as usize)))
+                .collect()
+        },
+        &input.display,
+        &input.sha256,
+        "search_strings",
+        key,
+    );
+    Ok(report.skipped)
+}
+
 impl FileScannerMcp {
     /// The `search_strings` tool body.
     pub(crate) async fn run_search_strings(&self, args: JsonObject) -> CallToolResult {
@@ -865,7 +889,7 @@ impl FileScannerMcp {
             ));
         }
         let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
-        let key = format!("strings_index:r4:min={min_len}");
+        let key = format!("strings_index:r5:min={min_len}");
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);
@@ -890,23 +914,7 @@ impl FileScannerMcp {
                 };
                 let strings = index["strings"].as_array().map_or(&[][..], Vec::as_slice);
 
-                // Index the strings (once per file and length) so session
-                // searches and string_details find them, offsets included.
                 let tracker = state.string_tracker();
-                let report = tracker.track_strings_at(
-                    || {
-                        strings
-                            .iter()
-                            .filter_map(|s| {
-                                Some((s[2].as_str()?.to_string(), s[0].as_u64()? as usize))
-                            })
-                            .collect()
-                    },
-                    &display_path,
-                    &sha256,
-                    "search_strings",
-                    &key,
-                );
 
                 // A cut index can miss a build record near EOF or a substring
                 // in a long printable run. Re-scan before applying the keep cap.
@@ -1052,7 +1060,6 @@ impl FileScannerMcp {
                     "total": total,
                     "returned": returned,
                     "offset": paging.offset.unwrap_or(0),
-                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 });
                 if start + returned < total {
                     out["next_offset"] = (start + returned).into();
@@ -1082,24 +1089,6 @@ impl FileScannerMcp {
                     out["classification_note"] = format!(
                         "Category, entropy and suspicion filters inspected the first \
                          {MAX_CLASSIFIED} distinct matches only; add `query` or `regex` to narrow."
-                    )
-                    .into();
-                }
-                if report.skipped > 0 {
-                    // Only say the search covered the whole file when it did.
-                    let whole_file = index["index_truncated"] != true
-                        && index["values_cut"].as_u64().unwrap_or(0) == 0
-                        && index["scanned_bytes"].as_u64() >= index["file_size"].as_u64();
-                    out["tracker_note"] = format!(
-                        "{} strings of this file are not in the session index (too long, or the \
-                         tracker is full: cache_clear with scope \"strings\" frees it); \
-                         session searches and string_details will not find them.{}",
-                        report.skipped,
-                        if whole_file {
-                            " This search of the file is complete."
-                        } else {
-                            ""
-                        }
                     )
                     .into();
                 }
@@ -1147,7 +1136,26 @@ impl FileScannerMcp {
                         }]);
                     }
                 }
-                input.verify_source()?;
+                let skipped = publish_search_index(&input, &tracker, &index, &key)?;
+                out["elapsed_ms"] = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).into();
+                if skipped > 0 {
+                    // Only say the search covered the whole file when it did.
+                    let whole_file = index["index_truncated"] != true
+                        && index["values_cut"].as_u64().unwrap_or(0) == 0
+                        && index["scanned_bytes"].as_u64() >= index["file_size"].as_u64();
+                    out["tracker_note"] = format!(
+                        "{} strings of this file are not in the session index (too long, or the \
+                         tracker is full: cache_clear with scope \"strings\" frees it); \
+                         session searches and string_details will not find them.{}",
+                        skipped,
+                        if whole_file {
+                            " This search of the file is complete."
+                        } else {
+                            ""
+                        }
+                    )
+                    .into();
+                }
                 Ok(out)
             })
             .await;
@@ -1595,6 +1603,21 @@ mod tests {
     use crate::mcp_server::state::{ServerState, StateConfig};
     use rmcp::{model::CallToolRequestParams, ServiceExt};
     use std::io::Write;
+
+    #[test]
+    fn review_round_rejected_search_does_not_publish_session_evidence() {
+        use crate::mcp_server::snapshot::{Admission, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let tracker = StringTracker::new();
+        std::fs::write(&path, b"original string").unwrap();
+        let grant = Admission::new(&Default::default(), path.to_str().unwrap()).unwrap();
+        let input = Snapshot::capture(grant).unwrap();
+        let index = build_string_index(&input.data, 4).unwrap();
+        std::fs::write(&path, b"changed and longer").unwrap();
+        assert!(publish_search_index(&input, &tracker, &index, "test").is_err());
+        assert!(tracker.get_string_details("original string").is_none());
+    }
 
     /// A server over its own state and cache directory, and a connected client.
     async fn connect(

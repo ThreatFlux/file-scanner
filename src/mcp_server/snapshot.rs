@@ -297,8 +297,16 @@ mod tests {
         let file = root.join("known");
         std::fs::write(&file, b"fixture").unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let listing = std::fs::read_dir(&root);
         let opened = open_canonical(&file);
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(denied) = listing else {
+            eprintln!(
+                "SKIPPED search-only check: this account can bypass directory read permissions"
+            );
+            return;
+        };
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(opened.unwrap().metadata().unwrap().len(), 7);
     }
 
