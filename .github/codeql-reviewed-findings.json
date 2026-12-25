@@ -1,7 +1,7 @@
 {
   "analysis_provenance": "The YARA-X 1.24.0 exact matches come from native CodeQL analysis 2223686152. The analyzed PR merge and signed PR head have the same Git tree. The YARA-X 1.21 native record, 1.23 native baseline and simulated 1.23 fixtures retain their separate provenance. Four first-party results remain in the CodeQL upload.",
   "call_path_sha256": {
-    "vendor/yara-x-1.25.0/Cargo.toml": "d96ddf82bcffbe1a98033982a734e34b9e1f640d8374fde0f08238767a6bdfa3",
+    "vendor/yara-x-1.25.0/Cargo.toml": "d4b1f351f437d65f88715dad88e446cd8666c7447baa3c224b060533cd48c937",
     "vendor/yara-x-1.25.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
     "vendor/yara-x-1.25.0/src/modules/elf/tlsh/helper.rs": "8e826b7186bc2e1a343daf3367c3e1efde232929e47e43e7fa341e871ace44de",
     "vendor/yara-x-1.25.0/src/modules/elf/tlsh/mod.rs": "48af14021135472667de5d7ec95f3411afc72acabb71be8fc86757bf4519691f",
@@ -15,7 +15,7 @@
     "vendor/yara-x-1.25.0/src/modules/utils/crypto.rs": "40153e9922fd5f9887bbd208497b5ba9681684fc2b148ca43d3e192d1431391b"
   },
   "dependency_versions": {
-    "wasmtime": "50.0.4",
+    "wasmtime": "50.0.5",
     "yara-x": "1.25.0"
   },
   "policy": "Only the nine exact YARA-X 1.25.0 matches from native CodeQL analysis 47761353074 may be annotated. Historical tuples stay inactive. Every unmatched result remains uploaded. Raw SARIF and annotated evidence are preserved. Source, caller inventory, dependency, duplicate, or manifest guard failures retain unfiltered raw output and fail the job.",

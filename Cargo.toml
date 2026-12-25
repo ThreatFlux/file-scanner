@@ -75,10 +75,11 @@ petgraph = "0.8.3"
 # update could silently bypass the reviewed Wasmtime and RSA requirements.
 yara-x = "=1.25.0"
 
-# Not used by src/ since the repository-integrity module was removed. Kept because it
-# is what links the reviewed, patched libz-sys (scripts/check-native-zlib.py); remove
-# both together.
-git2 = "0.21.0"
+# Links the reviewed, patched native zlib (vendor/libz-sys-1.1.33, guarded by
+# scripts/check-native-zlib.py). Declared directly rather than through git2, which
+# src/ no longer uses, so downstream crates on another git2 release don't hit a
+# `links = "git2"` conflict.
+libz-sys = { version = "1.1.33", default-features = false, features = ["libc"] }
 # HTTP client (tests only)
 reqwest = { version = "0.13.5", features = ["json", "blocking"] }
 
@@ -221,7 +222,7 @@ yara-x = { workspace = true }
 walkdir = { workspace = true }
 
 # Links the reviewed native zlib; see the workspace entry.
-git2 = { workspace = true }
+libz-sys = { workspace = true }
 
 # Archive analysis
 cfb = { workspace = true }
