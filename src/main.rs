@@ -194,6 +194,9 @@ struct ScopeArgs {
     /// Turn result caching off: nothing is stored or served from a cache
     #[arg(long = "no-cache")]
     no_cache: bool,
+    /// Require a dedicated, empty and writable FILE_SCANNER_SNAPSHOT_DIR before startup.
+    #[arg(long)]
+    require_empty_snapshot_dir: bool,
     /// Where analyses run. `none` (the default): inside the server process.
     /// `bwrap` (Linux): the metadata section of analyze_file runs in a
     /// bubblewrap sandbox and every other analysis is refused; the server does
@@ -348,11 +351,42 @@ async fn configure_isolation(
     Ok(())
 }
 
+/// A Kubernetes emptyDir can outlive a container. Refuse stale storage
+/// before opening a listener, without reading or removing any old copies.
+fn check_startup_dir(configured: Option<&std::ffi::OsStr>) -> Result<()> {
+    use std::io::Write;
+    let path = std::path::Path::new(configured.ok_or_else(|| {
+        anyhow::anyhow!("--require-empty-snapshot-dir needs FILE_SCANNER_SNAPSHOT_DIR")
+    })?);
+    anyhow::ensure!(
+        path.is_absolute() && path.symlink_metadata()?.is_dir(),
+        "FILE_SCANNER_SNAPSHOT_DIR must be an absolute directory"
+    );
+    anyhow::ensure!(
+        path.read_dir()?.next().transpose()?.is_none(),
+        "FILE_SCANNER_SNAPSHOT_DIR is not empty. Check for active users or abandoned copies before restarting."
+    );
+    // Probe the same operations as capture. This tests writability, not
+    // whether the filesystem will have space for a particular input.
+    let probe = tempfile::Builder::new()
+        .prefix("file-scanner-startup-")
+        .tempdir_in(path)?;
+    let mut file = std::fs::File::create_new(probe.path().join("probe"))?;
+    file.write_all(b"1")?;
+    file.sync_all()?;
+    drop(file);
+    probe.close()?;
+    Ok(())
+}
+
 /// Explicit command-line grants take precedence over the environment.
 /// `--isolation bwrap` verifies and probes the sandbox first; a failure is a
 /// typed error before any transport starts, never a fall back to `none`.
 async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
     let expected = scope.registered_scope()?;
+    if scope.require_empty_snapshot_dir {
+        check_startup_dir(std::env::var_os("FILE_SCANNER_SNAPSHOT_DIR").as_deref())?;
+    }
     let mut config = mcp_server::StateConfig::from_env();
     if !scope.allow_root.is_empty() || !scope.allow_file.is_empty() {
         config.allow_roots = scope.allow_root;
@@ -872,6 +906,24 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_preflight_leaves_abandoned_samples_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let configured = Some(path.as_os_str());
+        assert!(check_startup_dir(None).is_err());
+        assert!(check_startup_dir(Some(std::ffi::OsStr::new("."))).is_err());
+        check_startup_dir(configured).unwrap();
+        assert!(path.read_dir().unwrap().next().is_none());
+        let stale = path.join("file-scanner-snapshot-42-stale");
+        std::fs::create_dir(&stale).unwrap();
+        let sample = stale.join("copy");
+        std::fs::write(&sample, b"sample").unwrap();
+        let error = check_startup_dir(configured).unwrap_err();
+        assert!(error.to_string().contains("not empty"));
+        assert_eq!(std::fs::read(sample).unwrap(), b"sample");
+    }
 
     #[tokio::test]
     async fn registered_scope_refuses_separately_opened_sandbox_roots() {

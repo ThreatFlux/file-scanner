@@ -503,6 +503,10 @@ sensitive. Before restarting, stop all scanners using the dedicated directory, v
 only their abandoned `file-scanner-snapshot-<pid>-*` directories. The process counter covers live copies
 only. The scanner never deletes other processes' files at startup.
 
+For a dedicated volume, `--require-empty-snapshot-dir` refuses startup unless `FILE_SCANNER_SNAPSHOT_DIR`
+points to an empty writable directory. The check runs once before the transport starts. In Kubernetes,
+replace the Pod if a previous container left files on its volume. See the [deployment guide](../DEPLOYMENT_GUIDE.md).
+
 On macOS the private copy contains only the executable. If `codesign` needs the original app's
 `Info.plist` or sealed resources, the signature remains unverified. Check the complete app separately.
 
@@ -1748,6 +1752,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | --- | --- | --- |
 | `--allow-root <DIR>` | all | Directory the tools may read. Repeatable. |
 | `--allow-file <FILE>` | all | Grant an existing regular file without its siblings. Repeatable. |
+| `--require-empty-snapshot-dir` | all | Check the dedicated snapshot directory before starting the server. |
 | `--require-canonical-scope` | all | Reject redirected grants at startup. Incompatible with `bwrap`. |
 | `--release-catalog <FILE>` | all | Startup catalog for offline release digest matching. |
 | `--cache-dir <DIR>` | all | Cache directory (created with mode 0700). |
