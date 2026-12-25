@@ -230,7 +230,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .unwrap_or_default();
     let key = match name {
         "metadata" => format!("metadata:{path}:{mtime_ns}"),
-        "strings" => format!("strings:min={}", options.min),
+        "strings" => format!("strings:r2:min={}", options.min),
+        "entropy" => "entropy:r2".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
@@ -252,7 +253,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         "signatures" => "signatures:r2".to_string(),
         // The parser routes a file by the class of its name (a Java archive
         // or class name is read as one, whatever the bytes are).
-        "binary_info" => format!("binary_info{arch}:name={}", name_class(path)),
+        "binary_info" => format!("binary_info:r2{arch}:name={}", name_class(path)),
         // Everything built from the symbol table or the parsed binary.
         "symbols" | "control_flow" | "vulnerabilities" | "code_quality" | "disassembly"
         | "call_graph" => format!("{name}{arch}"),
@@ -1285,7 +1286,7 @@ macro_rules! specs {
 /// section is small enough that `analyze_file` returns it whole.
 pub(super) fn lists(section: &str) -> &'static [ListSpec] {
     match section {
-        "strings" => specs!("strings" => "/strings"),
+        "strings" => specs!("strings" => "/strings", "highlights" => "/highlights"),
         "binary_info" => specs!(
             "sections" => "/sections", "imports" => "/imports", "exports" => "/exports"
         ),
@@ -1315,9 +1316,14 @@ pub(super) fn lists(section: &str) -> &'static [ListSpec] {
             "instructions" => "/instructions",
             "suspicious_patterns" => "/analysis/suspicious_patterns",
         ),
-        "threats" | "enhanced_threats" => {
-            specs!("matches" => "/matches", "indicators" => "/indicators")
-        }
+        "threats" => specs!(
+            "matches" => "/matches", "indicators" => "/indicators", "evidence" => "/evidence",
+        ),
+        "enhanced_threats" => specs!(
+            "matches" => "/matches", "indicators" => "/indicators", "evidence" => "/evidence",
+            "engine_matches" => "/enhanced_analysis/engine_matches",
+            "engine_evidence" => "/enhanced_analysis/engine_evidence",
+        ),
         "behavioral" => specs!(
             "findings" => "@behaviors",
             "anti_analysis" => "/anti_analysis",
@@ -1615,34 +1621,14 @@ pub(super) fn category_rank(category: &str) -> usize {
 
 /// The most telling categorized strings of a `strings` section, deduplicated.
 pub(super) fn top_strings(section: &Value, count: usize) -> Vec<Value> {
-    let Some(items) = section.get("strings").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut picked: Vec<(usize, &Value)> = items
-        .iter()
-        .filter_map(|s| {
-            let category = s.get("category")?.as_str()?;
-            Some((category_rank(category), s))
-        })
-        .collect();
-    picked.sort_by_key(|(rank, s)| (*rank, s.get("offset").and_then(Value::as_u64)));
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (_, s) in picked {
-        let value = s.get("value").and_then(Value::as_str).unwrap_or_default();
-        if !seen.insert(value) {
-            continue;
-        }
-        out.push(json!({
-            "category": s.get("category"),
-            "value": clip_around_span(value, crate::strings::category_span(value)),
-            "offset": s.get("offset"),
-        }));
-        if out.len() >= count {
-            break;
-        }
-    }
-    out
+    section
+        .get("highlights")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(count)
+        .cloned()
+        .collect()
 }
 
 /// The most telling category any string of a `strings` section has, if any.
@@ -2244,6 +2230,9 @@ pub(super) fn overview(
                     format["analyzed_slice"] = slice_name(selected).into();
                 }
             }
+            if let Some(build) = info.get("build").filter(|v| v.is_object()) {
+                out.insert("identity".into(), build.clone());
+            }
             out.insert("format".into(), format);
         }
         Err(failure) => record("binary_info", &failure),
@@ -2292,6 +2281,21 @@ pub(super) fn overview(
             }
             if let Some(v) = entropy.get("sections").and_then(Value::as_array) {
                 headline.insert("sections".into(), v.len().into());
+            }
+            let explanations: Vec<_> = entropy["recommendations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| {
+                    s.starts_with("The embedded code signature")
+                        || s.contains("whole stream inflates")
+                })
+                .take(3)
+                .map(clip_note)
+                .collect();
+            if !explanations.is_empty() {
+                headline.insert("explained_regions".into(), explanations.into());
             }
             out.insert("entropy".into(), Value::Object(headline));
         }

@@ -811,7 +811,7 @@ impl StringTracker {
 // informational, which would otherwise change scanner detection behavior.
 type LegacyPattern = (&'static str, &'static str, &'static str, &'static str, u8);
 
-const LEGACY_PATTERNS: [LegacyPattern; 11] = [
+pub(crate) const LEGACY_PATTERNS: [LegacyPattern; 11] = [
     (
         "url_pattern",
         r"(?i)(https?|ftp|ssh|telnet|rdp)://",

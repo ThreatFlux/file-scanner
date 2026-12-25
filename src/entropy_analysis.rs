@@ -651,7 +651,10 @@ fn macho_signature_is_valid(data: &[u8], off: u64, size: u64) -> bool {
     if magic != 0xfade_0cc0
         || length < 12
         || length > blob.len()
-        || blob.len() - length > 16
+        // Signing tools reserve slack for CMS signatures. Never exempt
+        // non-zero data there, even in a short alignment gap.
+        || blob.len() - length > MAX_EXEMPT_SIGNATURE_EXTRAS
+        || blob[length..].iter().any(|byte| *byte != 0)
         || count > 64
         || 12 + count * 8 > length
     {
@@ -1609,6 +1612,33 @@ mod tests {
             b.push(0);
         }
         b
+    }
+
+    #[test]
+    fn signature_reservation_may_contain_only_zero_padding() {
+        let mut data = vec![0u8; 8192];
+        data.extend(signature_blob(2, 8192, 12));
+        // Signing tools can reserve space for a variable-length CMS chain.
+        data.resize(data.len() + 8949, 0);
+        assert!(macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
+        let last = data.len() - 1;
+        data[last] = 1;
+        assert!(!macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
+        data[last] = 0;
+        data.resize(data.len() + 65536, 0);
+        assert!(!macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
     }
 
     #[test]

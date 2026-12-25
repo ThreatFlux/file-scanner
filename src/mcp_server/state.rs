@@ -58,6 +58,10 @@ pub struct StateConfig {
     pub section_disk_max_bytes: u64,
     /// Directories every tool path must be under (empty: no limit).
     pub allow_roots: Vec<PathBuf>,
+    /// Individual file paths explicitly granted by the operator.
+    pub allow_files: Vec<PathBuf>,
+    /// Operator-provided reference digests, independent of any tool input.
+    pub releases: super::provenance::ReleaseCatalog,
     /// Byte bound of the section cache.
     pub section_cache_max_bytes: usize,
     /// Entry bound of the section cache.
@@ -78,6 +82,8 @@ impl Default for StateConfig {
             cache_max_bytes: DEFAULT_MAX_TOTAL_BYTES,
             section_disk_max_bytes: 0,
             allow_roots: Vec::new(),
+            allow_files: Vec::new(),
+            releases: super::provenance::ReleaseCatalog::default(),
             section_cache_max_bytes: SECTION_CACHE_MAX_BYTES,
             section_cache_max_entries: SECTION_CACHE_MAX_ENTRIES,
             max_concurrent_analyses: std::thread::available_parallelism()
@@ -874,7 +880,7 @@ impl ServerState {
     /// the string tracker are built on first use (or by [`Self::warm_up`]), so
     /// constructing a state needs no Tokio runtime.
     pub fn new(config: StateConfig) -> Self {
-        let policy = PathPolicy::new(config.allow_roots.clone());
+        let policy = PathPolicy::new(config.allow_roots.clone()).with_files(&config.allow_files);
         let config_slots = config.max_concurrent_analyses.max(1);
         let cache_dir = Arc::new(CacheDir::new(config.cache_dir.clone()));
         let section_cache = Arc::new(if config.cache_enabled {
@@ -1084,9 +1090,8 @@ impl ServerState {
                 resolved
             }
         };
-        roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+        self.policy
+            .is_inside_a_root(&canonical)
             .then(|| canonical.to_string_lossy().into_owned())
     }
 

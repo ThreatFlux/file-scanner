@@ -70,6 +70,55 @@ your shell, so a bare `file-scanner` may not be found. Find the path with `comma
 `cargo install` puts the binary at `~/.cargo/bin/file-scanner`; replace `~` with your home directory in JSON files,
 which do not expand it.
 
+### Codex
+
+From this checkout, use Python 3.9+, the repository's Rust toolchain and the Codex CLI on PATH.
+
+```bash
+python3 scripts/install-mcp.py --allow-root "$HOME/samples"
+```
+
+The installer builds the locked release for the Rust host architecture, checks the stdio handshake, all
+17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
+copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
+arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
+safe. Choose a different `--name` for a parallel installation. Pass `--replace` only to replace that named
+registration, including its existing settings.
+
+- `--binary target/release/file-scanner` uses an existing trusted build. `--verify-only` skips installation
+  and registration. Building from source still creates Cargo artifacts.
+- The installer defaults to the current directory only when no scope is supplied. To allow one download,
+  pass `--allow-file "$HOME/Downloads/sample"`. Combine repeated file or directory grants as needed.
+  A grant follows the canonical path. Replacing the file at that path changes which bytes it permits.
+- Scope flags override `FILE_SCANNER_ALLOWED_ROOTS`. Bare server commands with neither flags nor that
+  environment variable allow all readable paths. File grants and analysis profiles are unavailable in
+  the metadata-only `bwrap` isolation mode.
+
+#### Offline release matching
+
+Select an upstream repository, release tag, asset and archive member yourself. This example creates a
+new JSON catalog without installing anything.
+
+```bash
+python3 scripts/install-mcp.py --catalog-only releases.json \
+  --github-release cli/cli v2.89.0 gh_2.89.0_macOS_amd64.zip gh_2.89.0_macOS_amd64/bin/gh
+file-scanner mcp-stdio --allow-file /absolute/path/to/gh --release-catalog releases.json
+```
+
+Omit `--catalog-only releases.json` and supply your scope flags to provision a catalog during installation.
+Repeat `--github-release` to add references. To reuse an existing catalog without network access, pass
+`--release-catalog releases.json` to the installer in place of `--github-release`. When provisioning
+references, the installer reads GitHub's published asset SHA-256 over HTTPS.
+For ZIP and tar archives it checks the download against that digest before hashing the selected regular
+member without extracting it to disk. Use `-` for an unarchived asset to use its published digest directly.
+Missing digests, duplicate file hashes, ambiguous members and oversized downloads fail verification.
+
+The server loads this operator-controlled JSON array once at startup (4 MiB maximum). Each row has
+`repository`, `tag`, `asset`, `asset_sha256`, optional `member`, and `sha256` for the exact file.
+Keep the catalog outside untrusted directories. Matching is offline. The scanner never selects a release
+based on claims inside a file, and this feature sends no samples, paths or scanned digests to GitHub.
+The catalog is only as trustworthy as its source. A release match establishes byte equality only.
+
 ### Claude Code
 
 Add a stdio server:
@@ -417,6 +466,8 @@ Start here. Triage overview of a file or directory.
 | Argument | Notes |
 | --- | --- |
 | `file_path`* | Absolute path of a file, or of a directory (triage table). |
+| `profile` | One of `quick`, `triage`, `deep`, `forensic`. Applies to one file. Choose a profile or explicit sections. |
+| `expected_sha256` | Optional 64-digit hexadecimal digest of the file itself, independent of the operator catalog. |
 | `sections` | Names to run (listed below the table). |
 | `all` | Run every section; return summaries only. |
 | Boolean flags | The same section names as flags (`symbols: true`) are accepted too. |
@@ -430,7 +481,35 @@ Section names: `metadata`, `hashes`, `strings`, `hex_dump`, `binary_info`, `sign
 `vulnerabilities`, `code_quality`, `dependencies`, `entropy`, `disassembly`, `call_graph`, `threats`,
 `enhanced_threats`, `behavioral`, `taint`, `yara_indicators`.
 
-With no section named, the answer is the overview:
+#### Analysis profiles
+
+| Profile | What it runs |
+| --- | --- |
+| `quick` | Default overview, including signature, entropy, build identity when available, and ranked string excerpts. No threat rules. |
+| `triage` | Quick plus built-in threat rules, sorted findings, severity, reasons and first matching offsets. |
+| `deep` | Overview plus enhanced threat detection, dependency analysis, behavioral patterns and YARA indicators. |
+| `forensic` | All 19 sections with compact counts, findings, errors and applicability notes. Use `query_analysis` to inspect rows. |
+
+```json
+{"name":"analyze_file","arguments":{"file_path":"/samples/app","profile":"triage"}}
+```
+
+The overview's `identity` can include an embedded inline Go 1.18+ build record, command basename,
+module, repository, version and revision. Treat these as claims. Other files fall back to format data.
+`trust` reports signer and verification status separately, the optional expected digest comparison,
+and `release_status` (`matched`, `no_catalog_match` or `not_checked`). Named sections without a profile
+report any requested digest comparison at the top level. See [offline release matching](#offline-release-matching).
+
+`assessment` gives a qualitative confidence and reasons. Review mismatches, invalid signatures,
+unexplained high entropy, suspicious behavior and rule findings even on a signed release.
+`unassessed` indicates no threat scan. `incomplete` flags failed checks or partial rule coverage.
+A high-confidence `likely_benign` assessment requires a clean rule result, a verified signature and an
+exact catalog match. Uncorroborated engine matches remain visible and limit confidence. Static inspection
+cannot prove safety or establish that an embedded command ever ran. `entropy.explained_regions` describes
+structurally recognized data such as Mach-O signatures. Signature layout checks are independent of
+cryptographic signature verification. `profile_note` lists details omitted to fit a small output budget.
+
+With no profile or section named, the answer is the overview:
 
 ```json
 {
@@ -551,12 +630,28 @@ Page and filter the lists inside one section of a file. Runs the section if it i
 | `detail` | Return raw rows instead of compact ones. |
 | `arch` | Universal Mach-O slice, as for `analyze_file`. Unknown: error. |
 
-Lists by section: `strings`; `binary_info` (sections, imports, exports); `symbols` (functions, imports, exports,
+For ranked strings, pass `section: "strings"` and `list: "highlights"`. The default list remains in file order.
+Highlights select bounded, deduplicated excerpts, including individual indicators in long printable runs.
+Offsets refer to the start of the excerpt in bytes. An assignment may be shown as `[redacted assignment]`.
+Use raw rows only when needed, since they may contain credentials.
+
+```json
+{"name":"query_analysis","arguments":{"file_path":"/samples/app","section":"strings","list":"highlights","limit":10}}
+```
+
+Both string tools accept `query` or `filter`, a regex string or `regex: true` alongside the text, and
+`min_length` or `min_string_length`. Concrete labels such as `URL` and families such as `network` work on
+both. Empty filtered file results suggest a runnable follow-up. To combine a separate literal and regex use
+`search_strings`.
+
+Lists by section: `strings` (strings, highlights); `binary_info` (sections, imports, exports); `symbols` (functions, imports, exports,
 global_variables, cross_references); `control_flow` (functions); `vulnerabilities`; `code_quality` (functions,
 quality_issues); `dependencies` (dependencies, compliance_issues); `entropy` (sections, high_entropy_regions);
 `disassembly` (functions, instructions, suspicious_patterns); `call_graph` (functions, edges,
 unreachable_functions); `taint` (flows, vulnerabilities, sources, sinks, sanitizers); `threats` and
-`enhanced_threats` (matches, indicators); `behavioral` (findings, plus each group); `yara_indicators`.
+`enhanced_threats` (matches, indicators, evidence). For `enhanced_threats`, `engine_matches` and
+`engine_evidence` also expose unmerged results. Set `detail: true` for matched strings and offsets.
+Other lists include `behavioral` (findings, plus each group) and `yara_indicators`.
 
 ```json
 {
@@ -785,12 +880,13 @@ Identical SHA-256 returns a short `{"identical": true}`.
 ### search_strings
 
 Search the strings of one file, or of every file indexed in this session. At least one of `query`, `regex`,
-`category`, `min_entropy` or `suspicious_only` is required: the tool never lists every string.
+`category`, `encoding`, `min_entropy` or `suspicious_only` is required.
 
 | Argument | Notes |
 | --- | --- |
-| `query` | Case-insensitive substring. |
-| `regex` | Regular expression (Rust syntax). |
+| `query`, `filter` | Aliases for a case-insensitive substring. |
+| `regex` | Rust pattern or `true` to use the query as a pattern. |
+| `encoding` | With `file_path`, choose `ascii`, `utf16le` or `utf16be`. |
 | `file_path` | One file. Omit to search every string indexed this session. |
 | `category` | For example `network`, `command`, `execution`, `crypto`, `path`, `credential`. |
 | `min_entropy`, `suspicious_only` | Entropy floor; only strings flagged suspicious. |
@@ -820,7 +916,11 @@ place with the same length and its modification time put back is hashed again, a
 or a new hard link (an unchanged file is still answered from the remembered hash). On Windows the check uses length,
 write time and creation time, so a same-length rewrite with the write time set back is not detected there.
 
-Limits: indexing a file stops at 200,000 strings or 32 MiB of text, and says so.
+Indexing stops at 200,000 strings, 32 MiB of text or 256 MiB of input. Targeted searches of a truncated
+index on files up to 256 MiB, and searches with an encoding filter, rescan with the full string scanner
+and set `rescanned`. That scanner reads at most 512 MiB and retains up to 50,000 plain and 50,000
+categorized matches. A result beyond the index may be absent from `string_details`. Follow the suggested
+`query_analysis` step to see individual occurrences.
 
 ### string_details
 
@@ -1593,6 +1693,8 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | Option | Commands | Meaning |
 | --- | --- | --- |
 | `--allow-root <DIR>` | all | Directory the tools may read. Repeatable. |
+| `--allow-file <FILE>` | all | Grant an existing regular file without its siblings. Repeatable. |
+| `--release-catalog <FILE>` | all | Startup catalog for offline release digest matching. |
 | `--cache-dir <DIR>` | all | Cache directory (created with mode 0700). |
 | `--no-cache` | all | Keep no section cache or analysis history, in memory or on disk. |
 | `--isolation <PROFILE>` | all | Where analyses run; `none` (default) is in-process. See below. |

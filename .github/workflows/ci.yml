@@ -556,6 +556,8 @@ jobs:
       - name: MCP handshake smoke test (initialize, 17 tools, overview, cached drill-down)
         run: |
           python3 scripts/mcp-smoke.py target/release/file-scanner
+          python3 scripts/test_install_mcp.py
+          python3 scripts/install-mcp.py --binary target/release/file-scanner --verify-only
 
       # Compiles the benign ELF and PE fixtures from tests/fixtures/binary_info_qualification
       # and asks the server about them and the text control; the receipt holds no local paths.

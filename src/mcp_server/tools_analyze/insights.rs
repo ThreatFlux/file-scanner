@@ -1,0 +1,297 @@
+//! Compact interpretation of a scan. Trust in bytes and the threat verdict are
+//! independent: even an exact reference match cannot clear a detection.
+
+use crate::mcp_server::provenance::ReleaseCatalog;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Quick,
+    Triage,
+    Deep,
+    Forensic,
+}
+
+impl Profile {
+    pub(super) fn sections(self) -> &'static [&'static str] {
+        match self {
+            Self::Quick => &[],
+            Self::Triage => &["threats"],
+            Self::Deep => &[
+                "enhanced_threats",
+                "dependencies",
+                "behavioral",
+                "yara_indicators",
+            ],
+            Self::Forensic => &super::sections::ANALYSES,
+        }
+    }
+}
+
+fn explain(rule: &str, metadata: &Value) -> String {
+    if let Some(reason) = metadata.get("evidence_reason").and_then(Value::as_str) {
+        return reason.to_owned();
+    }
+    match rule {
+        "network_communication" => "Network strings also occur in ordinary API clients. A static match does not establish a connection.".into(),
+        "crypto_operations" => "Cryptographic constants also occur in TLS and signature libraries.".into(),
+        _ => metadata.get("description").and_then(Value::as_str).unwrap_or("Inspect the matching rule and offsets.").to_owned(),
+    }
+}
+
+/// Keep offsets to let callers check the evidence, without repeating matched
+/// strings, rule tags and recommendations from each engine in every profile.
+pub(super) fn findings(report: &Value) -> Value {
+    let rules = report["matches"].as_array().map_or(&[][..], Vec::as_slice);
+    let evidence = report["evidence"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut ranked: Vec<_> = rules.iter().collect();
+    ranked.sort_by_key(|rule| match rule["metadata"]["severity"].as_str() {
+        Some("critical") => 0,
+        Some("high") => 1,
+        Some("medium") => 2,
+        _ => 3,
+    });
+    let rows: Vec<_> = ranked
+        .into_iter()
+        .take(6)
+        .map(|rule| {
+            let id = &rule["rule_identifier"];
+            let metadata = &rule["metadata"];
+            let hit = evidence.iter().find(|row| row["rule_identifier"] == *id);
+            json!({
+                "rule": id, "severity": metadata["severity"],
+                "strength": metadata["evidence_strength"],
+                "reason": explain(id.as_str().unwrap_or_default(), metadata),
+                "matches": hit.map(|r| &r["strings_total"]),
+                "first_offset": hit.and_then(|r| r.pointer("/strings/0/offset")),
+            })
+        })
+        .collect();
+    json!({
+        "threat_level": report["threat_level"],
+        "rules_evaluated": report["scan_stats"]["rules_evaluated"],
+        "bytes_scanned": report["scan_stats"]["file_size_scanned"],
+        "matched_rules": rules.len(), "findings": rows,
+        "engine_error": report.pointer("/enhanced_analysis/error"),
+        "engine_level": report.pointer("/enhanced_analysis/engine_threat_level"),
+        "engine_matched_rules": report.pointer("/enhanced_analysis/engine_matches")
+            .and_then(Value::as_array).map(Vec::len),
+        "engine_merged": report.pointer("/enhanced_analysis/engine_merged"),
+        "engine_note": report.pointer("/enhanced_analysis/engine_note"),
+    })
+}
+
+pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Option<&str>) {
+    let sha = value["sha256"].as_str().unwrap_or_default();
+    let release = catalog.lookup(sha);
+    let expected_match = expected.map(|digest| digest.eq_ignore_ascii_case(sha));
+    let signature = value.get("signature").unwrap_or(&value["signatures"]);
+    let valid = signature["verification_status"] == "Valid";
+    let invalid = signature["verification_status"].as_str().is_some_and(|s| {
+        s == "Invalid" || s.starts_with("Malformed:") || s.contains("verification failed")
+    });
+    let mut trust = json!({
+        "publisher": signature["signer"],
+        "signature_status": signature["verification_status"],
+        "expected_sha256_match": expected_match,
+        "release_status": if release.is_some() { "matched" } else if catalog.is_empty() { "not_checked" } else { "no_catalog_match" },
+        "release": release,
+    });
+    if let Some(release) = trust.get_mut("release").and_then(Value::as_object_mut) {
+        release.remove("sha256");
+    }
+    let reports = [value.get("threats"), value.get("enhanced_threats")];
+    let results = || reports.iter().copied().flatten();
+    let level = results()
+        .filter_map(|v| v["threat_level"].as_str())
+        .max_by_key(|level| match *level {
+            "Critical" => 3,
+            "Malicious" => 2,
+            "Suspicious" => 1,
+            _ => 0,
+        });
+    let incomplete = value.get("errors").is_some()
+        || results().any(|v| {
+            v["engine_error"].is_string()
+                || v["rules_evaluated"].as_u64() == Some(0)
+                || v["bytes_scanned"]
+                    .as_u64()
+                    .zip(value["size"].as_u64())
+                    .is_some_and(|(scanned, size)| scanned < size)
+        });
+    let unconfirmed = results().any(|v| {
+        v["engine_merged"] == false && v["engine_matched_rules"].as_u64().unwrap_or(0) > 0
+    });
+    let mut reasons = Vec::new();
+    if expected_match == Some(false) {
+        reasons.push("The file differs from the supplied SHA-256.");
+    }
+    if invalid {
+        reasons.push("Signature verification failed.");
+    }
+    if value["entropy"]["likely_packed"] == true || value["entropy"]["likely_encrypted"] == true {
+        reasons.push("Packing or unexplained high entropy warrants inspection.");
+    }
+    if value
+        .pointer("/behavioral/suspicious_behaviors/count")
+        .or_else(|| value.pointer("/behavioral/suspicious_behaviors_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        reasons.push("Behavioral analysis identified suspicious patterns.");
+    }
+    let needs_review = !reasons.is_empty();
+    if incomplete {
+        reasons.push("Some requested checks failed or had incomplete coverage.");
+    }
+    let (verdict, confidence) = match level {
+        Some("Critical" | "Malicious" | "Suspicious") => {
+            reasons.push("Threat rules require review. Inspect the matched evidence.");
+            ("review", "medium")
+        }
+        _ if needs_review => ("review", "medium"),
+        _ if incomplete => ("incomplete", "low"),
+        Some("Clean") if unconfirmed => {
+            reasons.push("Additional engine matches lack corroboration. Review engine_note and the raw evidence.");
+            ("no_significant_findings", "medium")
+        }
+        Some("Clean") if release.is_some() && valid => {
+            reasons.push("Signature verified, release bytes matched the operator catalog and threat rules rated the file clean.");
+            ("likely_benign", "high")
+        }
+        Some("Clean") => {
+            reasons.push("The evaluated rules reported no significant threat.");
+            ("no_significant_findings", "medium")
+        }
+        _ => {
+            reasons.push("Threat rules were not evaluated. Use profile triage for a rule scan.");
+            ("unassessed", "low")
+        }
+    };
+    // Keep evidence reachable when the other engine's result differs from
+    // the merged rating. No sample-controlled text becomes a tool argument.
+    let section = if value.get("enhanced_threats").is_some() {
+        "enhanced_threats"
+    } else {
+        "threats"
+    };
+    let has_evidence = value[section]["matched_rules"].as_u64().unwrap_or(0) > 0;
+    if has_evidence || unconfirmed {
+        let step = json!({
+            "tool": "query_analysis",
+            "arguments": {
+                "file_path": value["file_path"], "section": section,
+                "list": if unconfirmed { "engine_evidence" } else { "evidence" },
+                "detail": true, "limit": 3
+            },
+            "gives": "rule identifiers, matching strings and byte offsets"
+        });
+        if let Some(steps) = value.get_mut("next_steps").and_then(Value::as_array_mut) {
+            steps.insert(0, step);
+        }
+    }
+    value["trust"] = trust;
+    value["assessment"] = json!({"verdict": verdict, "confidence": confidence, "reasons": reasons});
+    if value.get("identity").is_none() {
+        value["identity"] = json!({
+            "format": value["format"]["format"],
+            "architecture": value["format"]["architecture"],
+            "compiler_hint": value["format"]["compiler"],
+            "source": "format_metadata",
+        });
+    }
+}
+
+/// Preserve identity and the assessment at the minimum budget. Leave named
+/// section drill-downs available even when samples no longer fit.
+pub(super) fn fit_profile(value: &mut Value, budget: usize) {
+    if value.get("profile").is_none() {
+        return;
+    }
+    let fits = |v: &Value| v.to_string().len() + 180 <= budget;
+    if fits(value) {
+        return;
+    }
+    let mut omitted = Vec::new();
+    for name in [
+        "next_steps",
+        "available_sections",
+        "not_applicable",
+        "format_details",
+        "section_counts",
+        "interesting_strings",
+        "counts",
+        "format",
+    ]
+    .into_iter()
+    .chain(super::sections::ANALYSES)
+    {
+        if matches!(name, "threats" | "enhanced_threats" | "entropy") {
+            continue;
+        }
+        if let Some(map) = value.as_object_mut() {
+            if map.remove(name).is_some() {
+                omitted.push(name);
+            }
+        }
+        value["profile_note"] = json!({"omitted_for_budget": omitted, "retry": "Raise max_output_bytes or ask for a section directly."});
+        if fits(value) {
+            return;
+        }
+    }
+    // Heavy reports can have several long explanations. Keep the counts,
+    // severity, engine status and any warnings even at the smallest budget.
+    for name in ["threats", "enhanced_threats"] {
+        if let Some(rows) = value
+            .get_mut(name)
+            .and_then(|v| v.get_mut("findings"))
+            .and_then(Value::as_array_mut)
+        {
+            rows.truncate(1);
+            value["profile_note"]["findings_shortened"] = true.into();
+        }
+        if fits(value) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_coverage_and_conflicting_reports_remain_visible() {
+        let catalog = ReleaseCatalog::default();
+        let mut result = json!({"size": 100, "enhanced_threats": {
+            "threat_level": "Clean", "rules_evaluated": 13, "bytes_scanned": 75
+        }});
+        enrich(&mut result, &catalog, None);
+        assert_eq!(result["assessment"]["verdict"], "incomplete");
+        result["threats"] = json!({"threat_level":"Suspicious"});
+        enrich(&mut result, &catalog, None);
+        assert_eq!(result["assessment"]["verdict"], "review");
+        let mut invalid =
+            json!({"signature": {"verification_status":"Present, verification failed (test)"}});
+        enrich(&mut invalid, &catalog, None);
+        assert_eq!(invalid["assessment"]["verdict"], "review");
+    }
+
+    #[test]
+    fn a_hash_or_signature_alone_cannot_clear_a_sample() {
+        let mut result =
+            json!({"sha256": "a".repeat(64), "signature":{"verification_status":"Valid"}});
+        let catalog = ReleaseCatalog::default();
+        enrich(&mut result, &catalog, Some(&"a".repeat(64)));
+        assert_eq!(result["assessment"]["verdict"], "unassessed");
+        result["threats"] = json!({"threat_level":"Clean"});
+        enrich(&mut result, &catalog, Some(&"b".repeat(64)));
+        assert_eq!(result["assessment"]["verdict"], "review");
+        result["threats"]["threat_level"] = "Critical".into();
+        enrich(&mut result, &catalog, None);
+        assert_eq!(result["assessment"]["verdict"], "review");
+    }
+}

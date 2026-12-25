@@ -21,6 +21,9 @@ pub enum Expect {
 pub struct PathPolicy {
     /// Canonical directories every path must be under. Empty means no limit.
     allow_roots: Vec<PathBuf>,
+    /// Directory grants come first, followed by exact file grants. Existing
+    /// callers check roots().is_empty() to decide whether to filter caches.
+    directory_count: usize,
     /// Home directory for `~`; the environment's when `None`.
     home: Option<PathBuf>,
 }
@@ -29,12 +32,13 @@ impl PathPolicy {
     /// A policy limited to `roots` (empty: unrestricted). Roots are canonicalized
     /// when they exist; a root that does not exist yet is kept as written.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        let allow_roots = roots
+        let allow_roots: Vec<_> = roots
             .into_iter()
             .map(|root| expand_tilde(&root.to_string_lossy()).unwrap_or(root))
             .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
             .collect();
         Self {
+            directory_count: allow_roots.len(),
             allow_roots,
             home: None,
         }
@@ -47,7 +51,14 @@ impl PathPolicy {
         self
     }
 
-    /// The configured roots.
+    pub(crate) fn with_files(mut self, files: &[PathBuf]) -> Self {
+        // Never drop a failed grant and accidentally make the scope unrestricted.
+        // CLI grants are validated and canonicalized before this point.
+        self.allow_roots.extend(files.iter().cloned());
+        self
+    }
+
+    /// All configured grants, including exact file paths.
     pub fn roots(&self) -> &[PathBuf] {
         &self.allow_roots
     }
@@ -234,10 +245,10 @@ impl PathPolicy {
         }
     }
 
-    fn is_inside_a_root(&self, canonical: &Path) -> bool {
-        self.allow_roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+    pub(crate) fn is_inside_a_root(&self, canonical: &Path) -> bool {
+        let (directories, files) = self.allow_roots.split_at(self.directory_count);
+        directories.iter().any(|root| canonical.starts_with(root))
+            || (files.iter().any(|file| canonical == file) && canonical.is_file())
     }
 
     /// Whether a path that does not exist could sit under a root: its nearest
@@ -275,7 +286,8 @@ impl PathPolicy {
     fn outside_error(&self, raw: &str) -> String {
         format!(
             "Path {raw} is outside the directories this server may read ({}). Pass a path under \
-             one of them, or start the server with --allow-root <dir> to allow another.",
+             one of them, or ask the operator to grant just this file with --allow-file <file> \
+             or another directory with --allow-root <dir>.",
             self.roots_text()
         )
     }

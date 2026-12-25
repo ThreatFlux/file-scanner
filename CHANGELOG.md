@@ -13,6 +13,11 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Added
 
+- MCP file profiles (`quick`, `triage`, `deep`, `forensic`), ranked string highlights, rule evidence with
+  offsets and embedded Go build metadata. See [the MCP guide](docs/MCP.md#analysis-profiles).
+- The Codex installer in `scripts/install-mcp.py` verifies a native stdio server. Operators can grant a
+  single file with `--allow-file` and load reference hashes with `--release-catalog` for offline matching.
+
 - First isolated analysis (#316): the MCP subcommands take `--isolation none|bwrap` (`FILE_SCANNER_ISOLATION`).
   `none`, the default, changes nothing. `bwrap` (Linux, requires `--allow-root`) runs only the `metadata` section
   of `analyze_file`: the file is opened once with `openat2` beneath a root opened at start-up and handed as that
@@ -144,6 +149,10 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Changed
 
+- `search_strings` and `query_analysis` accept shared filter and regex forms. The default raw string list
+  stays in file order. Rust callers constructing `BinaryInfo`, `StringScan` or `StateConfig` with exhaustive
+  struct literals need to supply the new fields.
+
 - Public Rust timestamp fields now use `jiff::Timestamp`. Existing serialized
   UTC timestamps remain RFC 3339 strings.
 - HTTP security defaults. The server binds `127.0.0.1` instead of all interfaces. The `Host` header must be a
@@ -268,6 +277,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
   deployment and evidence limits.
 
 ### Fixed
+
+- The entropy check accepts up to 64 KiB of zero padding after a structurally valid Mach-O signature.
+  Nonzero or oversized trailing data still triggers measurement of the region.
 
 - Strings: UTF-16 extraction returns printable strings only and reports the right endianness; strings carry
   offsets, encodings and categories; counts are exact even when the list is bounded.

@@ -2420,3 +2420,178 @@ async fn the_budget_never_shortens_a_path_in_a_next_step() {
         }
     }
 }
+
+#[tokio::test]
+async fn profiles_keep_identity_and_assessment_at_the_minimum_budget() {
+    let h = Harness::new().await;
+    let path = sample("c_advanced_binary");
+    for profile in ["quick", "triage", "deep", "forensic"] {
+        let (v, size) = h
+            .ok(
+                "analyze_file",
+                json!({
+                    "file_path": path, "profile": profile, "max_output_bytes": 4000,
+                }),
+            )
+            .await;
+        assert!(size <= 4000);
+        assert_eq!(v["profile"], profile, "{v}");
+        assert!(v["identity"].is_object(), "{v}");
+        assert!(v["entropy"]["overall"].is_number(), "{v}");
+        assert_eq!(v["trust"]["release_status"], "not_checked");
+        assert!(v["assessment"]["reasons"].is_array());
+        match profile {
+            "quick" => assert!(v.get("threats").is_none()),
+            "triage" => assert!(v["threats"]["rules_evaluated"].is_number(), "{v}"),
+            _ => assert!(v["enhanced_threats"]["rules_evaluated"].is_number(), "{v}"),
+        }
+    }
+    let error = h
+        .err(
+            "analyze_file",
+            json!({"file_path":path,"profile":"quick","all":true}),
+        )
+        .await;
+    assert!(error.contains("explicit sections"));
+    let error = h
+        .err(
+            "analyze_file",
+            json!({"file_path":path,"expected_sha256":"abc"}),
+        )
+        .await;
+    assert!(error.contains("64 hexadecimal"));
+}
+
+#[tokio::test]
+async fn an_operator_catalog_and_an_expected_digest_are_independent_evidence() {
+    use file_scanner::mcp_server::provenance::ReleaseCatalog;
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir);
+    let hash = file_scanner::hash::calculate_sha256_only(&path)
+        .await
+        .unwrap();
+    let entry = json!({"repository":"owner/repo", "tag":"v1", "asset":"mixed.bin",
+                        "asset_sha256":hash, "sha256":hash});
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, json!([entry, entry]).to_string()).unwrap();
+    assert!(ReleaseCatalog::load(&catalog).is_err());
+    std::fs::write(&catalog, json!([entry]).to_string()).unwrap();
+    let h = Harness::with_config(|c| c.releases = ReleaseCatalog::load(&catalog).unwrap()).await;
+    let (v, _) = h
+        .ok(
+            "analyze_file",
+            json!({
+                "file_path":path, "profile":"triage", "expected_sha256":"0".repeat(64)
+            }),
+        )
+        .await;
+    assert_eq!(v["trust"]["release_status"], "matched");
+    assert_eq!(v["trust"]["expected_sha256_match"], false);
+    assert_eq!(v["assessment"]["verdict"], "review");
+    std::fs::write(&path, b"different").unwrap();
+    let (other, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    assert_eq!(other["trust"]["release_status"], "no_catalog_match");
+}
+
+#[tokio::test]
+async fn a_single_file_grant_never_becomes_a_directory_grant() {
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir).canonicalize().unwrap();
+    let sibling = dir.path().join("other");
+    std::fs::copy(&path, &sibling).unwrap();
+    let h = Harness::with_config(|c| c.allow_files.push(path.clone())).await;
+    h.ok("analyze_file", json!({"file_path":path})).await;
+    for tool in ["analyze_file", "search_strings", "query_analysis"] {
+        let mut args = json!({"file_path":sibling});
+        if tool == "search_strings" {
+            args["query"] = "evil".into();
+        }
+        if tool == "query_analysis" {
+            args["section"] = "strings".into();
+        }
+        assert!(h.err(tool, args).await.contains("outside"));
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let child = path.join("inside");
+    std::fs::write(&child, b"denied").unwrap();
+    for denied in [&path, &child] {
+        assert!(h
+            .err("analyze_file", json!({"file_path":denied}))
+            .await
+            .contains("outside"));
+    }
+}
+
+#[tokio::test]
+async fn string_tools_accept_the_same_patterns_and_recover_from_empty_results() {
+    let h = Harness::new().await;
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir);
+    for tool in ["query_analysis", "search_strings"] {
+        for pattern in [
+            json!({"query":"evil[.]example","regex":true,"category":"network"}),
+            json!({"regex":"evil[.]example","category":"URL","encoding":"ascii"}),
+            json!({"filter":"Wide text","encoding":"utf16le","min_length":4}),
+        ] {
+            let mut args = pattern;
+            args["file_path"] = json!(path);
+            if tool == "query_analysis" {
+                args["section"] = "strings".into();
+            }
+            let (v, _) = h.ok(tool, args).await;
+            assert_eq!(v["total"], 1, "{tool} {v}");
+        }
+        let mut args = json!({"file_path":path,"filter":"does not exist"});
+        if tool == "query_analysis" {
+            args["section"] = "strings".into();
+        }
+        let (empty, _) = h.ok(tool, args.clone()).await;
+        assert_eq!(empty["total"], 0);
+        let step = &empty["next_steps"][0];
+        let (retry, _) = h
+            .ok(step["tool"].as_str().unwrap(), step["arguments"].clone())
+            .await;
+        assert!(
+            retry["items"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "{retry}"
+        );
+        args["query"] = "different".into();
+        assert!(h.err(tool, args).await.contains("aliases"));
+    }
+    let (rows, _) = h
+        .ok(
+            "query_analysis",
+            json!({
+                "file_path":path, "section":"strings", "list":"highlights"
+            }),
+        )
+        .await;
+    assert_eq!(
+        rows["items"][0]["value"],
+        "http://evil.example.com/payload.bin"
+    );
+}
+
+#[tokio::test]
+async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
+    let h = Harness::new().await;
+    let path = sample("c_advanced_binary");
+    for profile in ["triage", "deep"] {
+        let (result, _) = h
+            .ok("analyze_file", json!({"file_path":path, "profile":profile}))
+            .await;
+        let step = &result["next_steps"][0];
+        let args = &step["arguments"];
+        assert!(
+            matches!(args["list"].as_str(), Some("evidence" | "engine_evidence")),
+            "{step}"
+        );
+        let (rows, _) = h.ok("query_analysis", args.clone()).await;
+        assert_eq!(rows["cache"], "hit");
+        assert!(rows["items"][0]["rule_identifier"].is_string(), "{rows}");
+        assert!(rows["items"][0]["strings_total"].is_number(), "{rows}");
+    }
+}

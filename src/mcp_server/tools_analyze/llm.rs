@@ -22,7 +22,7 @@ use crate::{
     mcp_server::{
         output::strip_nulls, paths::Expect, tools_formats::detect_file_kind, FileScannerMcp,
     },
-    strings::{extract_strings, ExtractedStrings},
+    strings::{scan_strings, ExtractedStrings},
 };
 
 /// `token_limit` when the caller names none (characters of compact JSON).
@@ -502,8 +502,34 @@ impl FileScannerMcp {
             .await
             .map_err(|e| format!("{e:#}"))?;
 
-        let strings = extract_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
-        let key_strings = self.extract_key_strings(&strings, request.max_strings.unwrap_or(50));
+        let key_strings = {
+            let scan = scan_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
+            let limit = request.max_strings.unwrap_or(50);
+            // Rule suggestions must reference literal bytes. Do not generate
+            // conditions from a redaction marker or a decoded wide string.
+            let ranked = scan
+                .highlights
+                .iter()
+                .filter(|row| {
+                    row.encoding == crate::strings::StringEncoding::Ascii
+                        && row.value != "[redacted assignment]"
+                        && row.value.len() <= 100
+                })
+                .map(|row| row.value.clone());
+            let fallback = self.extract_key_strings(&scan.to_extracted(), limit);
+            let mut seen = std::collections::HashSet::new();
+            ranked
+                .chain(fallback)
+                .filter(|value| {
+                    !matches!(
+                        crate::strings::category_of(value),
+                        Some("Password" | "Secret/Token" | "API Key")
+                    )
+                })
+                .filter(|value| seen.insert(value.clone()))
+                .take(limit)
+                .collect()
+        };
         let hex_patterns = self.extract_hex_patterns(&path, pattern_size)?;
 
         let mut notes = Vec::new();

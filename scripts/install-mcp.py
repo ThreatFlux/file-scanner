@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Build, check and register a local File Scanner stdio server with Codex."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SMOKE = runpy.run_path(str(ROOT / "scripts/mcp-smoke.py"))
+EXE = "file-scanner.exe" if os.name == "nt" else "file-scanner"
+MAX_BYTES = 512 << 20
+DEFAULT_DIR = Path.home() / ".local/share/threatflux/file-scanner"
+
+
+def digest(stream, output=None):
+    h = hashlib.sha256()
+    total = 0
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        total += len(chunk)
+        if total > MAX_BYTES:
+            raise ValueError("File exceeds the 512 MiB verification limit")
+        h.update(chunk)
+        if output is not None:
+            output.write(chunk)
+    return h.hexdigest()
+
+
+def file_hash(path):
+    with path.open("rb") as stream:
+        return digest(stream)
+
+
+def check_member(name):
+    if (not name or name.startswith("/") or "\\" in name or ":" in name
+            or ".." in PurePosixPath(name).parts or str(PurePosixPath(name)) != name):
+        raise ValueError("Select one relative regular file in the archive")
+
+
+def member_hash(path, member):
+    """Stream exactly one regular member. Archive paths are never written to disk."""
+    check_member(member)
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            found = [item for item in archive.infolist() if item.filename == member]
+            if len(found) != 1:
+                raise ValueError("Expected exactly one matching ZIP member")
+            item = found[0]
+            if (item.is_dir() or item.file_size > MAX_BYTES
+                    or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
+                raise ValueError("Invalid ZIP member type or size")
+            with archive.open(item) as stream:
+                return digest(stream)
+    # Bound the cumulative uncompressed data, including skipped entries.
+    result = None
+    with tarfile.open(path, "r|*") as archive:
+        for i, item in enumerate(archive):
+            if i >= 100000 or item.offset_data + item.size > MAX_BYTES:
+                raise ValueError("TAR contents exceed verification limits")
+            if item.name != member:
+                continue
+            if result or not item.isreg() or item.issparse():
+                raise ValueError("Expected a unique regular TAR member")
+            with archive.extractfile(item) as stream:
+                result = digest(stream)
+    if not result:
+        raise ValueError("Missing TAR member")
+    return result
+
+
+def github(url):
+    request = Request(url, headers={"User-Agent": "ThreatFlux-file-scanner-installer",
+                                    "Accept": "application/vnd.github+json"})
+    response = urlopen(request, timeout=45)  # nosec B310 - fixed GitHub HTTPS endpoints
+    target = urlsplit(response.url)
+    if (target.scheme != "https" or target.hostname not in
+            {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+             "objects.githubusercontent.com", "github-releases.githubusercontent.com"}):
+        response.close()
+        raise ValueError("Unexpected asset origin")
+    return response
+
+
+def release_entry(repository, tag, asset, member):
+    """Only user-selected public GitHub releases. Never look up data from a sample."""
+    for value in [repository, tag, asset, member]:
+        if not value or len(value) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("Invalid catalog field")
+    if (not re.fullmatch(r"[\w.-]+/[\w.-]+", repository, flags=re.ASCII)
+            or "/" in asset or any(s in (".", "..") for s in [*repository.split("/"), tag, asset])):
+        raise ValueError("Use OWNER/REPO, an exact tag and an exact asset name")
+    if member != "-":
+        check_member(member)
+    suffix = quote(tag, safe="")
+    with github(f"https://api.github.com/repos/{repository}/releases/tags/{suffix}") as response:
+        raw = response.read((4 << 20) + 1)
+        if len(raw) > 4 << 20:
+            raise ValueError("Release metadata exceeds 4 MiB")
+        metadata = json.loads(raw)
+    assets = [a for a in metadata["assets"] if a["name"] == asset]
+    if metadata["tag_name"] != tag or len(assets) != 1:
+        raise ValueError("Expected a single asset at the requested tag")
+    advertised = assets[0].get("digest") or ""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", advertised) or assets[0]["size"] > MAX_BYTES:
+        raise ValueError("GitHub must publish a SHA-256 for an asset up to 512 MiB")
+    reference = advertised.split(":")[1]
+    entry = dict(repository=repository, tag=tag, asset=asset, asset_sha256=reference, sha256=reference)
+    if member == "-":
+        return entry
+    url = f"https://github.com/{repository}/releases/download/{suffix}/{quote(asset, safe='')}"
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "asset"
+        with github(url) as response, path.open("xb") as out:
+            actual = digest(response, out)
+        if actual != reference or path.stat().st_size != assets[0]["size"]:
+            raise ValueError("Downloaded asset differs from GitHub's published digest or size")
+        entry.update(member=member, sha256=member_hash(path, member))
+    return entry
+
+
+def scopes(roots, files):
+    args = []
+    if not roots and not files:
+        roots = [Path.cwd()]
+    for flag, paths in (("--allow-root", roots), ("--allow-file", files)):
+        for path in paths:
+            canonical = path.expanduser().resolve(strict=True)
+            if not (canonical.is_file() if flag == "--allow-file" else canonical.is_dir()):
+                raise ValueError(f"Invalid {flag} path {canonical}")
+            args.extend([flag, str(canonical)])
+    return args
+
+
+def verify(binary, args):
+    """Check the exact startup arguments, then exercise a separate file-only grant."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        sample = base / "sample.txt"
+        sample.write_text("MCP smoke test " + SMOKE["SAMPLE_URL"], encoding="utf-8")
+        messages = SMOKE["requests_for"](sample)
+        SMOKE["run_session"](binary, base, base / "cache", messages[:3], server_args=args)
+        expected = file_hash(sample)
+        messages[3]["params"]["arguments"].update(profile="triage", expected_sha256=expected)
+        denied = base / "sibling.txt"
+        denied.write_text("denied", encoding="utf-8")
+        messages.append(dict(jsonrpc="2.0", id=6, method="tools/call", params=dict(
+            name="analyze_file", arguments=dict(file_path=str(denied)))))
+        responses = SMOKE["run_session"](binary, base, base / "cache", messages,
+                                         server_args=["--allow-file", str(sample)])
+        SMOKE["validate_responses"](responses, sample)
+        result = SMOKE["tool_text"](responses[3]["result"], "analyze_file")
+        if result["sha256"] != expected or result["trust"]["expected_sha256_match"] is not True:
+            raise RuntimeError("Scanner did not confirm the independent digest")
+        if not responses[6]["result"].get("isError"):
+            raise RuntimeError("Single-file boundary failed")
+
+
+def configured(name):
+    entries = json.loads(subprocess.check_output(["codex", "mcp", "list", "--json"], timeout=30))
+    return next((entry for entry in entries if entry["name"] == name), None)
+
+
+def register(name, binary, args, replace):
+    command = [str(binary), "mcp-stdio", *args]
+
+    def matches(entry):
+        transport = (entry or {}).get("transport", {})
+        return (entry and entry.get("enabled") and transport.get("type") == "stdio"
+                and transport.get("command") == command[0] and transport.get("args") == command[1:])
+
+    old = configured(name)
+    if matches(old):
+        return
+    if old and not replace:
+        raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
+    subprocess.run(["codex", "mcp", "add", name, "--", *command], check=True, timeout=30)
+    if not matches(configured(name)):
+        raise RuntimeError("Codex did not report the expected stdio registration")
+
+
+def install_file(source, root, executable=False):
+    """Publish by digest without overwriting a different installed server or catalog."""
+    sha = file_hash(source)
+    dest = root / sha / (EXE if executable else "releases.json")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp) / dest.name
+            shutil.copyfile(source, stage)
+            stage.chmod(0o700 if executable else 0o600)
+            if file_hash(stage) != sha:
+                raise ValueError("Source changed during installation")
+            os.link(stage, dest)
+    if dest.is_symlink() or file_hash(dest) != sha:
+        raise ValueError(f"Unexpected contents at {dest}")
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", default="file-scanner")
+    parser.add_argument("--binary", type=Path, help="Trusted local build. Default builds the native release.")
+    parser.add_argument("--allow-root", type=Path, action="append", default=[])
+    parser.add_argument("--allow-file", type=Path, action="append", default=[])
+    parser.add_argument("--install-dir", type=Path, default=DEFAULT_DIR)
+    parser.add_argument("--replace", action="store_true", help="Replace this named Codex entry")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--release-catalog", type=Path, help="Reuse an existing offline JSON catalog")
+    source.add_argument("--github-release", nargs=4, action="append", default=[],
+                        metavar=("OWNER/REPO", "TAG", "ASSET", "MEMBER"),
+                        help="Add a release to the offline catalog. Use - for a raw asset.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--catalog-only", type=Path, help="Write a new catalog and exit")
+    mode.add_argument("--verify-only", action="store_true", help="Skip installation and Codex registration")
+    options = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", options.name):
+        parser.error("Invalid server name")
+    if options.catalog_only and not options.github_release:
+        parser.error("--catalog-only requires --github-release")
+    if not (options.verify_only or options.catalog_only) and not shutil.which("codex"):
+        parser.error("Codex CLI is required for registration. Use --verify-only to check the server alone.")
+    entries = [release_entry(*spec) for spec in options.github_release]
+    if len({entry["sha256"] for entry in entries}) != len(entries):
+        parser.error("Duplicate file digest in release catalog")
+    payload = json.dumps(entries, indent=2) + "\n"
+    if len(payload) > 4 << 20:
+        parser.error("Catalog exceeds 4 MiB")
+    if options.catalog_only:
+        with options.catalog_only.open("x", encoding="utf-8") as out:
+            out.write(payload)
+        print(f"Wrote {len(entries)} release(s) to {options.catalog_only}")
+        return
+    args = scopes(options.allow_root, options.allow_file)
+    host = f"{platform.system().lower()}-{platform.machine().lower()}"
+    binary = options.binary
+    if not binary:
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--format-version=1", "--locked", "--no-deps"], cwd=ROOT))
+        target = Path(metadata["target_directory"])
+        rustc = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
+        native = next(line[6:] for line in rustc.splitlines() if line.startswith("host: "))
+        subprocess.run(["cargo", "build", "--locked", "--release", "--target", native,
+                        "--bin", "file-scanner"], cwd=ROOT, check=True)
+        binary = target / native / "release" / EXE
+    binary = binary.expanduser().resolve(strict=True)
+    with tempfile.TemporaryDirectory() as directory:
+        catalog = Path(directory) / "releases.json"
+        if options.release_catalog:
+            existing = options.release_catalog.expanduser().resolve(strict=True)
+            if not existing.is_file() or existing.stat().st_size > 4 << 20:
+                parser.error("Expected a regular catalog file up to 4 MiB")
+            # Stage a snapshot. The server validates this exact copy at startup.
+            shutil.copyfile(existing, catalog)
+        elif entries:
+            catalog.write_text(payload, encoding="utf-8")
+        if catalog.exists():
+            args.extend(["--release-catalog", str(catalog)])
+        verify(binary, args)
+        print(f"Verified {host} stdio server, tool inventory, SHA-256, cached query and single-file access.")
+        if options.verify_only:
+            return
+        root = options.install_dir.expanduser().resolve() / host
+        installed = install_file(binary, root, executable=True)
+        if catalog.exists():
+            args[-1] = str(install_file(catalog, root))
+        verify(installed, args)
+        register(options.name, installed, args, options.replace)
+        print(f"Verified Codex registration for {options.name} at {installed}. Restart existing clients.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError,
+            tarfile.TarError, zipfile.BadZipFile) as error:
+        sys.exit(f"Installation failed. {error}")

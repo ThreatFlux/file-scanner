@@ -102,17 +102,17 @@ def exchange(binary, fixture, cache_dir):
     return run_session(binary, fixture.parent, cache_dir, requests_for(fixture))
 
 
-def run_session(binary, root, cache_dir, messages):
+def run_session(binary, root, cache_dir, messages, *, server_args=None):
     """Send `messages` in order to one `mcp-stdio` server confined to `root`; answers by id."""
     binary = Path(binary).resolve(strict=True)
-    if binary.name != "file-scanner" or not binary.is_file():
+    if binary.name not in ("file-scanner", "file-scanner.exe") or not binary.is_file():
         raise ValueError("Pass a local file-scanner build artifact")
     env = dict(os.environ, FILE_SCANNER_CACHE_DIR=str(cache_dir))
-    # The caller chooses its local build directory; executable/arguments are fixed
-    # apart from the temporary directories made by the caller, shell expansion is
-    # disabled, and every wait is bounded. No remote input is used.
+    # Only local operator-supplied arguments. Never interpolate the sample or
+    # output into a shell command. Each wait is bounded.
+    args = ["--allow-root", str(root)] if server_args is None else server_args
     server = subprocess.Popen(  # nosec B603
-        ["./file-scanner", "mcp-stdio", "--allow-root", str(root)], cwd=binary.parent,
+        [str(binary), "mcp-stdio", *args], cwd=binary.parent,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, shell=False, env=env,
     )

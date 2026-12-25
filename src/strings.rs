@@ -1,3 +1,5 @@
+mod highlights;
+
 use anyhow::Result;
 use encoding_rs::{UTF_16BE, UTF_16LE};
 use regex::bytes::Regex;
@@ -98,6 +100,9 @@ pub struct StringScan {
     /// Why the list is short, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Diverse evidence from the full pass, including entries past the list cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<FoundString>,
     pub strings: Vec<FoundString>,
 }
 
@@ -220,6 +225,7 @@ struct Collector<'l, 'f> {
     total: usize,
     ascii: usize,
     utf16: usize,
+    highlights: highlights::Highlights,
     plain_kept: usize,
     categorized_kept: usize,
     category_counts: BTreeMap<String, usize>,
@@ -243,6 +249,9 @@ impl Collector<'_, '_> {
                 .category_counts
                 .entry(category.to_string())
                 .or_default() += 1;
+        }
+        if self.limits.only.is_none() {
+            self.highlights.observe(offset, encoding, value, category);
         }
         let room = if category.is_some() {
             self.categorized_kept < self.limits.keep_categorized
@@ -288,6 +297,7 @@ pub fn scan_bytes_limited(
         total: 0,
         ascii: 0,
         utf16: 0,
+        highlights: highlights::Highlights::default(),
         plain_kept: 0,
         categorized_kept: 0,
         category_counts: BTreeMap::new(),
@@ -374,6 +384,7 @@ pub fn scan_bytes_limited(
         utf16_count: collector.utf16,
         category_counts: collector.category_counts,
         kept,
+        highlights: collector.highlights.finish(),
         truncated,
         input_truncated: false,
         note,
@@ -390,7 +401,15 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         (r"(?i)(?:password|passwd|pwd)\s*[:=]\s*\S+", "Password"),
         (r"(?i)(?:api[_-]?key|apikey)\s*[:=]\s*\S+", "API Key"),
         (r"(?i)(?:secret|token)\s*[:=]\s*\S+", "Secret/Token"),
-        (r"[A-Z]{3,}_[A-Z_]{3,}", "Environment Variable"),
+        (r"[A-Z]{2,}_[A-Z_]{3,}", "Environment Variable"),
+        (
+            r"(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d+\.\d+|/cmd/[\w.-]+$)",
+            "Build",
+        ),
+        (
+            r"(?i)(?:^\$ [a-z][\w.-]+ |(?:^|\s)(?:powershell|cmd\.exe|/bin/(?:ba)?sh|curl|wget|ssh)\s+)",
+            "Command",
+        ),
         (r"(?i)copyright\s+.*\d{4}", "Copyright"),
         (r"(?i)version\s*[:=]?\s*\d+\.\d+", "Version"),
         (r"(?:/[a-zA-Z0-9._-]+){3,}", "File Path"),
@@ -409,7 +428,7 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
 });
 
 /// The category of `s`: the first pattern that matches.
-fn category_of(s: &str) -> Option<&'static str> {
+pub(crate) fn category_of(s: &str) -> Option<&'static str> {
     // Compiling these patterns for every extracted string dominated string
     // extraction (about 2.6 ms per string), so they are compiled once.
     CATEGORY_PATTERNS
@@ -526,7 +545,7 @@ mod tests {
     fn test_category_patterns_all_compile() {
         // categorize_string skips a pattern that fails to compile, so a broken
         // edit would silently drop a category; every pattern must compile.
-        assert_eq!(CATEGORY_PATTERNS.len(), 12);
+        assert_eq!(CATEGORY_PATTERNS.len(), 14);
     }
 
     #[test]

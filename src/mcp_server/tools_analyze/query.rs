@@ -90,11 +90,11 @@ pub(super) fn string_filter(
     let encoding = params.encoding.map(str::to_string);
     Ok(move |found: &crate::strings::FoundString| {
         if let Some(wanted) = &category {
-            if !found
-                .category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(wanted))
-            {
+            if !crate::mcp_server::string_filters::category_matches(
+                &found.value,
+                found.category.as_deref(),
+                wanted,
+            ) {
                 return false;
             }
         }
@@ -228,9 +228,11 @@ pub(super) fn answer(
         .filter(|(_, item)| {
             if let Some(wanted) = params.category {
                 let ok = if is_strings {
-                    item.get("category")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.eq_ignore_ascii_case(wanted))
+                    crate::mcp_server::string_filters::category_matches(
+                        item["value"].as_str().unwrap_or_default(),
+                        item["category"].as_str(),
+                        wanted,
+                    )
                 } else {
                     category_matches(item, wanted)
                 };
@@ -345,7 +347,7 @@ pub(super) fn answer(
                 ("file", counted)
             };
             paged["note"] = format!(
-                "No row has category '{wanted}'. Categories in this {where_}: {}.",
+                "No row matched the filters including category '{wanted}'. Categories in this {where_}: {}.",
                 if names.is_empty() {
                     "none".to_string()
                 } else {

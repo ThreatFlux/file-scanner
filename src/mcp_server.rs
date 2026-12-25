@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 pub mod output;
 pub mod paths;
+pub mod provenance;
 pub mod state;
+mod string_filters;
 pub(crate) mod tools_analyze;
 pub(crate) mod tools_documents;
 pub(crate) mod tools_formats;
@@ -161,7 +163,7 @@ fn drop_numeric_formats_in(value: &mut serde_json::Value) {
 /// What the server tells a client at `initialize` (and `server/discover`).
 pub const INSTRUCTIONS: &str = "File Scanner is a static analyzer for files and packages (nothing is executed). \
 Call analyze_file first with only a path: it returns a small overview (type, hashes, headline facts, \
-the most telling strings) and `next_steps` naming the right next call. Then dig in: analyze_file with \
+ranked strings, build identity and offline release matches) and `next_steps`. Use profile triage for explained threat findings, deep for behavior and dependencies or forensic for every section. Then dig in: analyze_file with \
 `sections: [...]` returns a summary of those sections, and query_analysis pages and filters their lists \
 (strings, symbols, imports, functions, findings ...). `all: true` runs every analysis once, still \
 answers with summaries, and makes the later query_analysis and disassemble calls on that \

@@ -158,8 +158,16 @@ impl FileScannerMcp {
 pub struct SearchStringsRequest {
     #[schemars(description = "Case-insensitive substring to look for")]
     pub query: Option<String>,
-    #[schemars(description = "Regular expression (Rust syntax) matched against each string")]
-    pub regex: Option<String>,
+    #[schemars(description = "Alias for query, as in query_analysis")]
+    pub filter: Option<String>,
+    #[schemars(
+        description = "A Rust regex pattern, or true to treat filter or query as the pattern"
+    )]
+    pub regex: Option<super::string_filters::Pattern>,
+    #[schemars(
+        description = "File only: ascii, utf16le or utf16be. Uses the full string scanner."
+    )]
+    pub encoding: Option<String>,
     #[schemars(
         description = "Absolute path of one file to search (its strings are extracted and cached \
                        on first use). Omit to search every string indexed this session"
@@ -174,7 +182,10 @@ pub struct SearchStringsRequest {
     pub min_entropy: Option<f64>,
     #[schemars(description = "Keep only strings flagged suspicious")]
     pub suspicious_only: Option<bool>,
-    #[schemars(description = "With file_path: shortest string to extract (2 to 256, default 4)")]
+    #[serde(alias = "min_string_length")]
+    #[schemars(
+        description = "With file_path: shortest string to extract (2 to 256, default 4, alias min_string_length)"
+    )]
     pub min_length: Option<usize>,
     #[schemars(description = "Number of matches to skip (default 0)")]
     pub offset: Option<usize>,
@@ -545,7 +556,7 @@ struct Group {
     value: String,
     offsets: Vec<usize>,
     count: usize,
-    utf16: bool,
+    encoding: &'static str,
 }
 
 fn compile_regex(pattern: &str) -> Result<regex::Regex, String> {
@@ -575,7 +586,11 @@ fn entry_accepted(
     suspicious_only: bool,
 ) -> bool {
     category.is_none_or(|wanted| {
-        entry
+        super::string_filters::category_matches(
+            &entry.value,
+            crate::strings::category_of(&entry.value),
+            wanted,
+        ) || entry
             .categories
             .iter()
             .any(|c| c.eq_ignore_ascii_case(wanted))
@@ -585,6 +600,11 @@ fn entry_accepted(
 
 fn sorted_categories(entry: &StringEntry) -> Vec<&str> {
     let mut categories: Vec<&str> = entry.categories.iter().map(String::as_str).collect();
+    if let Some(primary) = crate::strings::category_of(&entry.value) {
+        if !categories.iter().any(|c| c.eq_ignore_ascii_case(primary)) {
+            categories.push(primary);
+        }
+    }
     categories.sort_unstable();
     categories
 }
@@ -744,10 +764,30 @@ impl FileScannerMcp {
             Err(message) => return tool_error(message),
         };
         let suspicious_only = request.suspicious_only.unwrap_or(false);
-        let query = request.query.as_deref().filter(|q| !q.is_empty());
+        let (query, expression) = match super::string_filters::filters(
+            request.query.as_deref(),
+            request.filter.as_deref(),
+            request.regex.as_ref(),
+        ) {
+            Ok(parts) => parts,
+            Err(message) => return tool_error(message),
+        };
+        if let Some(encoding) = request.encoding.as_deref() {
+            if request.file_path.is_none()
+                || !matches!(
+                    encoding.to_ascii_lowercase().as_str(),
+                    "ascii" | "utf16le" | "utf16be"
+                )
+            {
+                return tool_error(
+                    "encoding requires file_path and one of ascii, utf16le, utf16be.",
+                );
+            }
+        }
         let category = request.category.as_deref().filter(|c| !c.is_empty());
         if query.is_none()
-            && request.regex.is_none()
+            && expression.is_none()
+            && request.encoding.is_none()
             && category.is_none()
             && request.min_entropy.is_none()
             && !suspicious_only
@@ -767,7 +807,7 @@ impl FileScannerMcp {
                 );
             }
         }
-        let pattern = match request.regex.as_deref().map(compile_regex).transpose() {
+        let pattern = match expression.map(compile_regex).transpose() {
             Ok(pattern) => pattern,
             Err(message) => return tool_error(message),
         };
@@ -842,6 +882,7 @@ impl FileScannerMcp {
         let query = query.map(str::to_lowercase);
         let category = request.category.clone().filter(|c| !c.is_empty());
         let min_entropy = request.min_entropy;
+        let encoding = request.encoding.clone();
         let display_path = path.to_string_lossy().into_owned();
         let started = Instant::now();
         let outcome = self
@@ -876,6 +917,37 @@ impl FileScannerMcp {
                     &key,
                 );
 
+                // A cut index can miss a build record near EOF or a substring
+                // in a long printable run. Re-scan before applying the keep cap.
+                let cut = index["index_truncated"] == true || index["values_cut"].as_u64().unwrap_or(0) > 0;
+                let targeted = query.is_some() || pattern.is_some() || category.is_some();
+                let rescan = encoding.is_some() || (cut && targeted && index["file_size"].as_u64().unwrap_or(0) <= MAX_INDEX_SCAN_BYTES);
+                let filtered;
+                let mut scan_note = None;
+                let mut scan_count = None;
+                let strings = if rescan {
+                    let accept = |row: &crate::strings::FoundString| {
+                        encoding.as_deref().is_none_or(|enc| row.encoding.name().eq_ignore_ascii_case(enc))
+                            && query.as_ref().is_none_or(|q| row.value.to_ascii_lowercase().contains(q))
+                            && pattern.as_ref().is_none_or(|p| p.is_match(&row.value))
+                            && category.as_ref().is_none_or(|c| super::string_filters::category_matches(
+                                &row.value, row.category.as_deref(), c))
+                    };
+                    let scan = crate::strings::scan_strings_limited(&path, min_len, &crate::strings::ScanLimits {
+                        only: Some(&accept), ..Default::default()
+                    }).map_err(|e| format!("Could not rescan strings: {e}"))?;
+                    if scan.input_truncated || scan.kept >= crate::strings::KEEP_PLAIN.min(crate::strings::KEEP_CATEGORIZED) {
+                        scan_note = Some("Filtered results may be incomplete. Narrow the filter. The scanner reads up to 512 MiB and keeps at most 50,000 plain and 50,000 categorized matches.");
+                    }
+                    scan_count = Some(scan.total_count);
+                    filtered = scan.strings.into_iter().map(|row| {
+                        json!([row.offset, row.encoding.name(), row.value])
+                    }).collect::<Vec<_>>();
+                    filtered.as_slice()
+                } else {
+                    strings
+                };
+
                 // Group by value, in order of first appearance.
                 let wants_class = category.is_some() || min_entropy.is_some() || suspicious_only;
                 let mut order: Vec<Group> = Vec::new();
@@ -896,7 +968,9 @@ impl FileScannerMcp {
                             value: value.to_string(),
                             offsets: Vec::new(),
                             count: 0,
-                            utf16: item[1].as_u64() == Some(1),
+                            encoding: if item[1] == "utf16be" { "utf16be" }
+                                else if item[1] == "utf16le" || item[1] == 1 { "utf16le" }
+                                else { "ascii" },
                         });
                         order.len() - 1
                     });
@@ -927,7 +1001,12 @@ impl FileScannerMcp {
                             }
                             ok
                         }
-                        None => false,
+                        // A long run can exceed the tracker's value cap.
+                        // The primary label is still available to category searches.
+                        None => min_entropy.is_none() && !suspicious_only
+                            && category.as_deref().is_some_and(|c|
+                                super::string_filters::category_matches(
+                                    &group.value, crate::strings::category_of(&group.value), c)),
                     });
                 }
 
@@ -943,7 +1022,7 @@ impl FileScannerMcp {
                             "offset": group.offsets.first(),
                             "offsets": group.offsets,
                             "count": group.count,
-                            "encoding": if group.utf16 { "utf16le" } else { "ascii" },
+                            "encoding": group.encoding,
                         });
                         if cut {
                             item["value_cut"] = true.into();
@@ -956,6 +1035,8 @@ impl FileScannerMcp {
                             item["categories"] = json!(sorted_categories(&entry));
                             item["entropy"] = ((entry.entropy * 100.0).round() / 100.0).into();
                             item["suspicious"] = entry.is_suspicious.into();
+                        } else if let Some(label) = crate::strings::category_of(&group.value) {
+                            item["categories"] = json!([label]);
                         }
                         item
                     })
@@ -969,7 +1050,7 @@ impl FileScannerMcp {
                     "file_path": display_path,
                     "sha256": sha256,
                     "cache": cache_state,
-                    "strings_in_file": strings.len(),
+                    "strings_in_file": index["strings"].as_array().map_or(0, Vec::len),
                     "scanned_bytes": index["scanned_bytes"],
                     "items": items,
                     "total": total,
@@ -1026,8 +1107,36 @@ impl FileScannerMcp {
                     )
                     .into();
                 }
+                if let Some(count) = scan_count {
+                    out["rescanned"] = true.into();
+                    out["strings_in_file"] = count.into();
+                    out["scanned_bytes"] = index["file_size"].as_u64().unwrap_or(0)
+                        .min(crate::strings::MAX_SCAN_BYTES).into();
+                    if let Some(note) = scan_note {
+                        out["scan_note"] = note.into();
+                    }
+                    if let Some(note) = out.get_mut("note") {
+                        *note = "The session index is bounded. The rest are not searchable in that index, so this query rescanned the file.".into();
+                    }
+                    if out.get("values_note").is_some() {
+                        out["values_note"] = "Long values were cut in the session index. This search used the full runs.".into();
+                    }
+                }
+                if total == 0 {
+                    out["hint"] = "Try a shorter substring or remove category, encoding and entropy filters.".into();
+                    out["next_steps"] = json!([{
+                        "tool": "query_analysis", "arguments": {"file_path":display_path, "section":"strings", "list":"highlights", "min_string_length":min_len},
+                        "gives": "ranked strings and categories in this file"
+                    }]);
+                }
                 if let Some(first) = out["items"].get(0).map(|row| row["value"].clone()) {
-                    if first.is_string() {
+                    if rescan {
+                        out["next_steps"] = json!([{
+                            "tool": "query_analysis",
+                            "arguments": {"file_path":display_path, "section":"strings", "filter":first, "min_string_length":min_len},
+                            "gives": "individual occurrences in the file including rows outside the session index"
+                        }]);
+                    } else if first.is_string() {
                         out["next_steps"] = json!([{
                             "tool": "string_details",
                             "arguments": {"value": first},

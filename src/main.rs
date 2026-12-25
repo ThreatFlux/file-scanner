@@ -173,12 +173,17 @@ struct Args {
 /// subcommands).
 #[derive(clap::Args, Debug)]
 struct ScopeArgs {
-    /// Directory the tools may read; repeatable. When any is set, every tool path
-    /// must resolve (symlinks and `..` included) to a location under one of them.
-    /// Without this option the environment variable FILE_SCANNER_ALLOWED_ROOTS
-    /// (`:`-separated) is used; with neither, every readable path is allowed.
+    /// Directory the tools may read. Repeatable and additive with --allow-file.
+    /// With neither scope flag, use FILE_SCANNER_ALLOWED_ROOTS if configured.
+    /// Otherwise every readable path is allowed.
     #[arg(long = "allow-root", value_name = "DIR")]
     allow_root: Vec<PathBuf>,
+    /// Grant a single existing regular file without granting its parent. Repeatable.
+    #[arg(long, value_name = "FILE")]
+    allow_file: Vec<PathBuf>,
+    /// Operator-supplied JSON catalog of release SHA-256 digests for offline comparison.
+    #[arg(long, value_name = "FILE")]
+    release_catalog: Option<PathBuf>,
     /// Directory for cached results (private, mode 0700). Default: the user's cache
     /// directory; environment variable FILE_SCANNER_CACHE_DIR
     #[arg(long = "cache-dir", value_name = "DIR")]
@@ -265,8 +270,20 @@ impl HttpArgs {
 async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
     const MIB: u64 = 1024 * 1024;
     let mut config = mcp_server::StateConfig::from_env();
-    if !scope.allow_root.is_empty() {
+    if !scope.allow_root.is_empty() || !scope.allow_file.is_empty() {
         config.allow_roots = scope.allow_root;
+    }
+    for file in scope.allow_file {
+        let canonical = file.canonicalize()?;
+        anyhow::ensure!(
+            canonical.is_file(),
+            "--allow-file requires a regular file: {}",
+            file.display()
+        );
+        config.allow_files.push(canonical);
+    }
+    if let Some(path) = scope.release_catalog {
+        config.releases = mcp_server::provenance::ReleaseCatalog::load(&path)?;
     }
     if let Some(dir) = scope.cache_dir {
         config.cache_dir = dir;
@@ -279,6 +296,10 @@ async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
             }
         }
         isolation::IsolationProfile::Bwrap => {
+            anyhow::ensure!(
+                config.allow_files.is_empty(),
+                "--isolation bwrap requires directory roots and does not support --allow-file"
+            );
             // The roots are opened now; every file is later opened beneath them.
             let memory_bytes = scope
                 .analysis_memory_mb

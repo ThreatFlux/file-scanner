@@ -108,6 +108,15 @@ file-scanner file.bin --format yaml
 
 ### MCP server
 
+From this checkout, install and verify a native Codex server with access to one directory.
+
+```bash
+python3 scripts/install-mcp.py --allow-root "$HOME/samples"
+```
+
+Use `--allow-file /absolute/path` to grant one file or `--verify-only` to test without changing Codex.
+The [Codex guide](docs/MCP.md#codex) covers profiles, ranked strings and offline release matching.
+
 ```bash
 # stdio: the client starts the server as a child process
 claude mcp add file-scanner -- /absolute/path/to/file-scanner mcp-stdio
@@ -116,7 +125,7 @@ claude mcp add file-scanner -- /absolute/path/to/file-scanner mcp-stdio
 file-scanner mcp-http --port 3000
 ```
 
-Setup for Claude Code, Claude Desktop, Cursor and VS Code, the tool reference, worked examples, the security model
+Setup for Codex, Claude Code, Claude Desktop, Cursor and VS Code, the tool reference, worked examples, the security model
 and the limits are in [docs/MCP.md](docs/MCP.md). The HTTP server has no token by default: if you expose it, set
 `--auth-token` and `--allow-root` (see [Docker](#docker) and the guide).
 

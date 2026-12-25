@@ -350,7 +350,7 @@ fn entry_check_for(
     config: &crate::mcp_server::state::StateConfig,
     root: &std::path::Path,
 ) -> EntryCheck {
-    let policy = PathPolicy::new(config.allow_roots.clone());
+    let policy = PathPolicy::new(config.allow_roots.clone()).with_files(&config.allow_files);
     let root = root.to_path_buf();
     EntryCheck(Arc::new(move |path, file_type, is_symlink| {
         policy.check_entry(&root, path, file_type, is_symlink)

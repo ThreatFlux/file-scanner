@@ -6,6 +6,7 @@
 //! cache, the side effects the REST routes depend on, and the output budget.
 
 mod compare;
+mod insights;
 mod inspect;
 mod isolated;
 mod llm;
@@ -32,6 +33,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::insights::Profile;
 use self::sections::{Ctx, Engine, Failure, Options, Planned, ANALYSES};
 use super::{
     output::{
@@ -65,10 +67,10 @@ pub const MAX_HEX_DUMP_BYTES: usize = 1024 * 1024;
 /// Most bytes one `analyze_file` hex dump covers; read_hex pages further.
 pub const ANALYZE_HEX_DUMP_MAX: usize = 4096;
 
-const ANALYZE_FILE_DESCRIPTION: &str = "START HERE. Triage overview of a file: size, type, mime, \
+const ANALYZE_FILE_DESCRIPTION: &str = "START HERE. Pass profile quick (overview), triage (explained rule scan), deep (enhanced scan, dependencies and behavior) or forensic (full analysis). Offline release matching and embedded build identity are in the overview. File facts include size, type, mime, \
 sha256 and md5, format facts (architecture, compiler, stripped), signature state, entropy headline, \
 counts of strings, functions and imports, the most telling categorized strings (URLs, IPs, paths, \
-secrets), and `next_steps` naming the exact call for each deeper analysis. With no section \
+secrets), and `next_steps` naming the exact call for each deeper analysis. With no profile or section \
 named it never runs the heavy analyses. Name sections (`sections: [\"symbols\", \"vulnerabilities\"]`, \
 or the boolean flags, or `all: true`) to run them: each one is computed in full, cached by the \
 file's SHA-256, and returned as a SUMMARY (headline numbers, top few items, total counts); `all: true` \
@@ -85,7 +87,7 @@ query_analysis to dig in, llm_analyze_file for a YARA-oriented digest, or yara_s
 
 const QUERY_ANALYSIS_DESCRIPTION: &str = "Dig into one section of a file: page and filter its \
 lists. Call analyze_file first (its `next_steps` name the section and list to ask for). Sections \
-and lists: strings (strings; filter = substring or regex on the text, category = URL | IP Address | \
+and lists: strings (strings in file order or highlights ranked by relevance; filter = substring or regex on the text, category = URL | IP Address | \
 Email | Password | API Key | Secret/Token | File Path | ..., encoding = ascii | utf16le | utf16be; \
 every row has offset, encoding, value, category), binary_info (sections, imports, exports), symbols \
 (functions, imports, exports, global_variables, cross_references), control_flow (functions: one \
@@ -93,7 +95,7 @@ summary row per function), vulnerabilities, code_quality (functions, quality_iss
 (dependencies, compliance_issues), entropy (sections, high_entropy_regions), disassembly (functions, \
 instructions, suspicious_patterns; one function at a time via `filter`), call_graph (functions, edges, \
 unreachable_functions), taint (flows, vulnerabilities, sources, sinks, sanitizers), threats and \
-enhanced_threats (matches, indicators), behavioral (findings, plus each group), yara_indicators. The answer is `{items, \
+enhanced_threats (matches, indicators, evidence; enhanced also has engine_matches and engine_evidence), behavioral (findings, plus each group), yara_indicators. The answer is `{items, \
 total, returned, offset, next_offset, cache}`: `total` counts the rows that match, `next_offset` asks \
 for the next page. A section the file's cache already holds is answered at once (`cache: \"hit\"`); \
 otherwise it is computed and cached (`cache: \"miss\"`). Rows are compact; `detail: true` returns the \
@@ -233,6 +235,14 @@ impl FileScannerMcp {
 
 /// The sections an `analyze_file` call asks for, in result order.
 fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> {
+    if let Some(digest) = &args.expected_sha256 {
+        if !super::provenance::is_sha256(digest) {
+            return Err(
+                "expected_sha256 must contain exactly 64 hexadecimal digits for the file itself."
+                    .into(),
+            );
+        }
+    }
     let all = args.all.unwrap_or(false);
     let flag = |name: &str| {
         match name {
@@ -260,6 +270,7 @@ fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> 
     };
     let dump_asked = args.hex_dump.unwrap_or(false)
         || all
+        || args.profile == Some(Profile::Forensic)
         || args
             .sections
             .iter()
@@ -283,11 +294,18 @@ fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> 
         };
         named.push(found);
     }
-    Ok(ANALYSES
+    let selected: Vec<_> = ANALYSES
         .iter()
         .copied()
         .filter(|name| all || flag(name) || named.contains(name))
-        .collect())
+        .collect();
+    if let Some(profile) = args.profile {
+        if !selected.is_empty() {
+            return Err("Choose a profile or explicit sections, flags or all. Remove profile to select individual analyses.".into());
+        }
+        return Ok(profile.sections().to_vec());
+    }
+    Ok(selected)
 }
 
 /// A section summary as scalars and list lengths only: arrays become
@@ -379,6 +397,11 @@ impl FileScannerMcp {
         // never an analysis in this process. The path is not resolved, stat'ed
         // or opened here: the sandbox admits it by one descriptor.
         if self.state.sandbox().is_some() {
+            if request.expected_sha256.is_some() || request.profile.is_some() {
+                return tool_error(
+                    "Isolation supports only sections: [\"metadata\"]. Compare its sha256 locally.",
+                );
+            }
             return self
                 .run_isolated_analyze_file(&raw_path, &names, budget, &raw_args, started)
                 .await;
@@ -392,6 +415,9 @@ impl FileScannerMcp {
         };
 
         if path.is_dir() {
+            if request.expected_sha256.is_some() || request.profile.is_some() {
+                return tool_error("Profiles and expected_sha256 take one file. Omit them to list a directory, then pass one listed file_path.");
+            }
             let recursive = request.recursive.unwrap_or(false);
             // The path policy is applied entry by entry while the table walks
             // (see `triage::table`), not by a whole-tree pass first.
@@ -506,7 +532,7 @@ impl FileScannerMcp {
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let mut tracker_source: Option<Arc<Value>> = None;
                 let mut value;
-                if names.is_empty() {
+                if names.is_empty() || request.profile.is_some() {
                     let overview = sections::overview(
                         &mut engine,
                         &path,
@@ -518,6 +544,42 @@ impl FileScannerMcp {
                     );
                     tracker_source = overview.strings;
                     value = Value::Object(overview.value);
+                    if let Some(profile) = request.profile {
+                        value["profile"] = serde_json::json!(profile);
+                        for name in &names {
+                            let planned = sections::plan(name, &options, &file_path, mtime_ns);
+                            match engine.load(&planned) {
+                                Ok(section) => {
+                                    if matches!(*name, "threats" | "enhanced_threats") {
+                                        value[name] = insights::findings(&section);
+                                    } else {
+                                        let summary = sections::summarize(name, &section);
+                                        if profile == Profile::Forensic
+                                            && value.get(*name).is_some()
+                                        {
+                                            value["section_counts"][name] = counts_only(&summary);
+                                        } else if profile == Profile::Forensic {
+                                            value[name] = counts_only(&summary);
+                                        } else {
+                                            value[name] = summary;
+                                        }
+                                    }
+                                }
+                                Err(Failure::Error(message)) => {
+                                    value["errors"][name] = message.into()
+                                }
+                                Err(Failure::NotApplicable(message)) => {
+                                    value["notes"][name] = message.into()
+                                }
+                            }
+                        }
+                    }
+                    insights::enrich(
+                        &mut value,
+                        &state.config().releases,
+                        request.expected_sha256.as_deref(),
+                    );
+                    insights::fit_profile(&mut value, budget);
                 } else {
                     let mut out = serde_json::Map::new();
                     out.insert("file_path".into(), file_path.clone().into());
@@ -573,6 +635,9 @@ impl FileScannerMcp {
                         out.insert("next_steps".into(), steps.into());
                     }
                     value = Value::Object(out);
+                    if let Some(expected) = &request.expected_sha256 {
+                        value["expected_sha256_match"] = expected.eq_ignore_ascii_case(&sha).into();
+                    }
                     // Many sections at a small budget: keep every section but
                     // as counts only, so the answer stays structured.
                     let fits = serde_json::to_string(&value).map_or(0, |t| t.len()) <= budget;
@@ -644,6 +709,15 @@ impl FileScannerMcp {
             Ok(parsed) => parsed,
             Err(message) => return tool_error(message),
         };
+        let (literal, expression) = match super::string_filters::filters(
+            request.query.as_deref(), request.filter.as_deref(), request.regex.as_ref(),
+        ) {
+            Ok((Some(_), Some(_))) => return tool_error("query_analysis takes one matcher. Pass regex alone, or use search_strings for a substring and a separate pattern."),
+            Ok(parts) => parts,
+            Err(message) => return tool_error(message),
+        };
+        let filter = literal.or(expression).map(str::to_owned);
+        let use_regex = expression.is_some();
         let section = request.section.trim().to_lowercase().replace('-', "_");
         let Some(name) = ANALYSES.iter().copied().find(|a| *a == section) else {
             return tool_error(format!(
@@ -707,8 +781,8 @@ impl FileScannerMcp {
                 })?;
                 let params = query::Params {
                     list: request.list.as_deref(),
-                    filter: request.filter.as_deref(),
-                    regex: request.regex.unwrap_or(false),
+                    filter: filter.as_deref(),
+                    regex: use_regex,
                     category: request.category.as_deref(),
                     encoding: request.encoding.as_deref(),
                     offset: request.offset.unwrap_or(0),
@@ -722,7 +796,8 @@ impl FileScannerMcp {
                 let narrowed = params.filter.is_some_and(|f| !f.is_empty())
                     || params.category.is_some()
                     || params.encoding.is_some();
-                if name == "strings"
+                let raw_list = name == "strings" && params.list != Some("highlights");
+                if raw_list
                     && narrowed
                     && section.get("truncated").and_then(Value::as_bool) == Some(true)
                 {
@@ -762,7 +837,7 @@ impl FileScannerMcp {
                         value["unfiltered_total"] = section["total_count"].clone();
                         value["strings_in_file"] = section["total_count"].clone();
                     }
-                    if name == "strings"
+                    if raw_list
                         && !rescanned
                         && section.get("truncated").and_then(Value::as_bool) == Some(true)
                     {
@@ -817,6 +892,13 @@ impl FileScannerMcp {
                             None => cut,
                         }
                         .into();
+                    }
+                    if name == "strings" && value["total"] == 0 && narrowed {
+                        value["hint"] = "No matching string. Try a shorter substring without anchors, category or encoding filters. Inspect the ranked strings first.".into();
+                        value["next_steps"] = serde_json::json!([{
+                            "tool": "query_analysis", "arguments":{"file_path":file_path,"section":"strings","list":"highlights","min_string_length": options.min},
+                            "gives":"available categories and ranked evidence"
+                        }]);
                     }
                     value["file_path"] = file_path.clone().into();
                     value["cache"] = cache_state.into();
@@ -1076,6 +1158,14 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeFileArgs {
     #[schemars(
+        description = "Single file preset: quick (overview), triage (overview plus explained built-in rule matches), deep (enhanced threats, dependencies and behavior), forensic (all sections, compact counts). Omit when selecting explicit sections."
+    )]
+    pub profile: Option<Profile>,
+    #[schemars(
+        description = "Optional known SHA-256 of the individual file, 64 hex digits. Separate from the operator's release catalog."
+    )]
+    pub expected_sha256: Option<String>,
+    #[schemars(
         description = "Absolute path of the file to analyze (a leading ~/ is expanded). A directory returns a paged triage table, one row per file"
     )]
     pub file_path: String,
@@ -1170,22 +1260,27 @@ pub struct QueryAnalysisRequest {
     )]
     pub section: String,
     #[schemars(
-        description = "List inside the section (default: its main list; see the description)"
+        description = "List inside the section. For strings, choose highlights for ranked excerpts or strings for raw rows in file order (default)."
     )]
     pub list: Option<String>,
     #[schemars(
         description = "Keep only rows containing this text (case-insensitive), or matching it when regex is true. For strings it is matched against the string's text"
     )]
     pub filter: Option<String>,
-    #[schemars(description = "Treat filter as a regular expression (default false)")]
-    pub regex: Option<bool>,
+    #[schemars(description = "Alias for filter, as in search_strings")]
+    pub query: Option<String>,
+    #[schemars(
+        description = "Pass a pattern string, or true to treat filter or query as a Rust regex"
+    )]
+    pub regex: Option<super::string_filters::Pattern>,
     #[schemars(
         description = "Keep only rows of this category (strings: URL, IP Address, Email, ...; vulnerabilities: category or severity; others: their type field)"
     )]
     pub category: Option<String>,
     #[schemars(description = "Strings only: ascii, utf16le or utf16be")]
     pub encoding: Option<String>,
-    #[schemars(description = "Strings only: minimum string length (default 4)")]
+    #[serde(alias = "min_length")]
+    #[schemars(description = "Strings only: minimum string length (default 4, alias min_length)")]
     pub min_string_length: Option<usize>,
     #[schemars(description = "Rows to skip (default 0)")]
     pub offset: Option<usize>,
