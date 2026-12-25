@@ -13,7 +13,9 @@ const MAX_VALUE: usize = 144;
 // in particular in Go binaries, where the strings are stored back to back.
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-    r"(?P<url>(?i:https?)://(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|(?i:localhost)\b|(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b)(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
+    r"(?P<url>(?i:https?)://(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|(?i:localhost)\b",
+    r"|(?P<ipv4>(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b|\[(?P<ipv6>[a-fA-F0-9:.]{2,45})\])",
+    r"(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
     r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET))",
     r"|(?P<command>(?:^|\$ )(?:[a-z][\w.-]{1,19} [a-z][a-z-]{1,20} (?:[a-z-][\w-]*|--[\w-]+))(?: --[\w-]+)?)",
@@ -22,10 +24,12 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn token_kind(captures: &regex::Captures<'_>) -> Option<(u8, &'static str)> {
-    if let Some(url) = captures.name("url") {
-        let host = url.as_str().split_once("://")?.1.split([':', '/']).next()?;
-        if host.bytes().all(|c| c == b'.' || c.is_ascii_digit()) {
-            host.parse::<std::net::Ipv4Addr>().ok()?;
+    if captures.name("url").is_some() {
+        if let Some(host) = captures.name("ipv4") {
+            host.as_str().parse::<std::net::Ipv4Addr>().ok()?;
+        }
+        if let Some(host) = captures.name("ipv6") {
+            host.as_str().parse::<std::net::Ipv6Addr>().ok()?;
         }
         return Some((0, "URL"));
     }
@@ -41,6 +45,20 @@ fn token_kind(captures: &regex::Captures<'_>) -> Option<(u8, &'static str)> {
         }
     }
     Some((3, "Command"))
+}
+
+// Clip a long path only after the entire host and port fit in the
+// excerpt. Leave oversized authorities for the length check in insert.
+fn url_excerpt(url: &str) -> &str {
+    let excerpt = url
+        .get(..MAX_VALUE)
+        .filter(|prefix| {
+            prefix
+                .split_once("://")
+                .is_some_and(|(_, rest)| rest.contains('/'))
+        })
+        .unwrap_or(url);
+    excerpt.trim_end_matches(['.', '-'])
 }
 
 // Concatenated string tables can turn versions into IPs and SSH algorithm
@@ -136,7 +154,7 @@ impl Highlights {
                     continue;
                 };
                 let value = if kind.1 == "URL" {
-                    token.as_str().trim_end_matches(['.', '-'])
+                    url_excerpt(token.as_str())
                 } else {
                     token.as_str()
                 };
@@ -267,6 +285,54 @@ mod tests {
             ranked.observe(0, StringEncoding::Ascii, url, None);
             assert_eq!(ranked.finish()[0].value, url);
         }
+    }
+
+    #[test]
+    fn ranked_urls_keep_valid_bracketed_ipv6_endpoints_and_offsets() {
+        let data = b"see https://[2001:db8::1]/payload\0http://[::1]:8080/ready\0\
+                     HTTP://[::FFFF:192.0.2.1]:443\0https://[abcd:::1]/bad\0http://[127.0.0.1]\0";
+        let scan = scan_bytes_limited(
+            data,
+            4,
+            &ScanLimits {
+                keep_plain: 0,
+                keep_categorized: 0,
+                only: None,
+            },
+        )
+        .unwrap();
+        let urls: Vec<_> = scan
+            .highlights
+            .iter()
+            .filter(|row| row.category.as_deref() == Some("URL"))
+            .collect();
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[0].offset, 4);
+        assert_eq!(urls[0].value, "https://[2001:db8::1]/payload");
+        assert_eq!(urls[1].value, "http://[::1]:8080/ready");
+        assert_eq!(urls[2].value, "HTTP://[::FFFF:192.0.2.1]:443");
+        for row in urls {
+            assert_eq!(
+                &data[row.offset..row.offset + row.value.len()],
+                row.value.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn long_paths_preserve_the_whole_ipv6_authority() {
+        let url = format!(
+            "https://[2001:db8:1234:5678:90ab:cdef:192.0.2.1]:8080/{}",
+            "x".repeat(100)
+        );
+        let mut ranked = Highlights::default();
+        ranked.observe(0, StringEncoding::Ascii, &url, Some("URL"));
+        assert_eq!(ranked.finish()[0].value, &url[..MAX_VALUE]);
+
+        let oversized = format!("https://{}example.org/", "longlabel.".repeat(15));
+        let mut ranked = Highlights::default();
+        ranked.observe(0, StringEncoding::Ascii, &oversized, Some("URL"));
+        assert!(ranked.finish().is_empty());
     }
 
     #[test]
