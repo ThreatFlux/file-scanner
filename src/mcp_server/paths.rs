@@ -76,6 +76,17 @@ impl PathPolicy {
     /// On success the returned path is ready to open: `~` is expanded and, when
     /// roots are configured, the path is canonical and inside a root.
     pub fn resolve(&self, raw: &str, noun: &str, expect: Expect) -> Result<PathBuf, String> {
+        self.resolve_with_stat(raw, noun, expect)
+            .map(|(path, _)| path)
+    }
+
+    /// Preserve the identity seen by the policy before any asynchronous wait.
+    pub(super) fn resolve_with_stat(
+        &self,
+        raw: &str,
+        noun: &str,
+        expect: Expect,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
         if raw.trim().is_empty() {
             return Err(format!(
                 "{noun} path is empty. Pass the absolute path of the {}.",
@@ -99,6 +110,7 @@ impl PathPolicy {
             "Package",
             Expect::FileOrDir,
         )
+        .map(|(path, _)| path)
     }
 
     fn resolve_expanded(
@@ -107,7 +119,7 @@ impl PathPolicy {
         raw: &str,
         noun: &str,
         expect: Expect,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
         let metadata = match std::fs::metadata(&expanded) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -139,7 +151,7 @@ impl PathPolicy {
         };
 
         check_kind(raw, &metadata, expect)?;
-        Ok(resolved)
+        Ok((resolved, metadata))
     }
 
     /// Check what a directory argument contains, before a tool reads it.

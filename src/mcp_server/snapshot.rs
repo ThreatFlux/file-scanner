@@ -53,9 +53,32 @@ impl Drop for Reservation {
     }
 }
 
+/// The authorized spelling and its original stat travel together to the worker.
+pub(super) struct Admission {
+    source: PathBuf,
+    display: String,
+    approved: FileIdentity,
+    restricted: bool,
+}
+
+impl Admission {
+    pub fn new(policy: &super::paths::PathPolicy, raw: &str) -> Result<Self, String> {
+        let (source, stat) = policy.resolve_with_stat(raw, "File", super::paths::Expect::File)?;
+        let display = source.to_str().unwrap_or(raw).to_owned();
+        Ok(Self {
+            source,
+            display,
+            approved: identity(&stat)?,
+            restricted: !policy.roots().is_empty(),
+        })
+    }
+}
+
 pub(super) struct Snapshot {
     /// For output, metadata, policy checks and detached signature lookup.
     pub source: PathBuf,
+    /// A usable UTF-8 spelling for follow-up calls, including symlink aliases.
+    pub display: String,
     pub stat: Metadata,
     pub sha256: String,
     /// Only this path goes to readers of the sample bytes.
@@ -66,28 +89,41 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn capture(source: PathBuf) -> Result<Self, String> {
-        let (file, stat, version) = open_source(&source)?;
+    pub fn capture(admitted: Admission) -> Result<Self, String> {
+        let (file, stat, version) = open_source(&admitted)?;
         let reservation = Reservation::acquire(&LIVE_BYTES, stat.len(), snapshot_limit()?)?;
-        let snapshot = Self::copy(source, file, stat, reservation)
+        let snapshot = Self::copy(admitted, file, stat, reservation)
             .map_err(|e| format!("Cannot create a private analysis copy: {e}"))?;
         version.verify(&snapshot.source)?;
         Ok(snapshot)
     }
 
     fn copy(
-        source: PathBuf,
+        admitted: Admission,
         file: File,
         stat: Metadata,
         reservation: Reservation,
     ) -> io::Result<Self> {
+        let Admission {
+            source, display, ..
+        } = admitted;
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = builder.prefix("file-scanner-").tempdir()?;
+        let prefix = format!("file-scanner-snapshot-{}-", std::process::id());
+        builder.prefix(&prefix);
+        let directory = match std::env::var_os("FILE_SCANNER_SNAPSHOT_DIR") {
+            Some(dir) if Path::new(&dir).is_absolute() => builder.tempdir_in(dir)?,
+            Some(_) => {
+                return Err(io::Error::other(
+                    "FILE_SCANNER_SNAPSHOT_DIR must be an absolute directory",
+                ))
+            }
+            None => builder.tempdir()?,
+        };
         // Preserve the name because Java archives and some specialist formats
         // are identified in part by their extension.
         let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
@@ -97,6 +133,7 @@ impl Snapshot {
         drop(output);
         Ok(Self {
             source,
+            display,
             stat,
             sha256,
             data,
@@ -115,7 +152,28 @@ fn identity(stat: &Metadata) -> Result<FileIdentity, String> {
         .ok_or_else(|| "Cannot identify the file. Retry with a stable copy.".into())
 }
 
-fn open_source(path: &Path) -> Result<(File, Metadata, FileIdentity), String> {
+fn open_source(admitted: &Admission) -> Result<(File, Metadata, FileIdentity), String> {
+    let path = &admitted.source;
+    let read_error = |e: io::Error| format!("Cannot read {}: {e}", admitted.display);
+    let file = if admitted.restricted {
+        open_canonical(path)
+    } else {
+        open_regular(path)
+    }
+    .map_err(read_error)?;
+    let stat = file.metadata().map_err(read_error)?;
+    if !stat.is_file() {
+        return Err("Analysis requires a regular file.".into());
+    }
+    let version = identity(&stat)?;
+    if !admitted.approved.same_version(&version) {
+        return Err("The admitted file changed before opening. Retry with a stable copy.".into());
+    }
+    version.verify(path)?;
+    Ok((file, stat, version))
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -123,15 +181,67 @@ fn open_source(path: &Path) -> Result<(File, Metadata, FileIdentity), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let read_error = |e: io::Error| format!("Cannot read {}: {e}", path.display());
-    let file = options.open(path).map_err(read_error)?;
-    let stat = file.metadata().map_err(read_error)?;
-    if !stat.is_file() {
-        return Err("Analysis requires a regular file.".into());
+    options.open(path)
+}
+
+// A canonical path has no symlink components. Walk from the filesystem
+// root using the already-open parent, never following a replacement link.
+#[cfg(unix)]
+fn open_canonical(path: &Path) -> io::Result<File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::path::Component;
+    let base = OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let dirs = base | OFlags::DIRECTORY | OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let dirs = base | OFlags::DIRECTORY | OFlags::RDONLY;
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    let version = identity(&stat)?;
-    version.verify(path)?;
-    Ok((file, stat, version))
+    let Some(Component::Normal(name)) = components.next_back() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut parent = open("/", dirs, Mode::empty())?;
+    for component in components {
+        let Component::Normal(dir) = component else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        parent = openat(&parent, dir, dirs, Mode::empty())?;
+    }
+    Ok(openat(
+        parent,
+        name,
+        base | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(windows)]
+fn open_canonical(path: &Path) -> io::Result<File> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let file = open_regular(path)?;
+    let mut buf = vec![0_u16; 32768];
+    // SAFETY: file owns the handle and buf has the advertised writable length.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n >= buf.len() || Path::new(&std::ffi::OsString::from_wide(&buf[..n])) != path {
+        return Err(io::Error::other(
+            "The opened path differs from the authorized file.",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_canonical(_: &Path) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn copy_digest(file: File, output: &mut File, size: u64) -> io::Result<String> {
@@ -172,6 +282,34 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn review_capture_rejects_file_and_parent_replacements_after_admission() {
+        use crate::mcp_server::paths::PathPolicy;
+        use std::os::unix::fs::symlink;
+        for parent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("allowed");
+            let private = dir.path().join("other");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&private).unwrap();
+            let file = root.join("sample");
+            let other = private.join("sample");
+            std::fs::write(&file, b"first").unwrap();
+            std::fs::write(&other, b"other").unwrap();
+            let policy = PathPolicy::default().with_files(std::slice::from_ref(&file));
+            let admitted = Admission::new(&policy, file.to_str().unwrap()).unwrap();
+            if parent {
+                std::fs::rename(&root, dir.path().join("saved")).unwrap();
+                symlink(&private, &root).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+                symlink(&other, &file).unwrap();
+            }
+            assert!(Snapshot::capture(admitted).is_err());
+        }
+    }
+
+    #[test]
     fn review_snapshot_budget_bounds_concurrent_copies_and_releases_on_failure() {
         static TEST_BYTES: AtomicU64 = AtomicU64::new(0);
         let first = Reservation::acquire(&TEST_BYTES, 6, 10).unwrap();
@@ -207,7 +345,9 @@ mod tests {
         let path = dir.path().join("source.jar");
         let saved = dir.path().join("saved");
         std::fs::write(&path, b"original").unwrap();
-        let copy = Snapshot::capture(path.clone()).unwrap();
+        let copy =
+            Snapshot::capture(Admission::new(&Default::default(), path.to_str().unwrap()).unwrap())
+                .unwrap();
         let snapshot = copy.data.clone();
         assert_eq!(snapshot.file_name(), path.file_name());
         assert_eq!(

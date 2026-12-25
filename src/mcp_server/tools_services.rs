@@ -26,7 +26,6 @@ use super::{
         fit_rows, input_schema_with_budget, page, parse_request, respond, respond_result,
         tool_error, PageArgs,
     },
-    paths::Expect,
     state::ServerState,
     FileScannerMcp,
 };
@@ -522,10 +521,7 @@ pub(super) fn track_analyzed_strings(
     strings: &[String],
 ) -> anyhow::Result<()> {
     let input = input.filter(|snapshot| snapshot.sha256 == sha256);
-    let display = input.map_or_else(
-        || raw_path.to_string(),
-        |snapshot| snapshot.source.to_string_lossy().into_owned(),
-    );
+    let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
     if let Some(snapshot) = input {
         let key = format!("strings_index:r2:min={DEFAULT_MIN_LEN}");
@@ -880,7 +876,7 @@ impl FileScannerMcp {
                 MIN_LEN_RANGE.0, MIN_LEN_RANGE.1
             ));
         }
-        let path = self.state.resolve_path(raw, "File", Expect::File)?;
+        let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
         let key = format!("strings_index:r2:min={min_len}");
 
         let state = Arc::clone(&self.state);
@@ -888,12 +884,12 @@ impl FileScannerMcp {
         let category = request.category.clone().filter(|c| !c.is_empty());
         let min_entropy = request.min_entropy;
         let encoding = request.encoding.clone();
-        let display_path = path.to_string_lossy().into_owned();
         let started = Instant::now();
         let outcome = self
             .state
             .run_blocking("search_strings", move || -> Result<Value, String> {
-                let input = super::snapshot::Snapshot::capture(path)?;
+                let input = super::snapshot::Snapshot::capture(admitted)?;
+                let display_path = input.display.clone();
                 let sha256 = input.sha256.clone();
                 let cache = state.section_cache();
                 let (index, cache_state) = if let Some(hit) = cache.get(&sha256, &key) {

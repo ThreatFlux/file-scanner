@@ -41,7 +41,7 @@ use super::{
         DEFAULT_LIMIT,
     },
     paths::Expect,
-    snapshot::Snapshot,
+    snapshot::{Admission, Snapshot},
     state::mark_section,
     FileScannerMcp,
 };
@@ -365,15 +365,12 @@ fn mtime_ns_of(meta: &std::fs::Metadata) -> u128 {
 async fn identify(
     server: &FileScannerMcp,
     raw_path: &str,
-    expect: Expect,
 ) -> Result<Snapshot, Box<CallToolResult>> {
-    let path = server
-        .state
-        .resolve_path(raw_path, "File", expect)
+    let admitted = Admission::new(&server.state.path_policy(), raw_path)
         .map_err(|m| Box::new(tool_error(m)))?;
     server
         .state
-        .run_blocking("capture input", move || Snapshot::capture(path))
+        .run_blocking("capture input", move || Snapshot::capture(admitted))
         .await
         .and_then(|result| result)
         .map_err(|m| Box::new(tool_error(m)))
@@ -493,7 +490,7 @@ impl FileScannerMcp {
                 ));
             }
         }
-        let input = match identify(self, &raw_path, Expect::File).await {
+        let input = match identify(self, &raw_path).await {
             Ok(input) => input,
             Err(error) => return *error,
         };
@@ -531,7 +528,7 @@ impl FileScannerMcp {
         .collect();
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = input.source.to_string_lossy().into_owned();
+        let file_path = input.display.clone();
         let sha = sha256.clone();
         let outcome = self
             .state
@@ -763,7 +760,7 @@ impl FileScannerMcp {
                 ));
             }
         }
-        let input = match identify(self, &request.file_path, Expect::File).await {
+        let input = match identify(self, &request.file_path).await {
             Ok(input) => input,
             Err(error) => return *error,
         };
@@ -787,7 +784,7 @@ impl FileScannerMcp {
         };
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = input.source.to_string_lossy().into_owned();
+        let file_path = input.display.clone();
         let outcome = self
             .state
             .run_blocking("query_analysis", move || {
@@ -1018,7 +1015,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample");
         std::fs::write(&path, "sample").unwrap();
-        let input = Snapshot::capture(path.clone()).unwrap();
+        let input = Snapshot::capture(
+            super::Admission::new(&Default::default(), path.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
         let cache = SectionCache::default();
         let runtime = tokio::runtime::Handle::current();
         let options = Options::default();
@@ -1057,7 +1057,10 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         let options = Options::default();
         let planned = sections::plan("strings", &options, "input", 0);
-        let input = super::Snapshot::capture(path.clone()).unwrap();
+        let input = super::Snapshot::capture(
+            super::Admission::new(&Default::default(), path.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
         let ctx = Ctx::new(&input, &runtime, options, Default::default());
         let mut engine = Engine::new(&cache, ctx, true);
         let replacement = dir.path().join("replacement");

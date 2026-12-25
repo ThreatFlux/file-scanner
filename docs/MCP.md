@@ -476,6 +476,19 @@ Set `FILE_SCANNER_SNAPSHOT_MAX_BYTES` to a positive byte count to fit your tempo
 The server rejects a request that would exceed the limit before writing that copy. The limit applies
 even on cache hits and with `--no-cache`. It covers the logical bytes of the inputs. Filesystem overhead
 and other processes require separate capacity. The server removes copies after each request.
+
+Set `FILE_SCANNER_SNAPSHOT_DIR` to the absolute path of an existing private, writable directory to
+isolate these copies from other workloads. Otherwise the server uses the system temporary directory.
+For services, use a dedicated volume with a quota and a lifecycle tied to the service instance. For
+example, use a per-container tmpfs that the runtime discards when the container stops. Size it for
+all scanners sharing it and leave room for filesystem overhead. A full or read-only directory prevents
+new scans even when results are cached.
+
+A forced termination can leave partial or complete samples on persistent storage. Treat those files as
+sensitive. Before restarting, stop all scanners using the dedicated directory, verify ownership and remove
+only their abandoned `file-scanner-snapshot-<pid>-*` directories. The process counter covers live copies
+only. The scanner never deletes other processes' files at startup.
+
 For virtual files that report a size of zero, save the contents to a regular file first. A detected change to the
 source can require a retry. The isolated metadata worker continues to use its admitted file descriptor.
 

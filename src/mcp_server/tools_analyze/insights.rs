@@ -229,6 +229,21 @@ pub(super) fn include_section(
     }
 }
 
+/// Bind inherited overview links and profile evidence to the same sample.
+fn bind_queries(value: &mut Value) {
+    let Some(digest) = value.get("sha256").cloned() else {
+        return;
+    };
+    if let Some(steps) = value.get_mut("next_steps").and_then(Value::as_array_mut) {
+        for step in steps
+            .iter_mut()
+            .filter(|step| step["tool"] == "query_analysis")
+        {
+            step["arguments"]["expected_sha256"] = digest.clone();
+        }
+    }
+}
+
 fn suggest_evidence(value: &mut Value, unconfirmed: bool) {
     // Keep evidence reachable when the other engine's result differs from
     // the merged rating. No sample-controlled text becomes a tool argument.
@@ -243,7 +258,6 @@ fn suggest_evidence(value: &mut Value, unconfirmed: bool) {
             "tool": "query_analysis",
             "arguments": {
                 "file_path": value["file_path"], "section": section,
-                "expected_sha256": value["sha256"],
                 "list": if unconfirmed { "engine_evidence" } else { "evidence" },
                 "detail": true, "limit": 3
             },
@@ -260,6 +274,7 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
     let (level, incomplete, unconfirmed) = rule_status(value);
     value["assessment"] = assess(value, &trust, level, incomplete, unconfirmed);
     suggest_evidence(value, unconfirmed);
+    bind_queries(value);
     value["trust"] = trust;
     if value.get("identity").is_none() {
         value["identity"] = json!({

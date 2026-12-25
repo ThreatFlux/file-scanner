@@ -2494,6 +2494,38 @@ async fn an_operator_catalog_and_an_expected_digest_are_independent_evidence() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn review_profile_and_retry_links_preserve_an_alias_for_native_bytes() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join(std::ffi::OsStr::from_bytes(b"input-\xff"));
+    let alias = dir.path().join("alias");
+    std::fs::copy(sample("c_advanced_binary"), &file).unwrap();
+    symlink(&file, &alias).unwrap();
+    let h = Harness::with_config(|c| c.allow_files.push(alias.clone())).await;
+    let (profile, _) = h
+        .ok(
+            "analyze_file",
+            json!({"file_path":alias,"profile":"triage"}),
+        )
+        .await;
+    let args = &profile["next_steps"][0]["arguments"];
+    assert_eq!(args["file_path"], json!(alias));
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], profile["sha256"]);
+    let (empty, _) = h
+        .ok(
+            "search_strings",
+            json!({"file_path":alias,"query":"unmatched-for-retry"}),
+        )
+        .await;
+    let retry = &empty["next_steps"][0]["arguments"];
+    assert_eq!(retry["file_path"], json!(alias));
+    let (retry_rows, _) = h.ok("query_analysis", retry.clone()).await;
+    assert_eq!(retry_rows["sha256"], profile["sha256"]);
+}
+
+#[tokio::test]
 async fn a_single_file_grant_never_becomes_a_directory_grant() {
     let dir = TempDir::new().unwrap();
     let path = strings_file(&dir).canonicalize().unwrap();
@@ -2584,6 +2616,20 @@ async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
         let (result, _) = h
             .ok("analyze_file", json!({"file_path":path, "profile":profile}))
             .await;
+        let mut linked = 0;
+        for step in result["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["tool"] == "query_analysis")
+        {
+            assert_eq!(
+                step["arguments"]["expected_sha256"], result["sha256"],
+                "{step}"
+            );
+            linked += 1;
+        }
+        assert!(linked > 1);
         let step = &result["next_steps"][0];
         let args = &step["arguments"];
         assert!(

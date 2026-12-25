@@ -1345,9 +1345,7 @@ impl ServerState {
             let tracker = self.string_tracker();
             let cache = self.section_cache_handle();
             let path = raw_path.to_string();
-            let resolved = self
-                .resolve_path(raw_path, "File", super::paths::Expect::File)
-                .ok();
+            let resolved = super::snapshot::Admission::new(&self.policy, raw_path).ok();
             let hash = sha256.to_string();
             match self
                 .run_blocking("string tracking", move || {
@@ -1357,7 +1355,9 @@ impl ServerState {
                         &cache,
                         &tracker,
                         resolved
-                            .and_then(|source| super::snapshot::Snapshot::capture(source).ok())
+                            .and_then(|admission| {
+                                super::snapshot::Snapshot::capture(admission).ok()
+                            })
                             .as_ref(),
                         &path,
                         &hash,
@@ -1512,7 +1512,7 @@ impl FileIdentity {
 
     /// Compare two observations within the same request. Cache reuse also
     /// requires the time window below because filesystem clocks can be coarse.
-    fn same_version(&self, now: &Self) -> bool {
+    pub(super) fn same_version(&self, now: &Self) -> bool {
         self.len == now.len
             && self.modified == now.modified
             && self.changed == now.changed

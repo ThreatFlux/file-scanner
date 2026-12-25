@@ -1236,14 +1236,14 @@ impl FileScannerMcp {
                 return tool_error(message);
             }
         }
-        let input = match identify(self, &request.file_path, Expect::File).await {
+        let input = match identify(self, &request.file_path).await {
             Ok(identity) => identity,
             Err(error) => return *error,
         };
         let state = std::sync::Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
         let mtime_ns = super::mtime_ns_of(&input.stat);
-        let file_path = input.source.to_string_lossy().into_owned();
+        let file_path = input.display.clone();
         let arch = super::sections::resolve_arch(
             &input.data,
             super::sections::arch_option(request.arch.as_deref()),

@@ -16,7 +16,6 @@ use super::{
 };
 use crate::mcp_server::{
     output::{parse_request, render, respond_text, tool_error},
-    paths::Expect,
     FileScannerMcp,
 };
 
@@ -225,7 +224,7 @@ impl FileScannerMcp {
             .clamp(1, MAX_ITEMS);
         let mut identities = Vec::new();
         for raw in [&request.file_a, &request.file_b] {
-            match identify(self, raw, Expect::File).await {
+            match identify(self, raw).await {
                 Ok(found) => identities.push(found),
                 Err(error) => return *error,
             }
@@ -239,13 +238,13 @@ impl FileScannerMcp {
             .state
             .run_blocking("compare_files", move || {
                 let mut a = Side {
-                    path: first.source.to_string_lossy().into_owned(),
+                    path: first.display.clone(),
                     sha256: first.sha256.clone(),
                     size: a_size,
                     ..Side::default()
                 };
                 let mut b = Side {
-                    path: second.source.to_string_lossy().into_owned(),
+                    path: second.display.clone(),
                     sha256: second.sha256.clone(),
                     size: b_size,
                     ..Side::default()

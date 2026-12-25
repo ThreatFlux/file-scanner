@@ -225,7 +225,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .map(|a| format!(":arch={a}"))
         .unwrap_or_default();
     let key = match name {
-        "metadata" => format!("metadata:{path}:{mtime_ns}"),
+        "metadata" => format!("metadata:r2:{path}:{mtime_ns}"),
         "strings" => format!("strings:r3:min={}", options.min),
         "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
@@ -504,12 +504,13 @@ impl<'a> Ctx<'a> {
 
     fn metadata(&self) -> Result<Value, Failure> {
         let mut metadata = FileMetadata::new(self.path).map_err(error)?;
-        metadata.extract_basic_info().map_err(error)?;
+        // Never populate timestamps or permissions from the temporary copy.
+        metadata.detect_mime_type().map_err(error)?;
         self.runtime
             .block_on(metadata.calculate_hashes())
             .map_err(error)?;
         metadata.apply_stat(&self.input.stat);
-        metadata.file_path = self.input.source.clone();
+        metadata.file_path = self.input.display.clone().into();
         to_value(&metadata)
     }
 
@@ -541,7 +542,7 @@ impl<'a> Ctx<'a> {
             }
             "call_graph" => self.call_graph(),
             "taint" => {
-                let report = taint_report_for_input(self.path, &self.input.source)
+                let report = taint_report_for_input(self.path, Path::new(&self.input.display))
                     .map_err(|e| Failure::NotApplicable(format!("{e:#}")))?;
                 to_value(&report)
             }
