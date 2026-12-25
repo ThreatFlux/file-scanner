@@ -201,6 +201,34 @@ fn assess(
     json!({"verdict": verdict, "confidence": confidence, "reasons": reasons})
 }
 
+pub(super) fn include_section(
+    value: &mut Value,
+    profile: Profile,
+    name: &'static str,
+    section: &Value,
+) {
+    if profile == Profile::Forensic {
+        if let Some(notes) = value.get_mut("notes").and_then(Value::as_object_mut) {
+            notes.remove(name);
+        }
+        if let Some(out) = value.as_object_mut() {
+            super::sections::add_headline(out, name, section);
+        }
+    }
+    if matches!(name, "threats" | "enhanced_threats") {
+        value[name] = findings(section);
+    } else {
+        let summary = super::sections::summarize(name, section);
+        if profile == Profile::Forensic && value.get(name).is_some() {
+            value["section_counts"][name] = super::counts_only(&summary);
+        } else if profile == Profile::Forensic {
+            value[name] = super::counts_only(&summary);
+        } else {
+            value[name] = summary;
+        }
+    }
+}
+
 fn suggest_evidence(value: &mut Value, unconfirmed: bool) {
     // Keep evidence reachable when the other engine's result differs from
     // the merged rating. No sample-controlled text becomes a tool argument.
@@ -332,6 +360,51 @@ mod tests {
         enrich(&mut value, &catalog, None);
         assert_eq!(value["assessment"]["verdict"], "review");
         assert_eq!(value["assessment"]["reasons"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn review_forensic_retains_late_entropy_flags_before_compaction() {
+        for (packed, encrypted) in [(true, false), (false, true), (false, false)] {
+            let mut report = json!({"profile":"forensic","threats":{"threat_level":"Clean"},
+                                    "notes":{"entropy":"skipped: large file"}});
+            let raw = json!({"overall_entropy":7.9,"packed_indicators":{"likely_packed":packed},
+                           "encryption_indicators":{"likely_encrypted":encrypted},"sections":[{}]});
+            include_section(&mut report, Profile::Forensic, "entropy", &raw);
+            enrich(&mut report, &ReleaseCatalog::default(), None);
+            fit_profile(&mut report, 4000);
+            assert_eq!(
+                report["assessment"]["verdict"],
+                if packed || encrypted {
+                    "review"
+                } else {
+                    "no_significant_findings"
+                }
+            );
+            assert_eq!(report["entropy"]["overall"], 7.9);
+            assert_eq!(report["entropy"]["likely_packed"], packed);
+            assert_eq!(report["entropy"]["likely_encrypted"], encrypted);
+            assert!(report["notes"]["entropy"].is_null());
+        }
+    }
+
+    #[test]
+    fn review_forensic_recovers_identity_and_highlights_skipped_by_the_overview() {
+        let mut report = json!({"profile":"forensic"});
+        include_section(
+            &mut report,
+            Profile::Forensic,
+            "binary_info",
+            &json!({"build":{"product":"demo"}}),
+        );
+        include_section(
+            &mut report,
+            Profile::Forensic,
+            "strings",
+            &json!({"highlights":[{"value":"demo"}]}),
+        );
+        enrich(&mut report, &ReleaseCatalog::default(), None);
+        assert_eq!(report["identity"]["product"], "demo");
+        assert_eq!(report["interesting_strings"][0]["value"], "demo");
     }
 
     #[test]

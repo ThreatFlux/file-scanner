@@ -2051,6 +2051,74 @@ fn scalar_fields(value: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
+/// Derive assessment inputs directly from the raw section. Forensic scans
+/// also run sections the initial overview skipped for large files.
+pub(super) fn add_headline(out: &mut Map<String, Value>, name: &str, section: &Value) {
+    match name {
+        "entropy" => {
+            out.insert("entropy".into(), entropy_headline(section));
+        }
+        "signatures" => {
+            out.insert(
+                "signature".into(),
+                scalar_fields(
+                    section,
+                    &[
+                        "is_signed",
+                        "signature_type",
+                        "signer",
+                        "verification_status",
+                    ],
+                ),
+            );
+        }
+        "binary_info" => {
+            if let Some(build) = section.get("build").filter(|v| v.is_object()) {
+                out.insert("identity".into(), build.clone());
+            }
+        }
+        "strings" => {
+            let top = top_strings(section, 8);
+            if !top.is_empty() {
+                out.insert("interesting_strings".into(), top.into());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn entropy_headline(entropy: &Value) -> Value {
+    let mut headline = Map::new();
+    headline.insert("overall".into(), entropy["overall_entropy"].clone());
+    if let Some(v) = entropy.pointer("/packed_indicators/likely_packed") {
+        headline.insert("likely_packed".into(), v.clone());
+    }
+    if let Some(v) = entropy.pointer("/encryption_indicators/likely_encrypted") {
+        headline.insert("likely_encrypted".into(), v.clone());
+    }
+    if let Some(v) = entropy.get("obfuscation_score") {
+        headline.insert("obfuscation_score".into(), v.clone());
+    }
+    if let Some(v) = entropy.get("sections").and_then(Value::as_array) {
+        headline.insert("sections".into(), v.len().into());
+    }
+    let explanations: Vec<_> = entropy["recommendations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| {
+            s.starts_with("The embedded code signature") || s.contains("whole stream inflates")
+        })
+        .take(3)
+        .map(clip_note)
+        .collect();
+    if !explanations.is_empty() {
+        headline.insert("explained_regions".into(), explanations.into());
+    }
+    Value::Object(headline)
+}
+
 /// The triage overview of one file.
 /// Above this size the overview skips the sections that read the whole file
 /// into memory (strings, symbols, entropy, binary_info, signatures) and says how to run
@@ -2231,9 +2299,7 @@ pub(super) fn overview(
                     format["analyzed_slice"] = slice_name(selected).into();
                 }
             }
-            if let Some(build) = info.get("build").filter(|v| v.is_object()) {
-                out.insert("identity".into(), build.clone());
-            }
+            add_headline(&mut out, "binary_info", &info);
             out.insert("format".into(), format);
         }
         Err(failure) => record("binary_info", &failure),
@@ -2246,18 +2312,7 @@ pub(super) fn overview(
     match signatures {
         Err(Failure::NotApplicable(m)) if m.is_empty() => {}
         Ok(signature) => {
-            out.insert(
-                "signature".into(),
-                scalar_fields(
-                    &signature,
-                    &[
-                        "is_signed",
-                        "signature_type",
-                        "signer",
-                        "verification_status",
-                    ],
-                ),
-            );
+            add_headline(&mut out, "signatures", &signature);
         }
         Err(failure) => record("signatures", &failure),
     }
@@ -2269,36 +2324,7 @@ pub(super) fn overview(
     match entropy {
         Err(Failure::NotApplicable(m)) if m.is_empty() => {}
         Ok(entropy) => {
-            let mut headline = Map::new();
-            headline.insert("overall".into(), entropy["overall_entropy"].clone());
-            if let Some(v) = entropy.pointer("/packed_indicators/likely_packed") {
-                headline.insert("likely_packed".into(), v.clone());
-            }
-            if let Some(v) = entropy.pointer("/encryption_indicators/likely_encrypted") {
-                headline.insert("likely_encrypted".into(), v.clone());
-            }
-            if let Some(v) = entropy.get("obfuscation_score") {
-                headline.insert("obfuscation_score".into(), v.clone());
-            }
-            if let Some(v) = entropy.get("sections").and_then(Value::as_array) {
-                headline.insert("sections".into(), v.len().into());
-            }
-            let explanations: Vec<_> = entropy["recommendations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|s| {
-                    s.starts_with("The embedded code signature")
-                        || s.contains("whole stream inflates")
-                })
-                .take(3)
-                .map(clip_note)
-                .collect();
-            if !explanations.is_empty() {
-                headline.insert("explained_regions".into(), explanations.into());
-            }
-            out.insert("entropy".into(), Value::Object(headline));
+            add_headline(&mut out, "entropy", &entropy);
         }
         Err(failure) => record("entropy", &failure),
     }
@@ -2315,10 +2341,7 @@ pub(super) fn overview(
         Ok(strings) => {
             counts.insert("strings".into(), strings["total_count"].clone());
             counts.insert("unique_strings".into(), strings["unique_count"].clone());
-            let top = top_strings(&strings, 8);
-            if !top.is_empty() {
-                out.insert("interesting_strings".into(), top.into());
-            }
+            add_headline(&mut out, "strings", &strings);
             Some(strings)
         }
         Err(failure) => {

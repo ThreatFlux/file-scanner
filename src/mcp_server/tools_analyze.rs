@@ -565,20 +565,7 @@ impl FileScannerMcp {
                                         // files. Forensic still collects them for the session.
                                         tracker_source = Some(Arc::clone(&section));
                                     }
-                                    if matches!(*name, "threats" | "enhanced_threats") {
-                                        value[name] = insights::findings(&section);
-                                    } else {
-                                        let summary = sections::summarize(name, &section);
-                                        if profile == Profile::Forensic
-                                            && value.get(*name).is_some()
-                                        {
-                                            value["section_counts"][name] = counts_only(&summary);
-                                        } else if profile == Profile::Forensic {
-                                            value[name] = counts_only(&summary);
-                                        } else {
-                                            value[name] = summary;
-                                        }
-                                    }
+                                    insights::include_section(&mut value, profile, name, &section);
                                 }
                                 Err(Failure::Error(message)) => {
                                     value["errors"][name] = message.into()

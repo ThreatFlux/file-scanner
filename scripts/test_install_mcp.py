@@ -136,7 +136,7 @@ class Installer(unittest.TestCase):
                      disabled_tools=None, startup_timeout_sec=None, tool_timeout_sec=None)
         for stale in [dict(enabled_tools=["read_hex"]), dict(enabled_tools=[]),
                       dict(disabled_tools=["read_hex"]), dict(tool_timeout_sec=10),
-                      dict(startup_timeout_sec=3), dict(transport=dict(transport, cwd="/tmp")),
+                      dict(startup_timeout_sec=3), dict(transport=dict(transport, cwd=str(self.root))),
                       dict(transport=dict(transport, env={"DUMMY": "old"})),
                       dict(transport=dict(transport, env_vars=["DUMMY"]))]:
             with self.subTest(stale=stale), patch.dict(
