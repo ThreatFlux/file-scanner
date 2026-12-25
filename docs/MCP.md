@@ -706,10 +706,11 @@ Offsets refer to the start of the excerpt in bytes. An assignment may be shown a
 Ranked URLs preserve the original spelling of validated ASCII and Punycode hosts, IP addresses and ports.
 A DNS root dot before a port or path is retained.
 Long paths may be shortened. An endpoint is omitted if the full host and port do not fit.
-Highlights and LLM key strings omit printable runs containing URL user information, such as a username
-before the host. The rule generator needs literal bytes, so it cannot substitute a rewritten URL.
-The same filter covers quoted and compound assignments such as `secret_key` and `API_KEY_ID`.
-Unassigned variable names remain available. Use raw rows only when needed, since they may contain credentials.
+Highlights, LLM key strings and YARA `unique_strings` omit printable runs containing URL user information,
+such as a username before the host. Rule strings must match literal bytes, so the scanner cannot substitute
+a rewritten URL. LLM and YARA lists also omit recognized credential assignments, including quoted and
+compound keys such as `secret_key` and `API_KEY_ID`. Unassigned names and metrics such as `token_count=5`
+and `max_token_length: 64` remain available. Raw rows may contain credentials.
 
 ```json
 {"name":"query_analysis","arguments":{"file_path":"/samples/app","section":"strings","list":"highlights","limit":10}}
@@ -913,7 +914,9 @@ x86_64 slice of `/bin/ls`).
 
 ### read_hex
 
-Raw bytes as a hex dump.
+Raw bytes as a hex dump. The worker checks the opened file against the identity authorized for this request.
+It uses the same handle for the file size and byte range, then rechecks the source before returning the result.
+A change detected while the request waits or reads requires a retry. This tool makes no full-file copy.
 
 | Argument | Notes |
 | --- | --- |

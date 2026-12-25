@@ -78,6 +78,19 @@ impl Admission {
             restricted: !policy.roots().is_empty(),
         })
     }
+
+    /// A bounded read needs no private copy. Keep the original admission across
+    /// the worker queue and return the result only if the source is still current.
+    pub fn read_checked<T>(
+        self,
+        read: impl FnOnce(File, u64) -> Result<T, String>,
+    ) -> Result<(String, T), String> {
+        let (file, stat, version) = open_source(&self)?;
+        let result =
+            read(file, stat.len()).map_err(|e| format!("Cannot read {}: {e}", self.display))?;
+        version.verify(&self.source)?;
+        Ok((self.display, result))
+    }
 }
 
 pub(super) struct Snapshot {

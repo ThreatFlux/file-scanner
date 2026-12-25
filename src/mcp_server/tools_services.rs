@@ -50,6 +50,13 @@ const MAX_CLASSIFIED: usize = 20_000;
 const MIN_LEN_RANGE: (usize, usize) = (2, 256);
 const DEFAULT_MIN_LEN: usize = 4;
 
+fn string_index_key(min_len: usize) -> String {
+    format!(
+        "strings_index:r6:min={min_len}:strings=r{}",
+        crate::strings::STRING_SCAN_REVISION
+    )
+}
+
 const SEARCH_STRINGS_DESCRIPTION: &str = "Search strings. With `file_path`, searches that \
 file's strings (extracted and cached on the first call, so later searches are instant) and \
 reports each match's offset; without it, searches every string indexed this session across all \
@@ -512,7 +519,7 @@ pub(super) fn track_analyzed_strings(
     let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
     if let Some(snapshot) = input {
-        let key = format!("strings_index:r5:min={DEFAULT_MIN_LEN}");
+        let key = string_index_key(DEFAULT_MIN_LEN);
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
@@ -889,7 +896,7 @@ impl FileScannerMcp {
             ));
         }
         let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
-        let key = format!("strings_index:r5:min={min_len}");
+        let key = string_index_key(min_len);
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);

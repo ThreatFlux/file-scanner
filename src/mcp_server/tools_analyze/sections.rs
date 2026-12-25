@@ -31,7 +31,7 @@ use crate::{
     },
     metadata::FileMetadata,
     signature::verify_signature_at,
-    strings::{scan_strings, StringScan},
+    strings::{scan_strings, StringScan, STRING_SCAN_REVISION},
     taint_tracking::taint_report_for_input,
     threat_detection::{analyze_threats, analyze_threats_enhanced},
     vulnerability_detection::analyze_vulnerabilities_with_arch,
@@ -240,16 +240,24 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .unwrap_or_default();
     let key = match name {
         "metadata" => format!("metadata:r2:{path}:{mtime_ns}"),
-        // Retire excerpts produced before compound credential keys were recognized.
-        "strings" => format!("strings:r8:min={}", options.min),
+        "strings" => format!("strings:r{STRING_SCAN_REVISION}:min={}", options.min),
         "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
         ),
-        "dependencies" | "behavioral" => format!("{name}:min={}{arch}", options.min),
-        // Invalidate entries that derived the parser class from a replay alias.
-        "yara_indicators" => format!("yara_indicators:r2:min={}{arch}", options.min),
+        "dependencies" | "behavioral" => {
+            format!(
+                "{name}:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+                options.min
+            )
+        }
+        // Retire indicators that retained credentials. Future classifier
+        // revisions also invalidate indicators derived from the scan.
+        "yara_indicators" => format!(
+            "yara_indicators:r3:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+            options.min
+        ),
         "binary_info" => format!("binary_info:r4{arch}"),
         // Bump THREATS_REVISION whenever the built-in rules or the weak-evidence
         // logic change, so ratings stored by an earlier build are not served.
@@ -693,11 +701,11 @@ impl<'a> Ctx<'a> {
                 })
                 .unwrap_or_default()
         };
-        // The most telling categories first (URLs, secrets ...), each indicator
-        // once; a long string is represented by the text that made it
-        // categorized. A sorted set, so the same file always gives the same 20.
+        // Check the full run before shortening it to a literal. Sort and
+        // deduplicate so the same file always gives the same 20 indicators.
         let unique_strings: Vec<String> = scan
             .interesting()
+            .filter(|s| !crate::strings::contains_credentials(&s.value))
             .filter_map(|s| {
                 let text = super::llm::key_text(&s.value, 50)?;
                 Some((category_rank(s.category.as_deref().unwrap_or("")), text))
@@ -3290,6 +3298,13 @@ mod tests {
             let result = engine.load(&plan(section, &options, display, 0));
             (result, engine.cached)
         };
+        // Even a matching digest and parser class must not replay indicators
+        // cached before the credential filter was applied.
+        cache.put(
+            &native.sha256,
+            "yara_indicators:r2:min=4:snapshot1:name=content",
+            &json!({"unique_strings": ["secret_key=fixture-value"]}),
+        );
         // For a non-UTF-8 target the usable alias can have a different extension.
         for section in ["binary_info", "yara_indicators"] {
             let (result, hits) = load(&native, "alias.jar", section);
@@ -3326,6 +3341,7 @@ mod tests {
             "code_quality",
             "disassembly",
             "call_graph",
+            "yara_indicators",
         ] {
             let x86 = key(name, Some("x86_64"));
             assert_ne!(x86, key(name, Some("arm64e")), "{name}");

@@ -2909,6 +2909,46 @@ async fn ranked_evidence_only_suggests_literal_ascii_rule_strings() {
 }
 
 #[tokio::test]
+async fn review_token_metrics_remain_available_to_the_model() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let metrics = ["token_count=5", "max_token_length: 64"];
+    std::fs::write(&path, metrics.join("\0")).unwrap();
+    let args = json!({"file_path": path});
+    let (digest, _) = h.ok("llm_analyze_file", args.clone()).await;
+    assert_eq!(digest["key_strings"], json!(metrics));
+    let (overview, _) = h.ok("analyze_file", args).await;
+    assert!(!overview["interesting_strings"]
+        .to_string()
+        .contains("[redacted assignment]"));
+}
+
+#[tokio::test]
+async fn review_yara_skips_assignments_and_url_userinfo_before_extracting_literals() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let public = "https://public.test/path";
+    let rows = [
+        "secret_key=fixture-value",
+        r#"{"API_KEY_ID": "https://private.test/hidden"}"#,
+        "https://user:private@example.org/path",
+        public,
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path": path, "sections": ["yara_indicators"]});
+    for expected in ["miss", "hit"] {
+        let (indicators, _) = h.ok("analyze_file", args.clone()).await;
+        assert_eq!(indicators["cache"], expected);
+        assert_eq!(
+            indicators["yara_indicators"]["unique_strings"],
+            json!([public])
+        );
+    }
+}
+
+#[tokio::test]
 async fn review_round_compound_secrets_remain_in_raw_evidence_only() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("sample");

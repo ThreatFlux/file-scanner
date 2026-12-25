@@ -10,6 +10,10 @@ use std::sync::LazyLock;
 
 mod highlights;
 
+/// Bump for changes to string selection, categorization or redaction. Derived
+/// sections must also expire because the scan caps plain and categorized rows separately.
+pub(crate) const STRING_SCAN_REVISION: u32 = 9;
+
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtractedStrings {
     pub total_count: usize,
@@ -442,21 +446,22 @@ fn finish_scan(collector: Collector<'_, '_>, min_length: usize) -> StringScan {
 /// Categorization patterns, compiled once and checked in order; the first
 /// match decides a string's category.
 static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    // Limit compound names to credential fields. Arbitrary suffixes would
+    // hide unrelated settings such as token_count or password.policy.
+    macro_rules! assignment {
+        ($name:literal) => {
+            concat!(
+                "(?i)", $name,
+                r#"(?:[_.-]?(?:access[_.-]?)?key)?(?:[_.-]?(?:id|value|hash))?(?:\\?["'])?\s*[:=]\s*\S+"#
+            )
+        };
+    }
     let patterns = [
         (r"(?i)https?://[^\s]+", "URL"),
         (r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "Email"),
-        (
-            r#"(?i)(?:password|passwd|pwd)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
-            "Password",
-        ),
-        (
-            r#"(?i)(?:api[_-]?key|apikey)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
-            "API Key",
-        ),
-        (
-            r#"(?i)(?:secret|token)(?:(?:access)?key|id|value|[_.-][a-z0-9]+)*(?:\\?["'])?\s*[:=]\s*\S+"#,
-            "Secret/Token",
-        ),
+        (assignment!("(?:password|passwd|pwd)"), "Password"),
+        (assignment!("api[_.-]?key"), "API Key"),
+        (assignment!("(?:secret|token)"), "Secret/Token"),
         (r"[A-Z]{2,}_[A-Z_]{3,}", "Environment Variable"),
         (
             r"(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d+\.\d+|/cmd/[\w.-]+$)",
@@ -575,6 +580,10 @@ mod tests {
             }
         }
         for ordinary in [
+            "token_count=5",
+            "max_token_length: 64",
+            "password.policy=strong",
+            "api_key_count=2",
             "tokenizer=demo",
             "secretary=word",
             "password prompt",
