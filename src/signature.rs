@@ -610,81 +610,66 @@ fn missing_bundle_context(path: &Path, diagnostic: &[u8]) -> bool {
         || reason.starts_with(b"a sealed resource is missing or invalid")
 }
 
+fn codesign_details(stderr: &str, adhoc: bool) -> SignatureInfo {
+    // codesign prints only subject names, with the leaf signer first.
+    let certificate_chain: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("Authority="))
+        .map(|subject| CertificateInfo {
+            subject: subject.to_owned(),
+            issuer: String::new(),
+            serial_number: String::new(),
+            not_before: String::new(),
+            not_after: String::new(),
+        })
+        .collect();
+    let kind = if adhoc {
+        "Apple ad-hoc signature"
+    } else {
+        "Apple Code Signature"
+    };
+    SignatureInfo {
+        is_signed: true,
+        signature_type: Some(kind.to_owned()),
+        signer: certificate_chain.first().map(|leaf| leaf.subject.clone()),
+        timestamp: stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("Timestamp="))
+            .map(str::to_owned),
+        certificate_chain,
+        verification_status: "Unknown".to_string(),
+    }
+}
+
 fn check_macos_codesign(path: &Path, isolated: bool) -> Result<SignatureInfo> {
-    if let Ok(output) = Command::new("codesign")
+    let output = Command::new("codesign")
         .arg("-dv")
         .arg("--verbose=4")
         .arg(path)
+        .output()?;
+    anyhow::ensure!(output.status.success(), "No macOS code signature found");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let adhoc = stderr.lines().any(|line| line.trim() == "Signature=adhoc");
+    let mut info = codesign_details(&stderr, adhoc);
+    if let Ok(verification) = Command::new("codesign")
+        .env("LC_ALL", "C")
+        .arg("--verify")
+        .arg("--deep")
+        .arg("--strict")
+        .arg(path)
         .output()
     {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        if output.status.success() {
-            let mut info = SignatureInfo {
-                is_signed: true,
-                signature_type: Some("Apple Code Signature".to_string()),
-                signer: None,
-                timestamp: None,
-                certificate_chain: Vec::new(),
-                verification_status: "Unknown".to_string(),
-            };
-
-            // Parse authorities: the first is the leaf signer, the rest the chain
-            let authorities: Vec<&str> = stderr
-                .lines()
-                .filter_map(|l| l.strip_prefix("Authority="))
-                .collect();
-            info.signer = authorities.first().map(|a| (*a).to_string());
-            // codesign prints only subject names, so the other fields stay empty
-            info.certificate_chain = authorities
-                .iter()
-                .map(|a| CertificateInfo {
-                    subject: (*a).to_string(),
-                    issuer: String::new(),
-                    serial_number: String::new(),
-                    not_before: String::new(),
-                    not_after: String::new(),
-                })
-                .collect();
-
-            // Ad-hoc signatures carry no identity: they prove integrity only
-            let adhoc = stderr.lines().any(|l| l.trim() == "Signature=adhoc");
-            if adhoc {
-                info.signature_type = Some("Apple ad-hoc signature".to_string());
+        info.verification_status = match (verification.status.success(), adhoc) {
+            (true, true) => "Valid (ad-hoc: no signing identity, not a trusted publisher)",
+            (true, false) => "Valid",
+            (false, _) if isolated && missing_bundle_context(path, &verification.stderr) => {
+                MACOS_BUNDLE_UNAVAILABLE
             }
-
-            // Parse timestamp
-            if let Some(ts_line) = stderr.lines().find(|l| l.starts_with("Timestamp=")) {
-                info.timestamp = Some(ts_line.replace("Timestamp=", ""));
-            }
-
-            // Verify signature
-            if let Ok(verify_output) = Command::new("codesign")
-                .env("LC_ALL", "C")
-                .arg("--verify")
-                .arg("--deep")
-                .arg("--strict")
-                .arg(path)
-                .output()
-            {
-                info.verification_status = if verify_output.status.success() {
-                    if adhoc {
-                        "Valid (ad-hoc: no signing identity, not a trusted publisher)".to_string()
-                    } else {
-                        "Valid".to_string()
-                    }
-                } else if isolated && missing_bundle_context(path, &verify_output.stderr) {
-                    MACOS_BUNDLE_UNAVAILABLE.to_string()
-                } else {
-                    "Invalid".to_string()
-                };
-            }
-
-            return Ok(info);
+            (false, _) => "Invalid",
         }
+        .to_owned();
     }
-
-    anyhow::bail!("No macOS code signature found")
+    Ok(info)
 }
 
 fn extract_signer_from_output(output: &str) -> Option<String> {
@@ -1189,6 +1174,21 @@ mod tests {
         assert!(!info.is_signed);
         assert_ne!(info.verification_status, "No signature found");
         assert!(info.verification_status.contains("codesign"));
+    }
+
+    #[test]
+    fn codesign_metadata_alone_never_establishes_validity() {
+        let details = codesign_details("Authority=Leaf\nAuthority=Issuer\nTimestamp=Jan 1", false);
+        assert_eq!(details.signer.as_deref(), Some("Leaf"));
+        assert_eq!(details.certificate_chain[1].subject, "Issuer");
+        assert_eq!(details.timestamp.as_deref(), Some("Jan 1"));
+        assert_eq!(details.verification_status, "Unknown");
+        let adhoc = codesign_details("Signature=adhoc", true);
+        assert!(adhoc.signer.is_none());
+        assert_eq!(
+            adhoc.signature_type.as_deref(),
+            Some("Apple ad-hoc signature")
+        );
     }
 
     #[test]
