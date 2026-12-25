@@ -240,7 +240,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .unwrap_or_default();
     let key = match name {
         "metadata" => format!("metadata:r2:{path}:{mtime_ns}"),
-        "strings" => format!("strings:r3:min={}", options.min),
+        // Retire excerpts that could treat URL userinfo as the host.
+        "strings" => format!("strings:r4:min={}", options.min),
         "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",

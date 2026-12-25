@@ -427,8 +427,25 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         .collect()
 });
 
+// Userinfo precedes the host. Only inspect the authority, since an @ in
+// the path, query or fragment can be part of an ordinary URL.
+fn has_url_userinfo(text: &str) -> bool {
+    text.contains('@')
+        && text.split("://").skip(1).any(|rest| {
+            rest.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#'))
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        })
+}
+
+/// Key strings must refer to literal bytes. Omit the run instead of
+/// manufacturing a URL by joining the scheme to a different substring.
+pub(crate) fn contains_credentials(text: &str) -> bool {
+    has_url_userinfo(text) || credential_assignment(text).is_some()
+}
+
 /// Inspect all assignment patterns even if a URL or email matched first.
-pub(crate) fn credential_assignment(text: &str) -> Option<&'static str> {
+fn credential_assignment(text: &str) -> Option<&'static str> {
     if !text.contains(['=', ':']) {
         return None;
     }

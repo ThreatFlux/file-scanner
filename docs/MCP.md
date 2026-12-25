@@ -490,6 +490,8 @@ Set `FILE_SCANNER_SNAPSHOT_MAX_BYTES` to a positive byte count to fit your tempo
 The server rejects a request that would exceed the limit before writing that copy. The limit applies
 even on cache hits and with `--no-cache`. It covers the logical bytes of the inputs. Filesystem overhead
 and other processes require separate capacity. The server removes copies after each request.
+If a single input exceeds the limit, provision more space and raise the limit before restarting.
+When other scans occupy the space, retry after they finish. For comparisons, both files must fit at once.
 
 Set `FILE_SCANNER_SNAPSHOT_DIR` to the absolute path of an existing private, writable directory to
 isolate these copies from other workloads. Otherwise the server uses the system temporary directory.
@@ -627,11 +629,11 @@ The `signatures` section (also the `signature` entry of the overview and the sec
 what is present and verifies a detached GPG signature when `gpg` is installed. For a good signature, `signer` is the
 text between the first and the last double quote of gpg's `Good signature from` line, for example
 `t <t@example.invalid>` (a name that contains a double quote keeps it; a line with no quotes is used as it is).
-While `<file>.sig` or `<file>.asc` exists beside the file, the section is computed on every call and never cached, so
-adding, changing or removing the side file changes the answer at once, also after a restart; with no side file, the
-answer `No signature found` is stored under the section key `signatures:r2`, so answers of earlier builds are not
-served. A side file is read only when it is safe to read; otherwise `is_signed` is false and `verification_status`
-says why, and gpg is not run:
+While `<file>.sig` or `<file>.asc` exists beside the file, each call checks the signature again.
+Without side files, the scanner caches the result only in memory. Each server checks signatures with
+its own tools and trust store, even when several servers share a disk cache. Restart the scanner after
+changing verification tools or trust settings. If a side file cannot be read safely, `is_signed` is false
+and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
@@ -689,6 +691,8 @@ run `analyze_file` again to refresh the report.
 For ranked strings, pass `section: "strings"` and `list: "highlights"`. The default list remains in file order.
 Highlights select bounded, deduplicated excerpts, including individual indicators in long printable runs.
 Offsets refer to the start of the excerpt in bytes. An assignment may be shown as `[redacted assignment]`.
+Highlights and LLM key strings omit printable runs containing URL user information, such as a username
+before the host. The rule generator needs literal bytes, so it cannot substitute a rewritten URL.
 Use raw rows only when needed, since they may contain credentials.
 
 ```json
@@ -1973,11 +1977,12 @@ The server keeps two kinds of results, so drill-down calls do not repeat work.
   served from an old entry. The sections whose ratings depend on the scanner's rules (`threats`, `enhanced_threats`,
   and the package sections) carry a revision in their key: a result stored by an earlier build with older rules is
   recomputed, not served. Some keys carry more: `binary_info` and `yara_indicators` add a name class (`java-archive`,
-  `java-class` or `content`), `taint` the file path, the signatures section `signatures:r2`, and the package
+  `java-class` or `content`), `taint` the file path, and the package
   sections `package:npm:v5` and `package:python:v5` (see [analyze_file](#analyze_file) and
   [analyze_npm_package](#analyze_npm_package)). A call after an upgrade can therefore report `cache: miss` once. A
-  package directory is cached only when the whole tree was keyed, and a signatures section is not cached while a
-  `.sig` or `.asc` file sits beside the file.
+  package directory is cached only when the whole tree was keyed. A signature result stays in memory only
+  and is never cached when a `.sig` or `.asc` file sits beside the file. The first overview after restart
+  may therefore report `cache: partial` even if the disk cache has all other sections.
 - **Analysis history.** One record per `analyze_file` and `yara_scan_file` call (arguments, hash, time), used by
   `cache_status` and the REST `/cache/*` routes. Results over 4 MiB are replaced by a size note. The total is bounded
   (256 MiB by default), and only the newest 100 rows are kept per file content (130 `analyze_file` calls on one file

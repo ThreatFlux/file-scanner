@@ -36,6 +36,12 @@ struct Reservation {
 
 impl Reservation {
     fn acquire(counter: &'static AtomicU64, bytes: u64, limit: u64) -> Result<Self, String> {
+        if bytes > limit {
+            return Err(format!(
+                "Private copy needs {bytes} bytes. The process limit is {limit}. \
+                 Provision enough temporary space and raise {SNAPSHOT_LIMIT_ENV} before restarting."
+            ));
+        }
         let reserve = |used: u64| used.checked_add(bytes).filter(|next| *next <= limit);
         if let Err(used) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, reserve) {
             return Err(format!(
@@ -318,6 +324,16 @@ mod tests {
         assert_eq!(TEST_BYTES.load(Ordering::Relaxed), 6);
         drop(first);
         assert_eq!(TEST_BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn oversized_samples_need_more_space_even_without_other_scans() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let error = Reservation::acquire(&COUNTER, 11, 10).err().unwrap();
+        assert!(error.contains(SNAPSHOT_LIMIT_ENV) && !error.contains("Retry"));
+        let _first = Reservation::acquire(&COUNTER, 9, 10).unwrap();
+        let busy = Reservation::acquire(&COUNTER, 2, 10).err().unwrap();
+        assert!(busy.contains("Retry"));
     }
 
     #[test]

@@ -663,7 +663,7 @@ impl FileScannerMcp {
             .interesting_strings
             .iter()
             .filter_map(|s| {
-                if crate::strings::credential_assignment(&s.value).is_some() {
+                if crate::strings::contains_credentials(&s.value) {
                     return None;
                 }
                 let text = key_text(&s.value, 100)?;
@@ -684,7 +684,7 @@ impl FileScannerMcp {
                 break;
             }
             if (8..=100).contains(&s.len())
-                && crate::strings::credential_assignment(s).is_none()
+                && !crate::strings::contains_credentials(s)
                 && seen.insert(s.as_str())
             {
                 key_strings.push(s.clone());

@@ -15,7 +15,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?P<url>(?i:https?)://(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|(?i:localhost)\b",
     r"|(?P<ipv4>(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b|\[(?P<ipv6>[a-fA-F0-9:.]{2,45})\])",
-    r"(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
+    r"(?::(?P<port>[0-9]{1,5}))?(?P<path>/[A-Za-z0-9_./@~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
     r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET))",
     r"|(?P<command>(?:^|\$ )(?:[a-z][\w.-]{1,19} [a-z][a-z-]{1,20} (?:[a-z-][\w-]*|--[\w-]+))(?: --[\w-]+)?)",
@@ -23,15 +23,30 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 )).expect("fixed highlight patterns")
 });
 
-fn token_kind(captures: &regex::Captures<'_>) -> Option<(u8, &'static str)> {
-    if captures.name("url").is_some() {
-        if let Some(host) = captures.name("ipv4") {
-            host.as_str().parse::<std::net::Ipv4Addr>().ok()?;
+// A prefix of a longer authority would send the reader to the wrong host.
+fn url_kind(text: &str, captures: &regex::Captures<'_>, end: usize) -> Option<(u8, &'static str)> {
+    if captures.name("path").is_none() {
+        let tail = text[end..].trim_start_matches(['.', ',', ';']);
+        let boundary = |c: char| c.is_ascii_whitespace() || "?#<>)]}\"'".contains(c);
+        if !tail.chars().next().is_none_or(boundary) {
+            return None;
         }
-        if let Some(host) = captures.name("ipv6") {
-            host.as_str().parse::<std::net::Ipv6Addr>().ok()?;
-        }
-        return Some((0, "URL"));
+    }
+    if let Some(port) = captures.name("port") {
+        port.as_str().parse::<u16>().ok()?;
+    }
+    if let Some(host) = captures.name("ipv4") {
+        host.as_str().parse::<std::net::Ipv4Addr>().ok()?;
+    }
+    if let Some(host) = captures.name("ipv6") {
+        host.as_str().parse::<std::net::Ipv6Addr>().ok()?;
+    }
+    Some((0, "URL"))
+}
+
+fn token_kind(text: &str, captures: &regex::Captures<'_>) -> Option<(u8, &'static str)> {
+    if let Some(url) = captures.name("url") {
+        return url_kind(text, captures, url.end());
     }
     if captures.name("build").is_some() {
         return Some((1, "Build"));
@@ -136,6 +151,9 @@ impl Highlights {
     ) {
         // A URL or a command may itself be the secret. Check the complete
         // printable run before extracting spans, regardless of primary label.
+        if super::has_url_userinfo(text) {
+            return;
+        }
         if let Some(label) = super::credential_assignment(text) {
             if text.len() <= MAX_VALUE {
                 self.insert((9, label), 0, base, encoding, "[redacted assignment]");
@@ -150,7 +168,7 @@ impl Highlights {
         if text.len() >= 7 && text.contains(['/', '_', '.', '=', ' ']) {
             for captures in TOKENS.captures_iter(text).take(64) {
                 let token = captures.get(0).expect("matched token");
-                let Some(kind) = token_kind(&captures) else {
+                let Some(kind) = token_kind(text, &captures) else {
                     continue;
                 };
                 let value = if kind.1 == "URL" {
@@ -317,6 +335,29 @@ mod tests {
                 row.value.as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn ranked_url_requires_a_complete_authority() {
+        let mut ranked = Highlights::default();
+        for value in [
+            "https://prefix.example-continued/path",
+            "http://host.example:123456/path",
+            "http://host.example:65536/path",
+            "https://[::1]trailing",
+            "http://user.name@elsewhere.test/",
+        ] {
+            ranked.observe(0, StringEncoding::Ascii, value, Some("URL"));
+        }
+        assert!(ranked.finish().is_empty());
+        let mut ranked = Highlights::default();
+        ranked.observe(
+            0,
+            StringEncoding::Ascii,
+            "https://example.org/a@b",
+            Some("URL"),
+        );
+        assert_eq!(ranked.finish()[0].value, "https://example.org/a@b");
     }
 
     #[test]

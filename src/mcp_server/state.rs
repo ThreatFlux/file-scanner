@@ -441,8 +441,8 @@ impl DiskTier {
 /// inserted dropped, and [`PutOutcome::evicted_same_file`] names them. A small
 /// bounded map of parsed values (the "hot" map) sits in front of the store; a
 /// value bigger than the hot bound is parsed for the caller and not kept
-/// parsed. With [`SectionCache::with_disk`] every value is also written under
-/// the cache directory and survives restarts.
+/// parsed. With [`SectionCache::with_disk`] portable results survive restarts.
+/// Signature verification depends on the scanner's local tools and trust store.
 pub struct SectionCache {
     inner: Mutex<Inner>,
     max_bytes: usize,
@@ -548,7 +548,7 @@ impl SectionCache {
         }
     }
 
-    /// Also keep every value on disk under `dir`, at most `max_disk_bytes`
+    /// Also keep portable values on disk under `dir`, at most `max_disk_bytes`
     /// of files. The directory is prepared on first use; if it is unusable
     /// the cache stays in memory.
     #[must_use]
@@ -561,6 +561,14 @@ impl SectionCache {
             });
         }
         self
+    }
+
+    // Both reads and writes must bypass disk. A previous build or another
+    // scanner with different verification tools may have populated it.
+    fn disk_for(&self, section_key: &str) -> Option<&DiskTier> {
+        self.disk
+            .as_ref()
+            .filter(|_| section_key.split(':').next() != Some("signatures"))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -593,7 +601,7 @@ impl SectionCache {
                 return Some((Arc::clone(&slot.data), slot.text_bytes));
             }
         }
-        let (packed, text_bytes) = self.disk.as_ref()?.get(sha256, section_key)?;
+        let (packed, text_bytes) = self.disk_for(section_key)?.get(sha256, section_key)?;
         let data: Arc<[u8]> = Arc::from(packed);
         if data.len() <= self.max_bytes {
             let mut inner = self.lock();
@@ -728,7 +736,7 @@ impl SectionCache {
             return not_kept;
         };
         drop(text);
-        let (on_disk, mut evicted_same_file) = match &self.disk {
+        let (on_disk, mut evicted_same_file) = match self.disk_for(section_key) {
             Some(disk) => disk.put(sha256, section_key, &packed, text_bytes),
             None => (false, Vec::new()),
         };
@@ -1715,6 +1723,28 @@ mod tests {
         let b2 = cache.get("h", "b").unwrap();
         assert!(!Arc::ptr_eq(&b1, &b2));
         assert_eq!(*b1, *b2);
+    }
+
+    #[test]
+    fn old_disk_signature_entries_never_reach_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SectionCache::default()
+            .with_disk(Arc::new(CacheDir::new(dir.path().join("c"))), 1 << 20);
+        let key = "signatures:r4:snapshot1";
+        let stale = r#"{"verification_status":"Valid"}"#;
+        let disk = cache.disk.as_ref().unwrap();
+        assert!(
+            disk.put("sha1", key, &compress(stale).unwrap(), stale.len())
+                .0
+        );
+        assert!(cache.get("sha1", key).is_none());
+        assert!(cache.get_text("sha1", key).is_none());
+        assert!(
+            cache
+                .put("sha2", key, &json!({"verification_status": "Unknown"}))
+                .kept
+        );
+        assert!(disk.get("sha2", key).is_none());
     }
 
     #[test]

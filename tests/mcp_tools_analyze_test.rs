@@ -2874,6 +2874,59 @@ async fn review_automatic_excerpts_and_rules_exclude_assignment_values() {
 }
 
 #[tokio::test]
+async fn url_userinfo_is_neither_a_host_nor_a_rule_string() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let safe = "https://[2001:db8::1]:8443/path";
+    std::fs::write(
+        &path,
+        format!("https://user.name:private-value@example.org/path\0HTTP://other.name@demo.org\0{safe}\0"),
+    )
+    .unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let (page, _) = h
+        .ok(
+            "query_analysis",
+            json!({
+                "file_path":path,"section":"strings","list":"highlights"
+            }),
+        )
+        .await;
+    let (digest, _) = h.ok("llm_analyze_file", json!({"file_path":path})).await;
+    assert_eq!(digest["key_strings"], json!([safe]));
+    assert_eq!(overview["interesting_strings"][0]["value"], safe);
+    assert_eq!(page["items"], overview["interesting_strings"]);
+    assert_eq!(page["total"], 1);
+}
+
+#[tokio::test]
+async fn signature_verification_stays_local_to_each_scanner() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fixture");
+    std::fs::write(&path, b"sample text").unwrap();
+    let args = json!({"file_path":path,"sections":["signatures"]});
+    for expected in ["miss", "hit"] {
+        let server = Harness::with_config(|c| {
+            c.cache_dir = dir.path().join("cache");
+            c.section_disk_max_bytes = 1024 * 1024;
+        })
+        .await;
+        let (portable, _) = server
+            .ok(
+                "analyze_file",
+                json!({"file_path":path,"sections":["strings"]}),
+            )
+            .await;
+        assert_eq!(portable["cache"], expected);
+        let (cold, _) = server.ok("analyze_file", args.clone()).await;
+        let (warm, _) = server.ok("analyze_file", args.clone()).await;
+        assert_eq!(cold["cache"], "miss");
+        assert_eq!(warm["cache"], "hit");
+    }
+}
+
+#[tokio::test]
 async fn review_ranks_local_and_ip_endpoints_and_filters_tracker_labels() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("strings");
