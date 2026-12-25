@@ -484,102 +484,97 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// Compute section `name` in full.
-    fn compute(&mut self, name: &str, side_files: &SideFiles) -> Result<Value, Failure> {
-        mark_section(match name {
-            "metadata" => "metadata",
-            "hashes" => "hashes",
-            "strings" => "strings",
-            "hex_dump" => "hex_dump",
-            "binary_info" => "binary_info",
-            "signatures" => "signatures",
-            "symbols" => "symbols",
-            "control_flow" => "control_flow",
-            "vulnerabilities" => "vulnerabilities",
-            "code_quality" => "code_quality",
-            "dependencies" => "dependencies",
-            "entropy" => "entropy",
-            "disassembly" => "disassembly",
-            "call_graph" => "call_graph",
-            "threats" => "threats",
-            "enhanced_threats" => "enhanced_threats",
-            "behavioral" => "behavioral",
-            "taint" => "taint",
-            _ => "yara_indicators",
-        });
-        let path = self.path;
+    /// Dispatch the names validated by the section planner.
+    fn compute(&mut self, name: &'static str, side_files: &SideFiles) -> Result<Value, Failure> {
+        mark_section(name);
         match name {
-            "metadata" => {
-                let mut metadata = FileMetadata::new(path).map_err(error)?;
-                metadata.extract_basic_info().map_err(error)?;
-                self.runtime
-                    .block_on(metadata.calculate_hashes())
-                    .map_err(error)?;
-                metadata.apply_stat(&self.input.stat);
-                metadata.file_path = self.input.source.clone();
-                to_value(&metadata)
-            }
+            "metadata" => self.metadata(),
             "hashes" => to_value(&*self.hashes()?),
             "strings" => to_value(&*self.scan()?),
             "hex_dump" => self.hex_dump(),
-            "binary_info" => {
-                let info = self.binary_info().map_err(classify_binary)?;
-                to_value(&*info)
+            "binary_info" => to_value(&*self.binary_info().map_err(classify_binary)?),
+            "signatures" => self.signature_report(side_files),
+            "entropy" => to_value(&*self.entropy().map_err(classify)?),
+            "threats" | "enhanced_threats" | "behavioral" | "yara_indicators" => {
+                self.threat_report(name)
             }
-            "signatures" => match self.verify_signature(side_files) {
-                Ok(info) => {
-                    let mut value = to_value(&info)?;
-                    value["status"] = "success".into();
-                    Ok(value)
-                }
-                Err(e) => Err(classify(format!("{e:#}"))),
-            },
+            _ => self.code_report(name),
+        }
+    }
+
+    fn metadata(&self) -> Result<Value, Failure> {
+        let mut metadata = FileMetadata::new(self.path).map_err(error)?;
+        metadata.extract_basic_info().map_err(error)?;
+        self.runtime
+            .block_on(metadata.calculate_hashes())
+            .map_err(error)?;
+        metadata.apply_stat(&self.input.stat);
+        metadata.file_path = self.input.source.clone();
+        to_value(&metadata)
+    }
+
+    fn signature_report(&self, side_files: &SideFiles) -> Result<Value, Failure> {
+        let info = self
+            .verify_signature(side_files)
+            .map_err(|e| classify(format!("{e:#}")))?;
+        let mut value = to_value(&info)?;
+        value["status"] = "success".into();
+        Ok(value)
+    }
+
+    fn code_report(&mut self, name: &str) -> Result<Value, Failure> {
+        match name {
             "symbols" => to_value(&*self.symbols().map_err(classify)?),
             "control_flow" => {
                 let flow = self.control_flow().map_err(classify)?;
                 bounded_control_flow(&flow)
             }
-            "vulnerabilities" => {
-                let symbols = self.symbols().map_err(classify)?;
-                let flow = self.control_flow().map_err(classify)?;
-                let value = to_value(
-                    &analyze_vulnerabilities_with_arch(
-                        path,
-                        self.options.arch.as_deref(),
-                        &symbols,
-                        &flow,
-                    )
-                    .map_err(error)?,
-                )?;
-                Ok(with_notes(value, partial_flow_notes(&flow)))
-            }
-            "code_quality" => {
-                let symbols = self.symbols().map_err(classify)?;
-                let flow = self.control_flow().map_err(classify)?;
-                let value = to_value(&analyze_code_quality(path, &symbols, &flow).map_err(error)?)?;
-                Ok(with_notes(value, partial_flow_notes(&flow)))
-            }
+            "vulnerabilities" | "code_quality" => self.flow_report(name),
             "dependencies" => {
                 let symbols = self.symbols().map_err(classify)?;
                 let strings = self.scan()?.to_extracted();
-                to_value(&analyze_dependencies(path, &symbols, Some(&strings)).map_err(error)?)
+                to_value(&analyze_dependencies(self.path, &symbols, Some(&strings)).map_err(error)?)
             }
-            "entropy" => to_value(&*self.entropy().map_err(classify)?),
             "disassembly" => {
                 let result = self.disassembly().map_err(classify)?;
                 bounded_disassembly(&result, self.coverage.as_ref())
             }
             "call_graph" => self.call_graph(),
-            "taint" => match taint_report_for_input(path, &self.input.source) {
-                Ok(report) => to_value(&report),
-                // Source text only; the analyzer's own reason is the note.
-                Err(e) => Err(Failure::NotApplicable(format!("{e:#}"))),
-            },
-            "threats" => to_value(&analyze_threats(path).map_err(error)?),
+            "taint" => {
+                let report = taint_report_for_input(self.path, &self.input.source)
+                    .map_err(|e| Failure::NotApplicable(format!("{e:#}")))?;
+                to_value(&report)
+            }
+            _ => Err(Failure::Error(format!("Unknown analysis section {name}"))),
+        }
+    }
+
+    // Both analyses must carry forward limitations of the same flow graph.
+    fn flow_report(&mut self, name: &str) -> Result<Value, Failure> {
+        let symbols = self.symbols().map_err(classify)?;
+        let flow = self.control_flow().map_err(classify)?;
+        let value = if name == "vulnerabilities" {
+            let report = analyze_vulnerabilities_with_arch(
+                self.path,
+                self.options.arch.as_deref(),
+                &symbols,
+                &flow,
+            )
+            .map_err(error)?;
+            to_value(&report)?
+        } else {
+            to_value(&analyze_code_quality(self.path, &symbols, &flow).map_err(error)?)?
+        };
+        Ok(with_notes(value, partial_flow_notes(&flow)))
+    }
+
+    fn threat_report(&mut self, name: &str) -> Result<Value, Failure> {
+        match name {
+            "threats" => to_value(&analyze_threats(self.path).map_err(error)?),
             "enhanced_threats" => {
                 let analysis = self
                     .runtime
-                    .block_on(analyze_threats_enhanced(path))
+                    .block_on(analyze_threats_enhanced(self.path))
                     .map_err(error)?;
                 to_value(&analysis)
             }
@@ -589,7 +584,7 @@ impl<'a> Ctx<'a> {
                 let disassembly = self.disassembly().ok();
                 let strings = self.scan()?.to_extracted();
                 let analysis = analyze_behavior(
-                    path,
+                    self.path,
                     Some(&strings),
                     symbols.as_deref(),
                     disassembly.as_deref(),
