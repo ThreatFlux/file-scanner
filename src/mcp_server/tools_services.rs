@@ -512,7 +512,7 @@ pub(super) fn track_analyzed_strings(
     let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
     if let Some(snapshot) = input {
-        let key = format!("strings_index:r3:min={DEFAULT_MIN_LEN}");
+        let key = format!("strings_index:r4:min={DEFAULT_MIN_LEN}");
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
@@ -865,7 +865,7 @@ impl FileScannerMcp {
             ));
         }
         let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
-        let key = format!("strings_index:r3:min={min_len}");
+        let key = format!("strings_index:r4:min={min_len}");
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);

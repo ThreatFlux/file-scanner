@@ -2,8 +2,11 @@
 """Build, check and register a local File Scanner stdio server with Codex."""
 import argparse
 import asyncio
+import bz2
+import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -78,10 +81,39 @@ def zip_member_hash(path, member):
             return digest(stream)
 
 
+def tar_source(path):
+    """Open the decompressor separately so tarfile cannot bypass the byte limit."""
+    with path.open("rb") as source:
+        magic = source.read(6)
+    if magic.startswith(b"\x1f\x8b"):
+        return gzip.open(path, "rb")
+    if magic.startswith(b"BZh"):
+        return bz2.open(path, "rb")
+    if magic == b"\xfd7zXZ\0":
+        return lzma.open(path, "rb")
+    if magic.startswith(b"\x28\xb5\x2f\xfd") and sys.version_info >= (3, 14):
+        from compression import zstd
+        return zstd.open(path, "rb")
+    return path.open("rb")
+
+
 def tar_member_hash(path, member):
-    # Bound the cumulative uncompressed data, including skipped entries.
+    # PAX and GNU extension records are consumed before tarfile yields a member.
+    # Stage only a bounded anonymous stream. Never use names from the archive.
+    with tar_source(path) as source, tempfile.TemporaryFile() as expanded:
+        remaining = MAX_BYTES
+        while chunk := source.read(min(1 << 20, remaining + 1)):
+            if len(chunk) > remaining:
+                raise ValueError("Expanded TAR exceeds the verification limit")
+            expanded.write(chunk)
+            remaining -= len(chunk)
+        expanded.seek(0)
+        return checked_tar_hash(expanded, member)
+
+
+def checked_tar_hash(expanded, member):
     result = None
-    with tarfile.open(path, "r|*") as archive:
+    with tarfile.open(fileobj=expanded, mode="r|") as archive:
         for i, item in enumerate(archive):
             if i >= 100000 or item.offset_data + item.size > MAX_BYTES:
                 raise ValueError("TAR contents exceed verification limits")
@@ -308,6 +340,34 @@ def direct_registration(transport, binary):
     return file_hash(command) == command.parent.name
 
 
+def saved_entry(name):
+    """The CLI can omit settings such as required from both JSON views."""
+    try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
+    except ImportError as error:
+        raise RuntimeError("Checking replacement settings requires Python 3.11+ or tomli.") from error
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with (home / "config.toml").open("rb") as config:
+            return tomllib.load(config).get("mcp_servers", {}).get(name)
+    except FileNotFoundError:
+        return None
+    except (AttributeError, TypeError, OSError, ValueError) as error:
+        raise RuntimeError("Cannot confirm saved settings. Inspect the named Codex entry.") from error
+
+
+def check_saved_settings(name, transport):
+    # Compare all saved keys. This also protects future options unknown to this installer.
+    saved = saved_entry(name)
+    expected = {"command": transport["command"], "args": transport["args"]}
+    if saved != expected and saved != dict(expected, enabled=True):
+        raise RuntimeError(f"Cannot verify default settings for {name}. "
+                           "Inspect the entry and use manual registration or another --name.")
+
+
 def check_replacement(name, old, binary):
     """Inspect the detailed entry before mcp add can discard its settings."""
     transport = old.get("transport") or {}
@@ -327,6 +387,7 @@ def check_replacement(name, old, binary):
             or detail.get("transport") != transport or not replacement_settings_clear(detail)):
         raise RuntimeError(f"Refusing replacement of {name}. Settings are customized or changed during inspection. "
                            "Use manual registration or another --name.")
+    check_saved_settings(name, transport)
 
 
 def register(name, binary, args, replace):
@@ -346,12 +407,16 @@ def register(name, binary, args, replace):
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
     if old:
         check_replacement(name, old, binary)
+    elif replace and saved_entry(name) is not None:
+        raise RuntimeError("Saved settings disagree with the Codex server list. Use manual registration.")
     invoke("codex", "mcp", "add", name, "--", *command, capture=False)
     current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
     if not matches(current) or current.get("name") != name:
         raise RuntimeError("Codex did not report the expected stdio registration. Inspect the entry before use.")
     if replace and not replacement_settings_clear(current):
         raise RuntimeError("Cannot verify replacement settings. Inspect the named Codex entry before using it.")
+    if replace:
+        check_saved_settings(name, current["transport"])
 
 
 def install_file(source, root, executable=False):
@@ -468,6 +533,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, ValueError, OSError, RuntimeError,
+    except (KeyError, ValueError, OSError, RuntimeError, EOFError, lzma.LZMAError,
             tarfile.TarError, zipfile.BadZipFile) as error:
         sys.exit(f"Installation failed. {error}")

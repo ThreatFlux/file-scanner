@@ -445,9 +445,18 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
     let patterns = [
         (r"(?i)https?://[^\s]+", "URL"),
         (r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "Email"),
-        (r"(?i)(?:password|passwd|pwd)\s*[:=]\s*\S+", "Password"),
-        (r"(?i)(?:api[_-]?key|apikey)\s*[:=]\s*\S+", "API Key"),
-        (r"(?i)(?:secret|token)\s*[:=]\s*\S+", "Secret/Token"),
+        (
+            r#"(?i)(?:password|passwd|pwd)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            "Password",
+        ),
+        (
+            r#"(?i)(?:api[_-]?key|apikey)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            "API Key",
+        ),
+        (
+            r#"(?i)(?:secret|token)(?:\\?["'])?\s*[:=]\s*\S+"#,
+            "Secret/Token",
+        ),
         (r"[A-Z]{2,}_[A-Z_]{3,}", "Environment Variable"),
         (
             r"(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d+\.\d+|/cmd/[\w.-]+$)",

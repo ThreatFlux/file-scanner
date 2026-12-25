@@ -24,6 +24,15 @@ class Installer(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.path = self.root / "fixture"
         self.path.write_bytes(SAMPLE)
+        home = patch.dict(os.environ, CODEX_HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def save_entry(self, entry, extra=""):
+        transport = entry["transport"]
+        text = ("[mcp_servers.scanner]\ncommand=" + json.dumps(transport["command"])
+                + "\nargs=" + json.dumps(transport["args"]) + "\n" + extra)
+        (self.root / "config.toml").write_text(text, encoding="utf-8")
 
     def test_scope_and_idempotent_publication(self):
         self.assertEqual(INSTALL["scopes"]([], [self.path]),
@@ -66,6 +75,8 @@ class Installer(unittest.TestCase):
         entries = [dict(name="scanner", enabled=True, transport=dict(
             type="stdio", command=str(self.path), args=["mcp-stdio"]))]
 
+        self.save_entry(entries[0])
+
         def fake_cli(*argv, **kwargs):
             if argv[2] == "list":
                 return json.dumps(entries)
@@ -76,6 +87,7 @@ class Installer(unittest.TestCase):
             calls.append(cmd)
             entries[0] = dict(name=cmd[3], enabled=True, transport=dict(
                 type="stdio", command=cmd[5], args=cmd[6:]))
+            self.save_entry(entries[0])
 
         args = ["--allow-root", str(self.root)]
         with patch.dict(INSTALL["register"].__globals__, invoke=fake_cli):
@@ -152,6 +164,7 @@ class Installer(unittest.TestCase):
         args = ["--allow-root", str(self.root)]
         transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
         old = dict(name="scanner", enabled=True, transport=transport)
+        self.save_entry(old)
         calls = []
 
         def fake_cli(*argv, **kwargs):
@@ -231,6 +244,7 @@ class Installer(unittest.TestCase):
                      transport=dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args]),
                      startup_timeout_sec=None, tool_timeout_sec=None)
         operations = []
+        self.save_entry(entry)
 
         def fake_cli(*argv, **kwargs):
             operations.append(argv[2])
@@ -261,6 +275,70 @@ class Installer(unittest.TestCase):
                     INSTALL["register"].__globals__, configured=lambda _: entry, invoke=read_only):
                 with self.assertRaisesRegex(RuntimeError, "replacement"):
                     INSTALL["register"]("scanner", self.path, args, True)
+
+    def test_saved_custom_settings_hidden_from_get_are_never_overwritten(self):
+        args = ["--allow-root", str(self.root)]
+        entry = dict(name="scanner", enabled=True, enabled_tools=None, disabled_tools=None,
+                     startup_timeout_sec=None, tool_timeout_sec=None, transport=dict(
+                         type="stdio", command=str(self.path), args=["mcp-stdio", *args]))
+
+        def read_only(*argv, **kwargs):
+            self.assertEqual(argv[2], "get")
+            return json.dumps(entry)
+
+        for extra in ["required = true", "future_setting = 1", "enabled = false"]:
+            self.save_entry(entry, extra)
+            with self.subTest(extra=extra), patch.dict(
+                    INSTALL["register"].__globals__, configured=lambda _: entry, invoke=read_only):
+                with self.assertRaisesRegex(RuntimeError, "settings"):
+                    INSTALL["register"]("scanner", self.path, args, True)
+
+    def test_replacement_refuses_a_saved_entry_missing_from_list(self):
+        entry = dict(transport=dict(command=str(self.path), args=["mcp-stdio"]))
+        self.save_entry(entry, "required = true")
+        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: None,
+                        invoke=lambda *a, **kw: self.fail("unexpected write")):
+            with self.assertRaisesRegex(RuntimeError, "settings"):
+                INSTALL["register"]("scanner", self.path, ["--allow-root", str(self.root)], True)
+
+    def test_saved_settings_are_checked_after_replacement(self):
+        args = ["--allow-root", str(self.root)]
+        entry = dict(name="scanner", enabled=True, enabled_tools=None, disabled_tools=None,
+                     startup_timeout_sec=None, tool_timeout_sec=None, transport=dict(
+                         type="stdio", command=str(self.path), args=["mcp-stdio", *args]))
+        self.save_entry(entry)
+
+        def fake_cli(*argv, **kwargs):
+            if argv[2] == "add":
+                self.save_entry(entry, "required = true")
+            return json.dumps(entry)
+
+        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: entry, invoke=fake_cli):
+            with self.assertRaisesRegex(RuntimeError, "settings"):
+                INSTALL["register"]("scanner", self.path, args, True)
+
+    def test_tar_checks_expanded_metadata_before_parsing(self):
+        for mode in ("w", "w:gz", "w:bz2", "w:xz"):
+            with tarfile.open(self.path, mode, format=tarfile.PAX_FORMAT) as archive:
+                item = tarfile.TarInfo("scanner")
+                item.pax_headers = {"comment": "fixture" * 1024}
+                item.size = len(SAMPLE)
+                archive.addfile(item, io.BytesIO(SAMPLE))
+            with self.subTest(mode=mode):
+                self.assertEqual(INSTALL["member_hash"](self.path, "scanner"), SHA)
+                with patch.dict(INSTALL["tar_member_hash"].__globals__, MAX_BYTES=2048), \
+                        patch.object(tarfile, "open", side_effect=AssertionError("oversized TAR reached parser")):
+                    with self.assertRaisesRegex(ValueError, "TAR"):
+                        INSTALL["member_hash"](self.path, "scanner")
+
+    def test_tar_counts_trailing_data_after_last_member(self):
+        with tarfile.open(self.path, "w:gz") as archive:
+            item = tarfile.TarInfo("scanner")
+            item.size = len(SAMPLE)
+            archive.addfile(item, io.BytesIO(SAMPLE))
+        with patch.dict(INSTALL["tar_member_hash"].__globals__, MAX_BYTES=2048):
+            with self.assertRaisesRegex(ValueError, "TAR"):
+                INSTALL["member_hash"](self.path, "scanner")
 
     def test_catalog_uses_utf8_bytes_and_rejects_unicode_controls(self):
         for label in ["é" * 129, "v1\u0085foo"]:

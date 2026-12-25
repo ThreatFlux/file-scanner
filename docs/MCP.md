@@ -84,8 +84,11 @@ copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and c
 arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
 safe. Choose a different `--name` for a parallel installation. A matching entry keeps its settings by default.
 
-With `--replace` the installer reads the detailed registration with `codex mcp get --json` before writing
-and checks it again afterward. It accepts an enabled direct stdio scanner using this binary or a verified
+With `--replace` the installer checks both `codex mcp get --json` and the saved entry in
+`$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`) before and after replacement.
+For this option use Python 3.11+ or install `tomli` on Python 3.9 or 3.10. Settings such as `required`
+can be absent from both CLI views. Any saved key beyond `command`, `args` and optional `enabled = true`
+prevents replacement. The installer accepts an enabled direct stdio scanner using this binary or a verified
 previous build in the same installation directory. Only plain registrations and the scope and catalog
 options managed by the installer qualify. Custom tool filters, timeouts, environment settings, working
 directories, other transports and wrappers require manual registration or a separate `--name`.
@@ -131,7 +134,10 @@ Repeat `--github-release` to add references. To reuse an existing catalog withou
 `--release-catalog releases.json` to the installer in place of `--github-release`. When provisioning
 references, the installer reads GitHub's published asset SHA-256 over HTTPS.
 For ZIP and tar archives it checks the download against that digest before hashing the selected regular
-member without extracting it to disk. Use `-` for an unarchived asset to use its published digest directly.
+member. The installer never creates files named by archive entries. Before parsing tar metadata it stages
+the entire expanded stream in a temporary file, limited to 512 MiB including headers, skipped entries and
+padding. Allow space for both the downloaded asset and expanded tar during catalog creation.
+Use `-` for an unarchived asset to use its published digest directly.
 Missing digests, duplicate file hashes, ambiguous members and oversized downloads fail verification.
 
 The server loads this operator-controlled JSON array once at startup (4 MiB maximum). Each row has

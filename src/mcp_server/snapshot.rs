@@ -197,9 +197,18 @@ fn open_canonical(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
     use std::path::Component;
     let base = OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // Search permission on the parent is enough to open a known name.
+    // Keep NOFOLLOW at every step, even when the directory cannot be listed.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     let dirs = base | OFlags::DIRECTORY | OFlags::PATH;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    let dirs = base | OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )))]
     let dirs = base | OFlags::DIRECTORY | OFlags::RDONLY;
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
@@ -278,6 +287,20 @@ fn copy_digest(file: File, output: &mut File, size: u64) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    fn review_safeguard_search_only_parent_allows_opening_a_known_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("known");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let opened = open_canonical(&file);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(opened.unwrap().metadata().unwrap().len(), 7);
+    }
 
     #[test]
     #[cfg(unix)]

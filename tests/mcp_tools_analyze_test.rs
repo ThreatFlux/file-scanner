@@ -2909,6 +2909,36 @@ async fn ranked_evidence_only_suggests_literal_ascii_rule_strings() {
 }
 
 #[tokio::test]
+async fn review_safeguard_quoted_keys_hide_values_but_keep_raw_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let command = "curl -V";
+    let rows = [
+        r#"{"password":"curl --private"}"#,
+        r#"'API_KEY' = 'demo-only'"#,
+        r#"{"token": "https://private.test/path"}"#,
+        r#"{"secret": "fixture-value"}"#,
+        command,
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path":path});
+    let (overview, _) = h.ok("analyze_file", args.clone()).await;
+    let (digest, _) = h.ok("llm_analyze_file", args).await;
+    let highlights = overview["interesting_strings"].to_string();
+    assert!(highlights.contains(command), "{highlights}");
+    assert!(!highlights.contains("private"), "{highlights}");
+    assert_eq!(digest["key_strings"], json!([command]));
+    let (raw, _) = h
+        .ok(
+            "query_analysis",
+            json!({"file_path":path,"section":"strings","list":"strings"}),
+        )
+        .await;
+    assert_eq!(raw["items"][0]["value"], rows[0]);
+}
+
+#[tokio::test]
 async fn url_userinfo_is_neither_a_host_nor_a_rule_string() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("sample");
