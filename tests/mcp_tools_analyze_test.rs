@@ -2643,6 +2643,39 @@ async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn review_import_replay_rejects_a_parser_change_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("sample.bin");
+    let archive = dir.path().join("sample.jar");
+    std::fs::copy(sample("c_advanced_binary"), &original).unwrap();
+    let h = Harness::with_config(|c| c.allow_roots.push(dir.path().to_path_buf())).await;
+    let (profile, _) = h
+        .ok(
+            "analyze_file",
+            json!({"file_path":original, "profile":"triage"}),
+        )
+        .await;
+    let args = profile["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["arguments"]["list"] == "imports")
+        .expect("fixture has imports")["arguments"]
+        .clone();
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], profile["sha256"]);
+    std::fs::rename(&original, &archive).unwrap();
+    symlink(&archive, &original).unwrap();
+    let error = h.err("query_analysis", args.clone()).await;
+    assert!(error.contains("expected_parser_class"), "{error}");
+    assert_eq!(args["expected_parser_class"], "content");
+    assert_eq!(args["expected_sha256"], profile["sha256"]);
+}
+
 #[tokio::test]
 async fn review_evidence_is_bound_to_the_original_digest() {
     let h = Harness::new().await;

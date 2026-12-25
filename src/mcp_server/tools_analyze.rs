@@ -771,6 +771,15 @@ impl FileScannerMcp {
         {
             return tool_error("The file does not match expected_sha256. Run analyze_file again before querying its evidence.");
         }
+        // An alias can resolve to identical bytes under a different extension.
+        // Require the original routing decision before reading any cached rows.
+        if request
+            .expected_parser_class
+            .as_deref()
+            .is_some_and(|expected| expected != sections::name_class(&input.data))
+        {
+            return tool_error("The file does not match expected_parser_class. Run analyze_file again before querying its evidence.");
+        }
         let mtime_ns = mtime_ns_of(&input.stat);
         let options = Options {
             min: request
@@ -1367,6 +1376,10 @@ pub struct QueryAnalysisRequest {
         description = "Require the SHA-256 from analyze_file so that paging and evidence refer to the same bytes"
     )]
     pub expected_sha256: Option<String>,
+    #[schemars(
+        description = "Keep the native filename classification from an imports link (content, java-archive or java-class) when paging"
+    )]
+    pub expected_parser_class: Option<String>,
     #[schemars(description = "Absolute path of the file (a leading ~/ is expanded)")]
     pub file_path: String,
     #[schemars(

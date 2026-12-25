@@ -277,7 +277,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
 /// `.class` as a Java class file, any other name by its content alone. Two
 /// names of one class never differ in the answer; a cached answer is shared
 /// only inside a class.
-fn name_class(path: &Path) -> &'static str {
+pub(super) fn name_class(path: &Path) -> &'static str {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -2520,7 +2520,10 @@ pub(super) fn overview(
         steps.push(json!({
             "tool": "query_analysis",
             "arguments": with_arch(
-                json!({"file_path": file_path, "section": "binary_info", "list": "imports"}),
+                json!({
+                    "file_path": file_path, "section": "binary_info", "list": "imports",
+                    "expected_parser_class": name_class(path),
+                }),
                 options.arch.as_deref(),
             ),
             "gives": "page the imported symbols",

@@ -648,12 +648,15 @@ and for it the `arch` check does not apply; `disassemble` still lists its functi
 
 Page and filter the lists inside one section of a file. Runs the section if it is not cached.
 Each page includes the file's `sha256`. Evidence links from a profile supply that digest automatically.
-Pass it again when paging to keep all results tied to one version.
+Import links also carry the filename classification used to parse the original copy. Keep both
+arguments when paging. If an alias points to identical bytes with a different parser classification,
+run `analyze_file` again to refresh the report.
 
 | Argument | Notes |
 | --- | --- |
 | `file_path`*, `section`* | One of the sections above except `hashes`, `metadata`, `hex_dump`, `signatures`. |
-| `expected_sha256` | Optional SHA-256 from the original analysis. The query fails if the file has changed. |
+| `expected_sha256` | Optional SHA-256 from the original analysis. The query fails if the file bytes have changed. |
+| `expected_parser_class` | Optional filename classification from an imports link. One of `content`, `java-archive` or `java-class`. A mismatch stops the query before cache lookup. |
 | `list` | List inside the section; default is its main list. The answer names `available_lists`. |
 | `filter` | Case-insensitive substring; with `regex: true`, a regular expression. On `threats` and `enhanced_threats` rows it also searches the metadata values. |
 | `category` | Strings: `URL`, `IP Address`, ... Vulnerabilities: category or severity. Threats: `metadata.category`. |
