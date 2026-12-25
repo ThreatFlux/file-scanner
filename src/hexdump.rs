@@ -21,6 +21,42 @@ pub struct HexLine {
     pub raw_bytes: Vec<u8>,
 }
 
+impl HexLine {
+    fn from_chunk(offset: u64, chunk: &[u8], bytes_per_line: usize) -> Self {
+        let hex_bytes = chunk
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // Pad hex representation to align ASCII
+        let padded_hex = if chunk.len() < bytes_per_line {
+            let padding_needed = (bytes_per_line - chunk.len()) * 3;
+            format!("{}{}", hex_bytes, " ".repeat(padding_needed))
+        } else {
+            hex_bytes
+        };
+
+        let ascii_repr = chunk
+            .iter()
+            .map(|&b| {
+                if (32..=126).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+
+        Self {
+            offset,
+            hex_bytes: padded_hex,
+            ascii_repr,
+            raw_bytes: chunk.to_vec(),
+        }
+    }
+}
+
 pub struct HexDumpOptions {
     pub offset: u64,
     pub length: Option<usize>,
@@ -79,38 +115,11 @@ pub(crate) fn hex_dump_from_file(
     let mut current_offset = options.offset;
 
     for chunk in buffer.chunks(options.bytes_per_line) {
-        let hex_bytes = chunk
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // Pad hex representation to align ASCII
-        let padded_hex = if chunk.len() < options.bytes_per_line {
-            let padding_needed = (options.bytes_per_line - chunk.len()) * 3;
-            format!("{}{}", hex_bytes, " ".repeat(padding_needed))
-        } else {
-            hex_bytes
-        };
-
-        let ascii_repr = chunk
-            .iter()
-            .map(|&b| {
-                if (32..=126).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-
-        lines.push(HexLine {
-            offset: current_offset,
-            hex_bytes: padded_hex,
-            ascii_repr,
-            raw_bytes: chunk.to_vec(),
-        });
-
+        lines.push(HexLine::from_chunk(
+            current_offset,
+            chunk,
+            options.bytes_per_line,
+        ));
         current_offset += chunk.len() as u64;
     }
 
