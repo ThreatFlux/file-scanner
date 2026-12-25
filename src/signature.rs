@@ -228,69 +228,53 @@ pub(crate) fn verify_signature_at(
     }
     not_checked.extend(unreadable);
 
-    // Check for macOS code signatures (only for Mach-O binaries)
-    if let Ok(mut reader) = FileReader::open(path) {
-        if let Some(found) = macho_code_signature(&mut reader) {
-            if cfg!(target_os = "macos") && tool_available("codesign") {
-                if let Ok(codesign_info) = check_macos_codesign(path) {
-                    return Ok(codesign_info);
-                }
-                if !found.present {
-                    // The load commands were never inspected: say so instead of
-                    // claiming a command exists.
-                    if let Some(problem) = found.problem {
-                        not_checked.push(problem);
-                    }
-                } else {
-                    return Ok(SignatureInfo {
-                        is_signed: false,
-                        signature_type: Some("Mach-O code signature".to_string()),
-                        signer: None,
-                        timestamp: None,
-                        certificate_chain: Vec::new(),
-                        verification_status: format!(
-                            "Code signature load command present but codesign could not read it (damaged or stripped signature){}",
-                            found.problem.map_or(String::new(), |p| format!(": {p}"))
-                        ),
-                    });
-                }
-            } else if found.present {
-                // The load commands prove a signature blob exists even when we
-                // cannot run the verifier.
-                return Ok(SignatureInfo {
-                    is_signed: true,
-                    signature_type: Some("Mach-O code signature".to_string()),
-                    signer: None,
-                    timestamp: None,
-                    certificate_chain: Vec::new(),
-                    verification_status: "Present, not verified (codesign is not available)"
-                        .to_string(),
-                });
-            } else if let Some(problem) = found.problem {
-                not_checked.push(problem);
-            }
-        }
+    if let Some(info) = verify_macho(path, &mut not_checked) {
+        return Ok(info);
     }
-
-    if !not_checked.is_empty() {
-        return Ok(SignatureInfo {
-            is_signed: false,
-            signature_type: None,
-            signer: None,
-            timestamp: None,
-            certificate_chain: Vec::new(),
-            verification_status: format!("Not checked: {}", not_checked.join("; ")),
-        });
-    }
-
-    // No signature found
     Ok(SignatureInfo {
         is_signed: false,
         signature_type: None,
         signer: None,
         timestamp: None,
         certificate_chain: Vec::new(),
-        verification_status: "No signature found".to_string(),
+        verification_status: if not_checked.is_empty() {
+            "No signature found".to_string()
+        } else {
+            format!("Not checked: {}", not_checked.join("; "))
+        },
+    })
+}
+
+/// Load commands can establish the presence of a signature even when
+/// codesign is unavailable. Keep an inspection failure distinct from absence.
+fn verify_macho(path: &Path, not_checked: &mut Vec<String>) -> Option<SignatureInfo> {
+    let mut reader = FileReader::open(path).ok()?;
+    let found = macho_code_signature(&mut reader)?;
+    let can_verify = cfg!(target_os = "macos") && tool_available("codesign");
+    if can_verify {
+        if let Ok(info) = check_macos_codesign(path) {
+            return Some(info);
+        }
+    }
+    if !found.present {
+        not_checked.extend(found.problem);
+        return None;
+    }
+    let verification_status = if can_verify {
+        format!(
+            "Code signature load command present but codesign could not read it (damaged or stripped signature){}",
+            found.problem.map_or(String::new(), |p| format!(": {p}"))
+        )
+    } else {
+        "Present, not verified (codesign is not available)".to_string()
+    };
+    Some(SignatureInfo {
+        is_signed: !can_verify,
+        signature_type: Some("Mach-O code signature".to_string()),
+        signer: None,
+        timestamp: None,
+        certificate_chain: Vec::new(),
+        verification_status,
     })
 }
 

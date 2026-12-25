@@ -82,8 +82,10 @@ The installer builds the locked release for the Rust host architecture, checks t
 17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
 copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
 arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
-safe. Choose a different `--name` for a parallel installation. Pass `--replace` only to replace that named
-registration, including its existing settings.
+safe. Choose a different `--name` for a parallel installation. An existing matching entry keeps its settings
+unless you pass `--replace`. That option rewrites the named registration and checks `codex mcp get --json`
+for the requested command, arguments and cleared tool filters, timeouts, environment and working directory.
+If verification fails after the write, inspect the entry before use. The installer does not roll back a write.
 
 - `--binary target/release/file-scanner` uses an existing trusted build. `--verify-only` skips installation
   and registration. Building from source still creates Cargo artifacts.

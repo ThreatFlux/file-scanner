@@ -198,7 +198,7 @@ def tool_options(name, capture):
 
 
 async def start_tool(program, args, capture):
-    """Only allow the five operations the installer needs. No shell or command strings."""
+    """Only allow the build and registration operations the installer needs. No shell or command strings."""
     if program == "rustc" and args == ("-vV",):
         return await asyncio.create_subprocess_exec("rustc", "-vV", **tool_options("rustc", capture))
     if program == "cargo" and args == ("metadata", "--format-version=1", "--locked", "--no-deps"):
@@ -209,10 +209,19 @@ async def start_tool(program, args, capture):
             return await asyncio.create_subprocess_exec(
                 "cargo", "build", "--locked", "--release", "--target", args[4], "--bin", "file-scanner",
                 **tool_options("cargo", capture))
-    if program == "codex" and args == ("mcp", "list", "--json"):
+    if program == "codex":
+        return await codex_tool(args, capture)
+    raise ValueError("Unsupported installer operation")
+
+
+async def codex_tool(args, capture):
+    if args == ("mcp", "list", "--json"):
         return await asyncio.create_subprocess_exec(
             "codex", "mcp", "list", "--json", **tool_options("codex", capture))
-    if program == "codex" and args[:2] == ("mcp", "add"):
+    if len(args) == 4 and args[:2] == ("mcp", "get") and args[3] == "--json" and re.fullmatch(SERVER_NAME, args[2]):
+        return await asyncio.create_subprocess_exec(
+            "codex", "mcp", "get", args[2], "--json", **tool_options("codex", capture))
+    if args[:2] == ("mcp", "add"):
         return await add_server(args[2:], capture)
     raise ValueError("Unsupported installer operation")
 
@@ -251,6 +260,15 @@ def configured(name):
     return next((entry for entry in entries if entry["name"] == name), None)
 
 
+def replacement_settings_clear(entry):
+    # Codex list omits tool filters. An empty enabled_tools list also disables
+    # all tools, so only an explicit null confirms the default.
+    transport = entry.get("transport", {})
+    defaults = ("enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec")
+    return (all(key in entry and entry[key] is None for key in defaults)
+            and transport.get("cwd") is None and not transport.get("env") and not transport.get("env_vars"))
+
+
 def register(name, binary, args, replace):
     command = [str(binary), "mcp-stdio", *args]
 
@@ -265,8 +283,11 @@ def register(name, binary, args, replace):
     if old and not replace:
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
     invoke("codex", "mcp", "add", name, "--", *command, capture=False)
-    if not matches(configured(name)):
+    current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
+    if not matches(current) or current.get("name") != name:
         raise RuntimeError("Codex did not report the expected stdio registration")
+    if replace and not replacement_settings_clear(current):
+        raise RuntimeError("Cannot verify replacement settings. Inspect the named Codex entry before using it.")
 
 
 def install_file(source, root, executable=False):

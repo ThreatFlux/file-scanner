@@ -326,7 +326,9 @@ fn counts_only(section: &Value) -> Value {
             Value::Array(items) => {
                 out.insert(format!("{key}_count"), items.len().into());
             }
-            Value::String(text) if text.len() > 60 => {}
+            // A large-file overview may omit signatures altogether. Forensic
+            // assessment then relies on the status in this reduced section.
+            Value::String(text) if text.len() > 60 && key != "verification_status" => {}
             Value::Object(inner) => {
                 // The size of a nested `{count, sample}` list.
                 if let Some(count) = inner.get("count").filter(|c| c.is_number()) {
@@ -996,6 +998,25 @@ mod tests {
         state::{ServerState, StateConfig, ENTRY_RESULT_MAX_BYTES},
         FileScannerMcp,
     };
+
+    #[test]
+    fn review_forensic_keeps_rejection_when_the_overview_skips_signatures() {
+        use crate::mcp_server::provenance::ReleaseCatalog;
+        let status =
+            "Malformed: the PE security directory announces a certificate table beyond the file";
+        let summary = super::sections::summarize(
+            "signatures",
+            &json!({
+                "is_signed":false, "verification_status":status, "signature_type":"Authenticode"
+            }),
+        );
+        let mut report = json!({"profile":"forensic", "signatures":super::counts_only(&summary),
+                                "threats":{"threat_level":"Clean"}});
+        super::insights::enrich(&mut report, &ReleaseCatalog::default(), None);
+        super::insights::fit_profile(&mut report, 4000);
+        assert_eq!(report["trust"]["signature_status"], status);
+        assert_eq!(report["assessment"]["verdict"], "review");
+    }
 
     #[tokio::test]
     async fn review_retire_old_entropy_classification() {

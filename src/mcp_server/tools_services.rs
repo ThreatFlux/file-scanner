@@ -478,6 +478,33 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
 /// `string_details` answer shows at most ten per file).
 const MAX_OFFSETS_TRACKED: usize = 10;
 
+/// Pair requested strings with indexed offsets. Values outside the bounded
+/// index still belong to the session tracker without an offset.
+fn indexed_offsets(index: &Value, strings: &[String]) -> (Vec<(String, usize)>, Vec<String>) {
+    let wanted: std::collections::HashSet<&str> = strings.iter().map(String::as_str).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    let mut items = Vec::new();
+    for item in index["strings"].as_array().map_or(&[][..], Vec::as_slice) {
+        let (Some(offset), Some(value)) = (item[0].as_u64(), item[2].as_str()) else {
+            continue;
+        };
+        if !wanted.contains(value) {
+            continue;
+        }
+        let n = count.entry(value).or_insert(0);
+        if *n < MAX_OFFSETS_TRACKED {
+            *n += 1;
+            items.push((value.to_string(), offset as usize));
+        }
+    }
+    let leftover = strings
+        .iter()
+        .filter(|value| !count.contains_key(value.as_str()))
+        .cloned()
+        .collect();
+    (items, leftover)
+}
+
 /// Feed the strings `analyze_file` found to the tracker with their offsets.
 ///
 /// The file's string index (the one `search_strings` builds, at the default
@@ -513,30 +540,8 @@ pub(super) fn track_analyzed_strings(
                 } else {
                     return Vec::new();
                 };
-                let wanted: std::collections::HashSet<&str> =
-                    strings.iter().map(String::as_str).collect();
-                let mut count: HashMap<&str, usize> = HashMap::new();
-                let mut items = Vec::new();
-                for item in index["strings"].as_array().map_or(&[][..], Vec::as_slice) {
-                    let (Some(offset), Some(value)) = (item[0].as_u64(), item[2].as_str()) else {
-                        continue;
-                    };
-                    if !wanted.contains(value) {
-                        continue;
-                    }
-                    let n = count.entry(value).or_insert(0);
-                    if *n < MAX_OFFSETS_TRACKED {
-                        *n += 1;
-                        items.push((value.to_string(), offset as usize));
-                    }
-                }
-                leftover = Some(
-                    strings
-                        .iter()
-                        .filter(|value| !count.contains_key(value.as_str()))
-                        .cloned()
-                        .collect(),
-                );
+                let (items, missing) = indexed_offsets(&index, strings);
+                leftover = Some(missing);
                 items
             },
             &display,

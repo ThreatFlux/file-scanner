@@ -42,6 +42,9 @@ class Installer(unittest.TestCase):
         def fake_cli(*argv, **kwargs):
             if argv[2] == "list":
                 return json.dumps(entries)
+            if argv[2] == "get":
+                return json.dumps(dict(entries[0], enabled_tools=None, disabled_tools=None,
+                                       startup_timeout_sec=None, tool_timeout_sec=None))
             cmd = list(argv)
             calls.append(cmd)
             entries[0] = dict(name=cmd[3], enabled=True, transport=dict(
@@ -59,6 +62,8 @@ class Installer(unittest.TestCase):
     def test_process_operations_are_limited_to_the_installer(self):
         for cmd in [
                 ("other", "--version"), ("cargo", "run"), ("codex", "mcp", "remove", "scanner"),
+                ("codex", "mcp", "get", "--wrong", "--json"),
+                ("codex", "mcp", "get", "scanner", "--json", "--other"),
                 ("codex", "mcp", "add", "--wrong", "--", str(self.path), "mcp-stdio"),
                 ("cargo", "build", "--locked", "--release", "--target", "../other", "--bin", "file-scanner")]:
             with self.assertRaises(ValueError):
@@ -74,6 +79,7 @@ class Installer(unittest.TestCase):
         calls = [("rustc", "-vV"), ("cargo", "metadata", "--format-version=1", "--locked", "--no-deps"),
                  ("cargo", "build", "--locked", "--release", "--target", "aarch64-apple-darwin", "--bin", "file-scanner"),
                  ("codex", "mcp", "list", "--json"),
+                 ("codex", "mcp", "get", "scanner", "--json"),
                  ("codex", "mcp", "add", "scanner", "--", str(exe), "mcp-stdio", "--allow-root", str(self.root))]
         with patch("asyncio.create_subprocess_exec", return_value=child) as start, \
                 patch("shutil.which", return_value=str(exe)):
@@ -111,11 +117,33 @@ class Installer(unittest.TestCase):
         transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
         old = dict(name="scanner", enabled=True, transport=transport, enabled_tools=["read_hex"])
         calls = []
-        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: old,
-                        invoke=lambda *args, **kw: calls.append(args)):
+
+        def fake_cli(*argv, **kwargs):
+            calls.append(argv)
+            if argv[2] == "get":
+                return json.dumps(dict(old, enabled_tools=None, disabled_tools=None,
+                                       startup_timeout_sec=None, tool_timeout_sec=None))
+
+        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: old, invoke=fake_cli):
             INSTALL["register"]("scanner", self.path, args, True)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][:4], ("codex", "mcp", "add", "scanner"))
+        self.assertEqual(calls[0][:4], ("codex", "mcp", "add", "scanner"))
+        self.assertEqual(calls[1:], [("codex", "mcp", "get", "scanner", "--json")])
+
+    def test_replacement_rejects_stale_settings_hidden_by_list(self):
+        args = ["--allow-root", str(self.root)]
+        transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
+        entry = dict(name="scanner", enabled=True, transport=transport, enabled_tools=None,
+                     disabled_tools=None, startup_timeout_sec=None, tool_timeout_sec=None)
+        for stale in [dict(enabled_tools=["read_hex"]), dict(enabled_tools=[]),
+                      dict(disabled_tools=["read_hex"]), dict(tool_timeout_sec=10),
+                      dict(startup_timeout_sec=3), dict(transport=dict(transport, cwd="/tmp")),
+                      dict(transport=dict(transport, env={"DUMMY": "old"})),
+                      dict(transport=dict(transport, env_vars=["DUMMY"]))]:
+            with self.subTest(stale=stale), patch.dict(
+                    INSTALL["register"].__globals__, configured=lambda _: entry,
+                    invoke=lambda *argv, **kwargs: json.dumps({**entry, **stale})):
+                with self.assertRaisesRegex(RuntimeError, "replacement"):
+                    INSTALL["register"]("scanner", self.path, args, True)
 
     def test_catalog_uses_utf8_bytes_and_rejects_unicode_controls(self):
         for label in ["é" * 129, "v1\u0085foo"]:
