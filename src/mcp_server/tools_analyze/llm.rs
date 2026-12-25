@@ -22,7 +22,7 @@ use crate::{
     mcp_server::{
         output::strip_nulls, paths::Expect, tools_formats::detect_file_kind, FileScannerMcp,
     },
-    strings::{scan_strings, ExtractedStrings},
+    strings::{scan_rule_strings, ExtractedStrings},
 };
 
 /// `token_limit` when the caller names none (characters of compact JSON).
@@ -503,7 +503,7 @@ impl FileScannerMcp {
             .map_err(|e| format!("{e:#}"))?;
 
         let key_strings = {
-            let scan = scan_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
+            let scan = scan_rule_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
             let limit = request.max_strings.unwrap_or(50);
             // Rule suggestions must reference literal bytes. Do not generate
             // conditions from a redaction marker or a decoded wide string.

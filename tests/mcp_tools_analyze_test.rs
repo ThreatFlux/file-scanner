@@ -2874,6 +2874,41 @@ async fn review_automatic_excerpts_and_rules_exclude_assignment_values() {
 }
 
 #[tokio::test]
+async fn ranked_evidence_only_suggests_literal_ascii_rule_strings() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let url = "https://example.org/a";
+    let mut data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    data.resize(60, 0);
+    data.extend_from_slice(url.as_bytes());
+    data.extend_from_slice(b"\0go1.27.1\0\0");
+    data.extend(
+        "https://wide.example.org"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    std::fs::write(&path, &data).unwrap();
+    for max in [1, 8] {
+        let (digest, _) = h
+            .ok(
+                "llm_analyze_file",
+                json!({"file_path":path,"max_strings":max}),
+            )
+            .await;
+        let keys = digest["key_strings"].as_array().unwrap();
+        assert_eq!(keys[0], url);
+        for key in keys {
+            let literal = key.as_str().unwrap().as_bytes();
+            assert!(
+                data.windows(literal.len()).any(|bytes| bytes == literal),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn url_userinfo_is_neither_a_host_nor_a_rule_string() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("sample");

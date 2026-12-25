@@ -82,12 +82,15 @@ The installer builds the locked release for the Rust host architecture, checks t
 17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
 copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
 arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
-safe. Choose a different `--name` for a parallel installation. An existing matching entry keeps its settings
-unless you pass `--replace`. That option rewrites the named registration and checks `codex mcp get --json`
-for the requested command, arguments and cleared tool filters, timeouts, environment and working directory.
-If verification fails after the write, inspect the entry before use. The installer does not roll back a write.
-For stdio, `--replace` accepts direct scanner registrations for this binary or a previous verified build
-in the same installation directory. Manage shell wrappers manually or choose a separate `--name`.
+safe. Choose a different `--name` for a parallel installation. A matching entry keeps its settings by default.
+
+With `--replace` the installer reads the detailed registration with `codex mcp get --json` before writing
+and checks it again afterward. It accepts an enabled direct stdio scanner using this binary or a verified
+previous build in the same installation directory. Only plain registrations and the scope and catalog
+options managed by the installer qualify. Custom tool filters, timeouts, environment settings, working
+directories, other transports and wrappers require manual registration or a separate `--name`.
+Avoid concurrent configuration edits. The Codex write and readback are separate operations. If interrupted
+or verification fails after the write, inspect the entry before use. There is no automatic rollback.
 
 - `--binary target/release/file-scanner` uses an existing trusted build. `--verify-only` skips installation
   and registration. Building from source still creates Cargo artifacts.
@@ -689,9 +692,12 @@ run `analyze_file` again to refresh the report.
 | `arch` | Universal Mach-O slice, as for `analyze_file`. Unknown: error. |
 
 For ranked strings, pass `section: "strings"` and `list: "highlights"`. The default list remains in file order.
-Highlights select bounded, deduplicated excerpts, including individual indicators in long printable runs.
+Highlights select bounded excerpts, including individual indicators in long printable runs. They retain
+one occurrence of each value per encoding, so the same text can have separate ASCII and UTF-16 offsets.
+Rule suggestions rank literal ASCII bytes independently so decoded UTF-16 cannot displace a rule string.
 Offsets refer to the start of the excerpt in bytes. An assignment may be shown as `[redacted assignment]`.
 Ranked URLs preserve the original spelling of validated ASCII and Punycode hosts, IP addresses and ports.
+A DNS root dot before a port or path is retained.
 Long paths may be shortened. An endpoint is omitted if the full host and port do not fit.
 Highlights and LLM key strings omit printable runs containing URL user information, such as a username
 before the host. The rule generator needs literal bytes, so it cannot substitute a rewritten URL.

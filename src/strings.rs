@@ -193,13 +193,28 @@ pub fn scan_strings_limited(
     min_length: usize,
     limits: &ScanLimits<'_>,
 ) -> Result<StringScan> {
+    scan_file(path, min_length, limits, true)
+}
+
+/// Rule strings are matched as literal ASCII. Decoded UTF-16 must never
+/// occupy a ranking slot or an entry in the fallback list for these rules.
+pub(crate) fn scan_rule_strings(path: &Path, min_length: usize) -> Result<StringScan> {
+    scan_file(path, min_length, &ScanLimits::default(), false)
+}
+
+fn scan_file(
+    path: &Path,
+    min_length: usize,
+    limits: &ScanLimits<'_>,
+    include_utf16: bool,
+) -> Result<StringScan> {
     let file = File::open(path)?;
     let file_size = file.metadata()?.len();
     let mut buffer = Vec::with_capacity(file_size.min(MAX_SCAN_BYTES) as usize);
     BufReader::new(file)
         .take(MAX_SCAN_BYTES)
         .read_to_end(&mut buffer)?;
-    let mut scan = scan_bytes_limited(&buffer, min_length, limits)?;
+    let mut scan = scan_buffer(&buffer, min_length, limits, include_utf16)?;
     if file_size > MAX_SCAN_BYTES {
         scan.input_truncated = true;
         scan.truncated = true;
@@ -285,28 +300,15 @@ pub fn scan_bytes_limited(
     min_length: usize,
     limits: &ScanLimits<'_>,
 ) -> Result<StringScan> {
-    let min_length = min_length.max(1);
-    let ascii_regex = Regex::new(&format!(r"[\x20-\x7E]{{{min_length},}}"))?;
+    scan_buffer(buffer, min_length, limits, true)
+}
+
+fn utf16_candidates(
+    buffer: &[u8],
+    min_length: usize,
+) -> Result<Vec<(usize, usize, StringEncoding)>> {
     let utf16_le_regex = Regex::new(&format!(r"(?:[\x20-\x7E]\x00){{{min_length},}}"))?;
     let utf16_be_regex = Regex::new(&format!(r"(?:\x00[\x20-\x7E]){{{min_length},}}"))?;
-
-    let mut collector = Collector {
-        limits,
-        strings: Vec::new(),
-        seen: HashSet::new(),
-        total: 0,
-        ascii: 0,
-        utf16: 0,
-        highlights: highlights::Highlights::default(),
-        plain_kept: 0,
-        categorized_kept: 0,
-        category_counts: BTreeMap::new(),
-    };
-    for mat in ascii_regex.find_iter(buffer) {
-        if let Ok(s) = std::str::from_utf8(mat.as_bytes()) {
-            collector.add(mat.start(), StringEncoding::Ascii, s);
-        }
-    }
 
     // UTF-16 candidates of both byte orders; where two overlap, the longer
     // wins and a little endian reading beats an equally long big endian one
@@ -343,6 +345,15 @@ pub fn scan_bytes_limited(
             start,
         )
     });
+    Ok(candidates)
+}
+
+fn collect_utf16(
+    buffer: &[u8],
+    min_length: usize,
+    collector: &mut Collector<'_, '_>,
+) -> Result<()> {
+    let candidates = utf16_candidates(buffer, min_length)?;
     let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
     for (start, end, encoding) in candidates {
         let overlaps = taken
@@ -362,6 +373,42 @@ pub fn scan_bytes_limited(
             collector.add(start, encoding, &decoded);
         }
     }
+    Ok(())
+}
+
+fn scan_buffer(
+    buffer: &[u8],
+    min_length: usize,
+    limits: &ScanLimits<'_>,
+    include_utf16: bool,
+) -> Result<StringScan> {
+    let min_length = min_length.max(1);
+    let ascii_regex = Regex::new(&format!(r"[\x20-\x7E]{{{min_length},}}"))?;
+    let mut collector = Collector {
+        limits,
+        strings: Vec::new(),
+        seen: HashSet::new(),
+        total: 0,
+        ascii: 0,
+        utf16: 0,
+        highlights: highlights::Highlights::default(),
+        plain_kept: 0,
+        categorized_kept: 0,
+        category_counts: BTreeMap::new(),
+    };
+    for mat in ascii_regex.find_iter(buffer) {
+        if let Ok(s) = std::str::from_utf8(mat.as_bytes()) {
+            collector.add(mat.start(), StringEncoding::Ascii, s);
+        }
+    }
+
+    if include_utf16 {
+        collect_utf16(buffer, min_length, &mut collector)?;
+    }
+    Ok(finish_scan(collector, min_length))
+}
+
+fn finish_scan(collector: Collector<'_, '_>, min_length: usize) -> StringScan {
     // File order (ASCII first on a tie, the way the two passes ran before).
     let mut strings = collector.strings;
     strings.sort_by_key(|s| (s.offset, s.encoding != StringEncoding::Ascii));
@@ -376,7 +423,7 @@ pub fn scan_bytes_limited(
             collector.total
         )
     });
-    Ok(StringScan {
+    StringScan {
         min_length,
         total_count: collector.total,
         unique_count: collector.seen.len(),
@@ -389,7 +436,7 @@ pub fn scan_bytes_limited(
         input_truncated: false,
         note,
         strings,
-    })
+    }
 }
 
 /// Categorization patterns, compiled once and checked in order; the first

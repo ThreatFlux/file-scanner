@@ -308,6 +308,27 @@ def direct_registration(transport, binary):
     return file_hash(command) == command.parent.name
 
 
+def check_replacement(name, old, binary):
+    """Inspect the detailed entry before mcp add can discard its settings."""
+    transport = old.get("transport") or {}
+    if transport.get("type") != "stdio" or not direct_registration(transport, binary):
+        raise ValueError(f"Cannot establish isolation for {name}. Use manual registration or another --name.")
+    # Permit a plain legacy registration or the grant and catalog options
+    # that this installer knows how to set. Preserve any other controls.
+    previous_args = transport["args"][1:]
+    if previous_args:
+        try:
+            SMOKE["validate_scope_args"](previous_args)
+        except ValueError as error:
+            raise ValueError(f"Preserving custom options for {name}. "
+                             "Use manual registration or another --name.") from error
+    detail = json.loads(invoke("codex", "mcp", "get", name, "--json"))
+    if (detail.get("name") != name or detail.get("enabled") is not True
+            or detail.get("transport") != transport or not replacement_settings_clear(detail)):
+        raise RuntimeError(f"Refusing replacement of {name}. Settings are customized or changed during inspection. "
+                           "Use manual registration or another --name.")
+
+
 def register(name, binary, args, replace):
     command = [str(binary), "mcp-stdio", *args]
 
@@ -323,12 +344,12 @@ def register(name, binary, args, replace):
         return
     if old and not replace:
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
-    if old and old.get("transport", {}).get("type") == "stdio" and not direct_registration(old["transport"], binary):
-        raise ValueError(f"Cannot establish isolation for {name}. Use manual registration or another --name.")
+    if old:
+        check_replacement(name, old, binary)
     invoke("codex", "mcp", "add", name, "--", *command, capture=False)
     current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
     if not matches(current) or current.get("name") != name:
-        raise RuntimeError("Codex did not report the expected stdio registration")
+        raise RuntimeError("Codex did not report the expected stdio registration. Inspect the entry before use.")
     if replace and not replacement_settings_clear(current):
         raise RuntimeError("Cannot verify replacement settings. Inspect the named Codex entry before using it.")
 
@@ -361,7 +382,7 @@ def parse_options():
     parser.add_argument("--allow-root", type=Path, action="append", default=[])
     parser.add_argument("--allow-file", type=Path, action="append", default=[])
     parser.add_argument("--install-dir", type=Path, default=DEFAULT_DIR)
-    parser.add_argument("--replace", action="store_true", help="Replace this named Codex entry")
+    parser.add_argument("--replace", action="store_true", help="Update a direct scanner entry with default settings")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--release-catalog", type=Path, help="Reuse an existing offline JSON catalog")
     source.add_argument("--github-release", nargs=4, action="append", default=[],

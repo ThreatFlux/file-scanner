@@ -63,7 +63,8 @@ class Installer(unittest.TestCase):
     def test_registration_requires_explicit_replacement_and_verifies_readback(self):
         # Only the local shim is invoked. Never write to a user's configuration.
         calls = []
-        entries = [{"name": "scanner", "transport": {"type": "http"}}]
+        entries = [dict(name="scanner", enabled=True, transport=dict(
+            type="stdio", command=str(self.path), args=["mcp-stdio"]))]
 
         def fake_cli(*argv, **kwargs):
             if argv[2] == "list":
@@ -150,7 +151,7 @@ class Installer(unittest.TestCase):
     def test_replace_even_if_existing_stdio_command_matches(self):
         args = ["--allow-root", str(self.root)]
         transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
-        old = dict(name="scanner", enabled=True, transport=transport, enabled_tools=["read_hex"])
+        old = dict(name="scanner", enabled=True, transport=transport)
         calls = []
 
         def fake_cli(*argv, **kwargs):
@@ -161,8 +162,9 @@ class Installer(unittest.TestCase):
 
         with patch.dict(INSTALL["register"].__globals__, configured=lambda _: old, invoke=fake_cli):
             INSTALL["register"]("scanner", self.path, args, True)
-        self.assertEqual(calls[0][:4], ("codex", "mcp", "add", "scanner"))
-        self.assertEqual(calls[1:], [("codex", "mcp", "get", "scanner", "--json")])
+        self.assertEqual([call[2] for call in calls], ["get", "add", "get"])
+        self.assertEqual(calls[0], ("codex", "mcp", "get", "scanner", "--json"))
+        self.assertEqual(calls[2], calls[0])
 
     def test_replacement_never_drops_an_isolation_choice(self):
         args = INSTALL["scopes"]([self.root], [])
@@ -213,19 +215,50 @@ class Installer(unittest.TestCase):
         self.assertIn("manual", err.getvalue())
         self.assertIn("--isolation bwrap", err.getvalue())
 
+    def test_replacement_refuses_custom_commands_and_unrelated_transports(self):
+        for transport in (dict(type="http", url="https://example.org"),
+                          dict(type="stdio", command=str(self.path), args=["mcp-stdio", "--no-cache"])):
+            old = dict(name="scanner", enabled=True, transport=transport)
+            with self.subTest(transport=transport), patch.dict(
+                    INSTALL["register"].__globals__, configured=lambda _: old,
+                    invoke=lambda *a, **kw: self.fail("unexpected modification")):
+                with self.assertRaisesRegex(ValueError, "manual"):
+                    INSTALL["register"]("scanner", self.path, ["--allow-root", str(self.root)], True)
+
+    def test_replacement_checks_settings_after_writing_too(self):
+        args = ["--allow-root", str(self.root)]
+        entry = dict(name="scanner", enabled=True, enabled_tools=None, disabled_tools=None,
+                     transport=dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args]),
+                     startup_timeout_sec=None, tool_timeout_sec=None)
+        operations = []
+
+        def fake_cli(*argv, **kwargs):
+            operations.append(argv[2])
+            if argv[2] == "get":
+                return json.dumps(dict(entry, enabled_tools=[] if "add" in operations else None))
+
+        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: entry, invoke=fake_cli):
+            with self.assertRaisesRegex(RuntimeError, "replacement"):
+                INSTALL["register"]("scanner", self.path, args, True)
+        self.assertEqual(operations, ["get", "add", "get"])
+
     def test_replacement_rejects_stale_settings_hidden_by_list(self):
         args = ["--allow-root", str(self.root)]
         transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
         entry = dict(name="scanner", enabled=True, transport=transport, enabled_tools=None,
                      disabled_tools=None, startup_timeout_sec=None, tool_timeout_sec=None)
-        for stale in [dict(enabled_tools=["read_hex"]), dict(enabled_tools=[]),
+        for stale in [dict(enabled_tools=["read_hex"]), dict(enabled_tools=[]), dict(enabled=False),
+                      dict(transport=dict(transport, command="sh")), dict(name="changed"),
                       dict(disabled_tools=["read_hex"]), dict(tool_timeout_sec=10),
                       dict(startup_timeout_sec=3), dict(transport=dict(transport, cwd=str(self.root))),
                       dict(transport=dict(transport, env={"DUMMY": "old"})),
                       dict(transport=dict(transport, env_vars=["DUMMY"]))]:
+            def read_only(*argv, saved=stale, **kwargs):
+                self.assertEqual(argv[2], "get", "preflight must refuse before any write")
+                return json.dumps({**entry, **saved})
+
             with self.subTest(stale=stale), patch.dict(
-                    INSTALL["register"].__globals__, configured=lambda _: entry,
-                    invoke=lambda *argv, **kwargs: json.dumps({**entry, **stale})):
+                    INSTALL["register"].__globals__, configured=lambda _: entry, invoke=read_only):
                 with self.assertRaisesRegex(RuntimeError, "replacement"):
                     INSTALL["register"]("scanner", self.path, args, True)
 

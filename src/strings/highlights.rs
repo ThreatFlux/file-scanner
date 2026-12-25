@@ -14,7 +14,7 @@ const MAX_VALUE: usize = 144;
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?P<url>(?i:https?)://(?:(?P<dns>(?:[A-Za-z0-9-]+\.)+",
-    r"(?:(?i:xn--)[A-Za-z0-9-]{1,59}|[A-Za-z]{2,63}))|(?i:localhost)\b",
+    r"(?:(?i:xn--)[A-Za-z0-9-]{1,59}|[A-Za-z]{2,63}))\.?|(?i:localhost)\b\.?",
     r"|(?P<ipv4>(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b|\[(?P<ipv6>[a-fA-F0-9:.]{2,45})\])",
     r"(?::(?P<port>[0-9]{1,5}))?(?P<path>/[A-Za-z0-9_./@~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
@@ -132,7 +132,11 @@ impl Highlights {
         {
             return;
         }
-        if let Some(pos) = group.iter().position(|(_, row)| row.value == value) {
+        // A decoded wide string and literal ASCII have different uses in rules.
+        if let Some(pos) = group
+            .iter()
+            .position(|(_, row)| row.value == value && row.encoding == encoding)
+        {
             if (group[pos].0, group[pos].1.offset) <= (quality, offset) {
                 return;
             }
@@ -261,7 +265,7 @@ impl Highlights {
                     continue;
                 };
                 if let Some((_, row)) = rows.get(index) {
-                    if seen.insert(&row.value) {
+                    if seen.insert((&row.value, row.encoding.name())) {
                         result.push(row.clone());
                     }
                 }
@@ -353,6 +357,42 @@ mod tests {
                 row.value.as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn ranked_evidence_preserves_root_dots_at_the_authority_boundary() {
+        for url in [
+            "http://example.org./path",
+            "http://example.org.:8080/path",
+            "https://example.xn--p1ai.:443/item",
+            "http://example.org.attacker/path",
+        ] {
+            let mut ranked = Highlights::default();
+            ranked.observe(3, StringEncoding::Ascii, url, Some("URL"));
+            let rows = ranked.finish();
+            assert_eq!(rows.len(), 1, "{url}");
+            assert_eq!(rows[0].value, url);
+        }
+    }
+
+    #[test]
+    fn ranked_evidence_deduplicates_within_each_encoding() {
+        let url = "https://example.org/a";
+        let mut ranked = Highlights::default();
+        ranked.observe(4, StringEncoding::Utf16Le, url, Some("URL"));
+        ranked.observe(60, StringEncoding::Ascii, &format!("x{url}"), Some("URL"));
+        ranked.observe(96, StringEncoding::Ascii, &format!("x{url}"), Some("URL"));
+        let rows = ranked.finish();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].encoding, rows[0].offset),
+            (StringEncoding::Utf16Le, 4)
+        );
+        assert_eq!(
+            (rows[1].encoding, rows[1].offset),
+            (StringEncoding::Ascii, 61)
+        );
+        assert!(rows.iter().all(|r| r.value == url));
     }
 
     #[test]
