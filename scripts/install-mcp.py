@@ -390,18 +390,30 @@ def check_replacement(name, old, binary):
     check_saved_settings(name, transport)
 
 
+def registration_matches(name, entry, command):
+    if not entry or entry.get("name") != name or not entry.get("enabled"):
+        return False
+    transport = entry.get("transport") or {}
+    return (transport.get("type") == "stdio" and transport.get("command") == command[0]
+            and transport.get("args") == command[1:])
+
+
+def verify_registration(name, command, replace):
+    current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
+    if not registration_matches(name, current, command):
+        raise RuntimeError("Codex did not report the expected stdio registration. Inspect the entry before use.")
+    if replace and not replacement_settings_clear(current):
+        raise RuntimeError("Cannot verify replacement settings. Inspect the named Codex entry before using it.")
+    if replace:
+        check_saved_settings(name, current["transport"])
+
+
 def register(name, binary, args, replace):
     command = [str(binary), "mcp-stdio", *args]
-
-    def matches(entry):
-        transport = (entry or {}).get("transport", {})
-        return (entry and entry.get("enabled") and transport.get("type") == "stdio"
-                and transport.get("command") == command[0] and transport.get("args") == command[1:])
-
     old = configured(name)
     if old and manages_isolation(old):
         raise ValueError(f"Preserving isolation for {name}. {ISOLATION_GUIDE}")
-    if not replace and matches(old):
+    if not replace and registration_matches(name, old, command):
         return
     if old and not replace:
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
@@ -410,13 +422,7 @@ def register(name, binary, args, replace):
     elif replace and saved_entry(name) is not None:
         raise RuntimeError("Saved settings disagree with the Codex server list. Use manual registration.")
     invoke("codex", "mcp", "add", name, "--", *command, capture=False)
-    current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
-    if not matches(current) or current.get("name") != name:
-        raise RuntimeError("Codex did not report the expected stdio registration. Inspect the entry before use.")
-    if replace and not replacement_settings_clear(current):
-        raise RuntimeError("Cannot verify replacement settings. Inspect the named Codex entry before using it.")
-    if replace:
-        check_saved_settings(name, current["transport"])
+    verify_registration(name, command, replace)
 
 
 def install_file(source, root, executable=False):
