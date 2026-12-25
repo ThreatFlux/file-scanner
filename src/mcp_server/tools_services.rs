@@ -263,6 +263,7 @@ const SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// What one pass over the bytes collects: the strings in offset order, with
 /// the limits that stop it.
+#[derive(Default)]
 struct Collected {
     found: Vec<(usize, u8, String)>,
     value_bytes: usize,
@@ -329,112 +330,99 @@ impl Run {
     }
 }
 
-/// Strings of a file with their offsets: ASCII runs and UTF-16LE runs of
-/// printable characters, at least `min_len` long, in file order. Returns the
-/// JSON value kept in the section cache. The file is read in chunks and each
-/// pass stops collecting at the limits, so memory does not grow with the
-/// number of strings in the file.
-fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    let file_size = file.metadata().map_or(0, |m| m.len());
-    let read_error = |error: std::io::Error| format!("Cannot read {}: {error}", path.display());
+/// An alternating sequence of printable bytes and NULs has at most one
+/// candidate of each byte order. They overlap, so choose the longer one,
+/// preferring LE on equal length, just as in strings::scan_bytes_limited.
+/// Keep only bounded text and carry both candidates across read boundaries.
+#[derive(Default)]
+struct WideRuns {
+    previous: Option<u8>,
+    ascii_len: usize,
+    le: Option<Run>,
+    be: Option<Run>,
+}
 
-    let mut ascii = Collected {
-        found: Vec::new(),
-        value_bytes: 0,
-        capped: false,
-        cut: 0,
-    };
-    let mut wide = Collected {
-        found: Vec::new(),
-        value_bytes: 0,
-        capped: false,
-        cut: 0,
-    };
+impl WideRuns {
+    fn add(&mut self, offset: usize, byte: u8, min_len: usize, into: &mut Collected) {
+        match (self.previous, byte) {
+            (Some(0), b) if printable(b) => {
+                self.be.get_or_insert_with(|| Run::new(offset - 1)).add(b);
+            }
+            (Some(b), 0) if printable(b) => {
+                // An ASCII run already owns its last character and terminator.
+                if self.ascii_len < min_len {
+                    self.le.get_or_insert_with(|| Run::new(offset - 1)).add(b);
+                }
+            }
+            _ => self.finish(min_len, into),
+        }
+        self.ascii_len = if printable(byte) {
+            self.ascii_len + 1
+        } else {
+            0
+        };
+        self.previous = Some(byte);
+    }
+
+    fn finish(&mut self, min_len: usize, into: &mut Collected) {
+        let le = self.le.take();
+        let be = self.be.take();
+        match (le, be) {
+            (Some(l), Some(b)) if b.len > l.len => b.finish(min_len, 2, into),
+            (Some(l), _) => l.finish(min_len, 1, into),
+            (None, Some(b)) => b.finish(min_len, 2, into),
+            (None, None) => {}
+        }
+    }
+}
+
+/// Index ASCII and both UTF-16 byte orders in file order. The file is
+/// read in chunks, and each pass stops collecting at its own limits.
+fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
+    let read_error = |error: std::io::Error| format!("Cannot read {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(read_error)?;
+    let file_size = file.metadata().map_or(0, |m| m.len());
+    let mut ascii = Collected::default();
+    let mut wide = Collected::default();
     let mut ascii_run: Option<Run> = None;
-    let mut wide_run: Option<Run> = None;
-    // `buffer` holds the bytes not yet processed: at most one byte carried
-    // over from the previous chunk (the UTF-16 pass looks one byte ahead).
-    let mut buffer: Vec<u8> = Vec::with_capacity(SCAN_CHUNK_BYTES + 1);
-    let mut buffer_start = 0usize; // file offset of buffer[0]
+    let mut wide_runs = WideRuns::default();
     let mut scanned = 0u64;
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
-    let mut eof = false;
-    while !eof {
-        // Both passes stop when both have hit a limit.
-        if ascii.capped && wide.capped {
-            break;
-        }
-        let want = usize::try_from((MAX_INDEX_SCAN_BYTES - scanned).min(SCAN_CHUNK_BYTES as u64))
-            .unwrap_or(SCAN_CHUNK_BYTES);
-        let got = if want == 0 {
-            0
-        } else {
-            read_full(&mut file, &mut chunk[..want]).map_err(read_error)?
-        };
-        scanned += got as u64;
-        eof = got < want || want == 0;
-        // Bytes carried over were seen by the ASCII pass already.
-        let carried = buffer.len();
-        buffer.extend_from_slice(&chunk[..got]);
-
-        // The ASCII pass handles every byte of the buffer.
-        if !ascii.capped {
-            for (i, &byte) in buffer.iter().enumerate().skip(carried) {
+    while scanned < MAX_INDEX_SCAN_BYTES && !(ascii.capped && wide.capped) {
+        let want = (MAX_INDEX_SCAN_BYTES - scanned).min(SCAN_CHUNK_BYTES as u64) as usize;
+        let got = read_full(&mut file, &mut chunk[..want]).map_err(read_error)?;
+        for (i, &byte) in chunk[..got].iter().enumerate() {
+            let offset = scanned as usize + i;
+            if !ascii.capped {
                 if printable(byte) {
-                    ascii_run
-                        .get_or_insert_with(|| Run::new(buffer_start + i))
-                        .add(byte);
+                    ascii_run.get_or_insert_with(|| Run::new(offset)).add(byte);
                 } else if let Some(run) = ascii_run.take() {
                     run.finish(min_len, 0, &mut ascii);
                 }
             }
-        } else {
-            ascii_run = None;
-        }
-
-        // The UTF-16 pass pairs a byte with the next one, so the last byte
-        // waits for the next chunk (unless the file ended).
-        let mut i = 0;
-        let limit = if eof {
-            buffer.len()
-        } else {
-            buffer.len().saturating_sub(1)
-        };
-        while !wide.capped && i < limit {
-            let pair = i + 1 < buffer.len() && printable(buffer[i]) && buffer[i + 1] == 0;
-            if pair {
-                wide_run
-                    .get_or_insert_with(|| Run::new(buffer_start + i))
-                    .add(buffer[i]);
-                i += 2;
-            } else {
-                if let Some(run) = wide_run.take() {
-                    run.finish(min_len, 1, &mut wide);
-                }
-                i += 1;
+            if !wide.capped {
+                wide_runs.add(offset, byte, min_len, &mut wide);
             }
         }
-        // A pair straddling the end of the processed part: i may point past
-        // `limit` by one after a two-byte step; carry what is left.
-        let mut consumed = i.min(buffer.len());
-        if wide.capped {
-            // The UTF-16 pass stopped: the ASCII pass already read every
-            // byte of the buffer, so nothing needs to be kept.
-            wide_run = None;
-            consumed = buffer.len();
+        scanned += got as u64;
+        if got < want {
+            break;
         }
-        buffer.drain(..consumed);
-        buffer_start += consumed;
     }
-    if let Some(run) = ascii_run.take() {
+    if let Some(run) = ascii_run {
         run.finish(min_len, 0, &mut ascii);
     }
-    if let Some(run) = wide_run.take() {
-        run.finish(min_len, 1, &mut wide);
-    }
+    wide_runs.finish(min_len, &mut wide);
+    Ok(finish_index(ascii, wide, file_size, scanned, min_len))
+}
 
+fn finish_index(
+    ascii: Collected,
+    wide: Collected,
+    file_size: u64,
+    scanned: u64,
+    min_len: usize,
+) -> Value {
     let mut index_truncated = ascii.capped || wide.capped;
     let values_cut = ascii.cut + wide.cut;
     let mut found = ascii.found;
@@ -449,14 +437,14 @@ fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
         .into_iter()
         .map(|(offset, encoding, value)| json!([offset, encoding, value]))
         .collect();
-    Ok(json!({
+    json!({
         "file_size": file_size,
         "scanned_bytes": scanned,
         "index_truncated": index_truncated,
         "values_cut": values_cut,
         "min_length": min_len,
         "strings": strings,
-    }))
+    })
 }
 
 /// Read until `buf` is full or the file ends; returns the bytes read.
@@ -524,7 +512,7 @@ pub(super) fn track_analyzed_strings(
     let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
     if let Some(snapshot) = input {
-        let key = format!("strings_index:r2:min={DEFAULT_MIN_LEN}");
+        let key = format!("strings_index:r3:min={DEFAULT_MIN_LEN}");
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
@@ -877,7 +865,7 @@ impl FileScannerMcp {
             ));
         }
         let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
-        let key = format!("strings_index:r2:min={min_len}");
+        let key = format!("strings_index:r3:min={min_len}");
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);
@@ -976,7 +964,7 @@ impl FileScannerMcp {
                             value: value.to_string(),
                             offsets: Vec::new(),
                             count: 0,
-                            encoding: if item[1] == "utf16be" { "utf16be" }
+                            encoding: if item[1] == "utf16be" || item[1] == 2 { "utf16be" }
                                 else if item[1] == "utf16le" || item[1] == 1 { "utf16le" }
                                 else { "ascii" },
                         });
@@ -1808,42 +1796,41 @@ mod tests {
         assert_eq!(index["index_truncated"], false);
     }
 
-    /// The straightforward whole-buffer scan the chunked one must agree with.
+    /// Compare the streaming index to the independent full-file scanner
+    /// used on a filtered rescan, including overlaps and byte order.
     fn reference(buffer: &[u8], min_len: usize) -> Vec<(u64, u64, String)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < buffer.len() {
-            if printable(buffer[i]) {
-                let start = i;
-                while i < buffer.len() && printable(buffer[i]) {
-                    i += 1;
-                }
-                if i - start >= min_len {
-                    let text = String::from_utf8_lossy(&buffer[start..i]);
-                    out.push((start as u64, 0, text.chars().take(2000).collect()));
-                }
-            } else {
-                i += 1;
-            }
+        use crate::strings::{scan_bytes_limited, ScanLimits, StringEncoding};
+        let limits = ScanLimits {
+            keep_plain: MAX_INDEX_STRINGS,
+            keep_categorized: MAX_INDEX_STRINGS,
+            only: None,
+        };
+        scan_bytes_limited(buffer, min_len, &limits)
+            .unwrap()
+            .strings
+            .into_iter()
+            .map(|item| {
+                let encoding = match item.encoding {
+                    StringEncoding::Ascii => 0,
+                    StringEncoding::Utf16Le => 1,
+                    StringEncoding::Utf16Be => 2,
+                };
+                (
+                    item.offset as u64,
+                    encoding,
+                    item.value.chars().take(MAX_INDEXED_VALUE_CHARS).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn index_matches_rescans_for_overlaps_and_split_big_endian_pairs() {
+        let mut bytes = vec![0xff; SCAN_CHUNK_BYTES - 1];
+        bytes.extend_from_slice(b"\0A\0B\0C\0D\xff\0W\0X\0Y\0Z\0\xffabcd\0e\0f\0g\0h\0\xff");
+        for min in [2, 4, 5] {
+            assert_eq!(found(&index_of(&bytes, min)), reference(&bytes, min));
         }
-        let mut i = 0;
-        while i + 1 < buffer.len() {
-            if printable(buffer[i]) && buffer[i + 1] == 0 {
-                let start = i;
-                let mut text = String::new();
-                while i + 1 < buffer.len() && printable(buffer[i]) && buffer[i + 1] == 0 {
-                    text.push(char::from(buffer[i]));
-                    i += 2;
-                }
-                if text.len() >= min_len {
-                    out.push((start as u64, 1, text.chars().take(2000).collect()));
-                }
-            } else {
-                i += 1;
-            }
-        }
-        out.sort_by_key(|(offset, encoding, _)| (*offset, *encoding));
-        out
     }
 
     #[test]

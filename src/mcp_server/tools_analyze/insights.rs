@@ -65,7 +65,7 @@ pub(super) fn findings(report: &Value) -> Value {
                 "strength": metadata["evidence_strength"],
                 "reason": explain(id.as_str().unwrap_or_default(), metadata),
                 "matches": hit.map(|r| &r["strings_total"]),
-                "first_offset": hit.and_then(|r| r.pointer("/strings/0/offset")),
+                "first_offset": hit.and_then(|r| r.get("first_offset")),
             })
         })
         .collect();
@@ -385,7 +385,7 @@ mod tests {
                 {"rule_identifier":"crypto_operations", "metadata":{"severity":"medium"}},
                 {"rule_identifier":"important", "metadata":{"severity":"critical","evidence_reason":"confirmed"}}
             ],
-            "evidence": [{"rule_identifier":"important","strings_total":3,"strings":[{"offset":123}]}],
+            "evidence": [{"rule_identifier":"important","strings_total":3,"first_offset":123,"strings":[{"offset":350}]}],
             "threat_level":"Critical"
         }));
         let mut report = json!({"profile":"forensic","threats":summary,"enhanced_threats":summary});

@@ -2609,6 +2609,103 @@ async fn string_tools_accept_the_same_patterns_and_recover_from_empty_results() 
 }
 
 #[tokio::test]
+async fn evidence_review_utf16be_agrees_with_and_without_a_filter() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wide");
+    std::fs::write(&path, b"\0A\0B\0C\0D").unwrap();
+    for filtered_first in [false, true] {
+        let h = Harness::new().await;
+        for (i, filtered) in [filtered_first, !filtered_first, filtered_first]
+            .into_iter()
+            .enumerate()
+        {
+            let mut args = json!({"file_path":path, "query":"ABCD"});
+            if filtered {
+                args["encoding"] = "utf16be".into();
+            }
+            let (page, _) = h.ok("search_strings", args).await;
+            assert_eq!(page["total"], 1, "{page}");
+            assert_eq!(page["items"][0]["encoding"], "utf16be");
+            assert_eq!(page["items"][0]["offset"], 0);
+            assert_eq!(page["items"][0]["value"], "ABCD");
+            assert_eq!(page["cache"], if i == 0 { "miss" } else { "hit" });
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_review_string_link_preserves_the_minimum() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("short");
+    std::fs::write(&path, b"ab\0cd").unwrap();
+    let h = Harness::new().await;
+    let (overview, _) = h
+        .ok(
+            "analyze_file",
+            json!({
+                "file_path":path, "profile":"quick", "min_string_length":2
+            }),
+        )
+        .await;
+    let args = &overview["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["arguments"]["section"] == "strings")
+        .unwrap()["arguments"];
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["total"], 2, "{rows}");
+    assert_eq!(rows["cache"], "hit");
+    assert_eq!(args["expected_sha256"], overview["sha256"]);
+    assert_eq!(args["min_string_length"], 2);
+}
+
+#[tokio::test]
+async fn evidence_review_first_offset_precedes_the_retained_pattern_sample() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("urls");
+    let body = format!("https://example.org\n{}", "http://example.com\n".repeat(10));
+    std::fs::write(&path, body).unwrap();
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        let (profile, _) = h
+            .ok("analyze_file", json!({"file_path":path,"profile":"triage"}))
+            .await;
+        let network = profile["threats"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["rule"] == "network_communication")
+            .unwrap();
+        assert_eq!(network["matches"], 11);
+        assert_eq!(network["first_offset"], 0, "{network}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_review_forensic_distinguishes_request_reuse_from_cache_hits() {
+    let path = sample("c_advanced_binary");
+    for cache_enabled in [true, false] {
+        let h = Harness::with_config(|c| c.cache_enabled = cache_enabled).await;
+        for expected in ["miss", if cache_enabled { "hit" } else { "miss" }] {
+            let (report, _) = h
+                .ok(
+                    "analyze_file",
+                    json!({"file_path":path,"profile":"forensic"}),
+                )
+                .await;
+            assert_eq!(report["cache"], expected);
+            if !cache_enabled {
+                assert!(report["cache_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--no-cache"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
     let h = Harness::new().await;
     let path = sample("c_advanced_binary");

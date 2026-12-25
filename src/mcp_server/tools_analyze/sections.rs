@@ -228,7 +228,7 @@ impl Planned {
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
-const THREATS_REVISION: u32 = 3;
+const THREATS_REVISION: u32 = 4;
 
 /// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.
@@ -1132,6 +1132,9 @@ pub(super) struct Engine<'a> {
     cache: &'a SectionCache,
     sha: &'a str,
     ctx: Ctx<'a>,
+    /// Only results prepared for later use (the overview and slice check).
+    /// Replaying these is neither a shared cache hit nor another computation.
+    prepared: std::collections::HashMap<String, SectionResult>,
     /// Sections answered from the cache.
     pub cached: usize,
     /// Sections computed (and stored).
@@ -1152,6 +1155,7 @@ impl<'a> Engine<'a> {
             cache,
             sha: &ctx.input.sha256,
             ctx,
+            prepared: std::collections::HashMap::new(),
             cached: 0,
             computed: 0,
             not_kept: Vec::new(),
@@ -1171,10 +1175,22 @@ impl<'a> Engine<'a> {
         self.ctx.input.verify_source().map_err(Failure::Error)
     }
 
+    /// Keep the same success or failure for subsequent consumers in this call.
+    /// In particular, do not repeat signature checks when caching is disabled.
+    fn prepare(&mut self, planned: &Planned) -> SectionResult {
+        let result = self.load(planned);
+        self.prepared.insert(planned.key.clone(), result.clone());
+        result
+    }
+
     /// The section: from the cache when this unchanged file has it, otherwise
     /// computed, stored and returned. A failure is not stored.
     pub(super) fn load(&mut self, planned: &Planned) -> SectionResult {
         self.verify_version()?;
+        // An engine is bound to one snapshot, so its native name is fixed.
+        if let Some(result) = self.prepared.get(&planned.key) {
+            return result.clone();
+        }
         let key = planned.storage_key(self.ctx.path);
         let side_files = self.ctx.side_files(planned.name);
         if side_files.is_empty() {
@@ -2151,7 +2167,7 @@ pub(super) fn overview(
     };
     let load = |engine: &mut Engine<'_>, name: &'static str| {
         let planned = plan(name, options, file_path, mtime_ns);
-        engine.load(&planned)
+        engine.prepare(&planned)
     };
 
     let heavy = size > OVERVIEW_WHOLE_FILE_LIMIT;
@@ -2506,7 +2522,9 @@ pub(super) fn overview(
         "gives": "a summary of each named section (headline numbers, top few items, totals); \
                   swap in any of available_sections; the full section is cached for query_analysis",
     }));
-    let mut string_arguments = json!({"file_path": file_path, "section": "strings"});
+    let mut string_arguments = json!({
+        "file_path": file_path, "section": "strings", "min_string_length": options.min
+    });
     if let Some(category) = strings.as_deref().and_then(top_category) {
         string_arguments["category"] = category.into();
     }
@@ -2576,7 +2594,7 @@ pub(super) fn check_arch(
     let Some(arch) = options.arch.as_deref() else {
         return Ok(());
     };
-    let Ok(info) = engine.load(&plan("binary_info", options, file_path, mtime_ns)) else {
+    let Ok(info) = engine.prepare(&plan("binary_info", options, file_path, mtime_ns)) else {
         return Ok(());
     };
     if let Some(slices) = info.get("universal_slices").and_then(Value::as_array) {
@@ -3223,6 +3241,24 @@ mod tests {
         std::fs::copy(fixture, path).unwrap();
         let admitted = Admission::new(&Default::default(), path.to_str().unwrap()).unwrap();
         Snapshot::capture(admitted).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepared_signatures_are_shared_once_without_a_section_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = capture_parser_input(&dir.path().join("sample"));
+        let cache = SectionCache::new(0, 0);
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = plan("signatures", &options, &input.display, 0);
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, false);
+        let overview = engine.prepare(&planned).unwrap();
+        let forensic = engine.load(&planned).unwrap();
+        assert!(Arc::ptr_eq(&overview, &forensic));
+        assert_eq!((engine.computed, engine.cached), (1, 0));
+        assert_eq!(engine.cache_state(), "miss");
+        assert!(cache.get(&input.sha256, &planned.key).is_none());
     }
 
     #[test]

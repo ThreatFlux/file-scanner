@@ -402,6 +402,7 @@ If the byte budget cuts a page, `returned` and `next_offset` describe the rows a
 Most answers say where they came from. `hit` means a stored result was used; `miss` means the analysis ran now and
 was stored. `partial` means some of the requested sections were stored and some were computed, or, for
 `disassemble`, that code outside the stored window was decoded again.
+Reusing a section from the overview within the same request does not count as a cache hit.
 Under `--no-cache` nothing is stored and every call recomputes. Answers still carry `cache: "miss"`
 (`search_strings` with `file_path`: `miss_not_cached`); `analyze_file`, `query_analysis` and `disassemble` add a
 `cache_note` that says the section cache is off, the other tools do not. `cache_status` reports `enabled: false`.
@@ -698,6 +699,8 @@ quality_issues); `dependencies` (dependencies, compliance_issues); `entropy` (se
 unreachable_functions); `taint` (flows, vulnerabilities, sources, sinks, sanitizers); `threats` and
 `enhanced_threats` (matches, indicators, evidence). For `enhanced_threats`, `engine_matches` and
 `engine_evidence` also expose unmerged results. Set `detail: true` for matched strings and offsets.
+For each rule, `first_offset` is the earliest matching byte across patterns, even when the retained
+sample of matched strings omits that occurrence.
 Other lists include `behavioral` (findings, plus each group) and `yara_indicators`.
 
 ```json
@@ -959,6 +962,8 @@ only strings of files inside a root.
 
 The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
 including searches that reuse an existing index or rescan to match a particular encoding.
+Both scans recognize printable ASCII in UTF-16LE and UTF-16BE. When two interpretations overlap,
+the longer run wins. Ties favor little endian. Profile links preserve the chosen minimum string length.
 
 Indexing stops at 200,000 strings, 32 MiB of text or 256 MiB of input. Targeted searches of a truncated
 index on files up to 256 MiB, and searches with an encoding filter, rescan with the full string scanner
