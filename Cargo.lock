@@ -4238,7 +4238,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "walkdir 3.1.1",
- "windows-sys 0.61.2",
+ "winx",
  "wiremock",
  "yara-x",
  "zip",
@@ -5277,6 +5277,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winx"
+version = "0.36.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
+dependencies = [
+ "bitflags",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

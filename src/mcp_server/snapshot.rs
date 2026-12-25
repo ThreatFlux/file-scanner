@@ -220,18 +220,10 @@ fn open_canonical(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 fn open_canonical(path: &Path) -> io::Result<File> {
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let file = open_regular(path)?;
-    let mut buf = vec![0_u16; 32768];
-    // SAFETY: file owns the handle and buf has the advertised writable length.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
-    } as usize;
-    if n == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if n >= buf.len() || Path::new(&std::ffi::OsString::from_wide(&buf[..n])) != path {
+    // Check the final handle path without a second pathname lookup. Both
+    // this call and std::fs::canonicalize use the extended Windows spelling.
+    if winx::file::get_file_path(&file)? != path {
         return Err(io::Error::other(
             "The opened path differs from the authorized file.",
         ));

@@ -108,7 +108,7 @@ assert_cmd = "2.2.2"
 rand = "0.10.4"
 libc = "0.2.191"
 rustix = { version = "1.1.6", features = ["fs"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+winx = "0.36.5"
 tokio-test = "0.4.6"
 wiremock = "0.6.5"
 once_cell = "1.21.4"
@@ -245,7 +245,7 @@ libc = { workspace = true }
 rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+winx = { workspace = true }
 
 [dev-dependencies]
 # The SDK client, compiled only for tests (in-process MCP tests).
