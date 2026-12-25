@@ -164,6 +164,30 @@ class Installer(unittest.TestCase):
         self.assertEqual(calls[0][:4], ("codex", "mcp", "add", "scanner"))
         self.assertEqual(calls[1:], [("codex", "mcp", "get", "scanner", "--json")])
 
+    def test_replacement_never_drops_an_isolation_choice(self):
+        args = INSTALL["scopes"]([self.root], [])
+        for settings in (dict(env={"FILE_SCANNER_ISOLATION": "bwrap"}),
+                         dict(env={"FILE_SCANNER_ISOLATION": "*****"}),
+                         dict(env_vars=["FILE_SCANNER_ISOLATION"]),
+                         dict(args=["mcp-stdio", "--isolation", "bwrap"]),
+                         dict(args=["mcp-stdio", "--isolation=bwrap"]),
+                         dict(command="/usr/bin/bwrap")):
+            old = {"name": "scanner", "enabled": True, "transport": {"type": "stdio", **settings}}
+            with self.subTest(settings=settings), patch.dict(
+                    INSTALL["register"].__globals__, configured=lambda _: old,
+                    invoke=lambda *a, **kw: self.fail("attempted to change an isolated registration")):
+                with self.assertRaisesRegex(ValueError, "manual"):
+                    INSTALL["register"]("scanner", self.path, args, True)
+
+    def test_bwrap_operators_get_manual_instructions_before_preflight(self):
+        err = io.StringIO()
+        with patch.dict(os.environ, FILE_SCANNER_ISOLATION="bwrap"), \
+                patch("sys.argv", ["install-mcp.py", "--allow-root", str(self.root), "--verify-only"]), \
+                redirect_stderr(err), self.assertRaises(SystemExit):
+            INSTALL["parse_options"]()
+        self.assertIn("manual", err.getvalue())
+        self.assertIn("--isolation bwrap", err.getvalue())
+
     def test_replacement_rejects_stale_settings_hidden_by_list(self):
         args = ["--allow-root", str(self.root)]
         transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])

@@ -100,8 +100,15 @@ If verification fails after the write, inspect the entry before use. The install
   The scanner rechecks the file version and digest before reporting a provenance comparison. If the
   file changes during analysis, retry with a stable copy.
 - Scope flags override `FILE_SCANNER_ALLOWED_ROOTS`. Bare server commands with neither flags nor that
-  environment variable allow all readable paths. File grants and analysis profiles are unavailable in
-  the metadata-only `bwrap` isolation mode.
+  environment variable allow all readable paths.
+- For Linux metadata-only isolation, register the server manually with a trusted directory. The installer
+  uses analysis tools that this mode refuses and leaves registrations with isolation settings intact,
+  including on `--replace`. The sandbox opens its own directory handles, so this mode cannot use
+  `--require-canonical-scope` or exact file grants. Keep the root and its parents under operator control.
+
+```bash
+codex mcp add scanner-isolated -- /absolute/path/to/file-scanner mcp-stdio --isolation bwrap --allow-root /data
+```
 
 #### Offline release matching
 
@@ -1731,7 +1738,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | --- | --- | --- |
 | `--allow-root <DIR>` | all | Directory the tools may read. Repeatable. |
 | `--allow-file <FILE>` | all | Grant an existing regular file without its siblings. Repeatable. |
-| `--require-canonical-scope` | all | Require explicit grants and reject redirection of saved paths at startup. |
+| `--require-canonical-scope` | all | Reject redirected grants at startup. Incompatible with `bwrap`. |
 | `--release-catalog <FILE>` | all | Startup catalog for offline release digest matching. |
 | `--cache-dir <DIR>` | all | Cache directory (created with mode 0700). |
 | `--no-cache` | all | Keep no section cache or analysis history, in memory or on disk. |

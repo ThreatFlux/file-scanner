@@ -274,6 +274,13 @@ impl ScopeArgs {
         if !self.require_canonical_scope {
             return Ok(None);
         }
+        // The sandbox owns separate directory handles. Checking the ordinary
+        // path policy cannot attest which directories those handles refer to.
+        anyhow::ensure!(
+            self.isolation != isolation::IsolationProfile::Bwrap,
+            "--require-canonical-scope cannot verify --isolation bwrap roots. \
+             Use manual registration with --isolation bwrap and a trusted --allow-root."
+        );
         anyhow::ensure!(
             !self.allow_root.is_empty() || !self.allow_file.is_empty(),
             "--require-canonical-scope requires an explicit --allow-root or --allow-file"
@@ -865,6 +872,29 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registered_scope_refuses_separately_opened_sandbox_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let args = Args::try_parse_from([
+            "file-scanner",
+            "mcp-stdio",
+            "--require-canonical-scope",
+            "--allow-root",
+            root.to_str().unwrap(),
+            "--isolation",
+            "bwrap",
+        ])
+        .unwrap();
+        let Some(Commands::McpStdio { scope }) = args.command else {
+            panic!("expected stdio")
+        };
+        let Err(error) = mcp_server_for(scope).await else {
+            panic!("accepted unverified sandbox roots")
+        };
+        assert!(error.to_string().contains("--require-canonical-scope"));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

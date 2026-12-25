@@ -25,6 +25,11 @@ EXE = "file-scanner.exe" if os.name == "nt" else "file-scanner"
 MAX_BYTES = 512 << 20
 HOST_TARGET = r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)+"
 SERVER_NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
+ISOLATION_ENV = "FILE_SCANNER_ISOLATION"
+ISOLATION_GUIDE = (
+    "The installer cannot manage isolation settings. Use manual registration with "
+    "mcp-stdio --isolation bwrap --allow-root /absolute/directory. See docs/MCP.md."
+)
 DEFAULT_DIR = Path.home() / ".local/share/threatflux/file-scanner"
 
 
@@ -272,6 +277,21 @@ def replacement_settings_clear(entry):
             and transport.get("cwd") is None and not transport.get("env") and not transport.get("env_vars"))
 
 
+def manages_isolation(entry):
+    """Check names as Codex can mask environment values in its listing."""
+    transport = entry.get("transport") or {}
+    names = [*(transport.get("env") or {}), *(transport.get("env_vars") or [])]
+    if any(name.upper() == ISOLATION_ENV for name in names):
+        return True
+    if Path(transport.get("command") or "").name in {"bwrap", "bubblewrap"}:
+        return True
+    for arg in transport.get("args") or []:
+        key = arg.partition("=")[0]
+        if key == "--isolation" or key.upper() == ISOLATION_ENV:
+            return True
+    return False
+
+
 def register(name, binary, args, replace):
     command = [str(binary), "mcp-stdio", *args]
 
@@ -281,6 +301,8 @@ def register(name, binary, args, replace):
                 and transport.get("command") == command[0] and transport.get("args") == command[1:])
 
     old = configured(name)
+    if old and manages_isolation(old):
+        raise ValueError(f"Preserving isolation for {name}. {ISOLATION_GUIDE}")
     if not replace and matches(old):
         return
     if old and not replace:
@@ -335,6 +357,8 @@ def parse_options():
         parser.error("Invalid server name")
     if options.catalog_only and not options.github_release:
         parser.error("--catalog-only requires --github-release")
+    if not options.catalog_only and os.environ.get(ISOLATION_ENV, "none") != "none":
+        parser.error(ISOLATION_GUIDE)
     if not (options.verify_only or options.catalog_only or options.allow_root or options.allow_file):
         parser.error("Registration requires --allow-root or --allow-file. Grants override FILE_SCANNER_ALLOWED_ROOTS.")
     if not (options.verify_only or options.catalog_only) and not shutil.which("codex"):
