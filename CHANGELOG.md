@@ -213,9 +213,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 - Errors. Failed tool calls are tool errors with the cause in the text (a YARA compile error carries the compiler's
   message, line and column); an unknown tool is JSON-RPC `-32602`. A panic in one analyzer fails only that section;
   the release profile no longer uses `panic = "abort"`.
-- `mcp-stdio` writes only JSON-RPC to stdout, exits 0 when stdin closes (after up to 5 seconds for calls that are
-  still running; a call that is not done by then gets no answer and one line on stderr), and expects one JSON object
-  per line.
+- `mcp-stdio` writes only JSON-RPC to stdout and expects one JSON object per line. Closing stdin allows five
+  seconds for outstanding replies. A call still running then gets no answer and a warning goes to stderr.
+  Before exiting with status 0 the server allows up to two more seconds to remove its private snapshots.
   Requests before `initialize` need the 2026-07-28 request metadata (`ping` is answered on a connection that has not
   used it). Over HTTP, a 2026-07-28 request also needs the `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
   `Mcp-Name` headers. JSON-RPC batches are not accepted.

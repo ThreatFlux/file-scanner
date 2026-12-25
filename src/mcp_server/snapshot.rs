@@ -5,10 +5,14 @@
 use super::state::FileIdentity;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 // The blocking pool releases its permit before all readers release a copy.
@@ -93,6 +97,81 @@ impl Admission {
     }
 }
 
+// A blocking worker may outlive stdio's drain deadline. Keep the actual
+// TempDir owners here so process exit can close them without scanning a
+// shared directory or inferring ownership from a PID. None seals admission.
+type Directories = BTreeMap<PathBuf, tempfile::TempDir>;
+static LIVE_DIRS: Mutex<Option<Directories>> = Mutex::new(Some(BTreeMap::new()));
+
+struct SnapshotDirectory(PathBuf);
+
+impl SnapshotDirectory {
+    fn create(name: &std::ffi::OsStr) -> io::Result<(Self, PathBuf, File)> {
+        // Serialize creation and registration with shutdown. Copying the
+        // contents and all analysis happen outside this critical section.
+        let mut live = LIVE_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let dirs = live
+            .as_mut()
+            .ok_or_else(|| io::Error::other("scanner shutting down"))?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let prefix = format!("file-scanner-snapshot-{}-", std::process::id());
+        builder.prefix(&prefix);
+        let directory = match std::env::var_os("FILE_SCANNER_SNAPSHOT_DIR") {
+            Some(dir) if Path::new(&dir).is_absolute() => builder.tempdir_in(dir)?,
+            Some(_) => {
+                return Err(io::Error::other(
+                    "FILE_SCANNER_SNAPSHOT_DIR must be an absolute directory",
+                ))
+            }
+            None => builder.tempdir()?,
+        };
+        let path = directory.path().to_owned();
+        let data = path.join(name);
+        let file = File::create_new(&data)?;
+        dirs.insert(path.clone(), directory);
+        Ok((Self(path), data, file))
+    }
+}
+
+impl Drop for SnapshotDirectory {
+    fn drop(&mut self) {
+        // Keep the lock until deletion finishes so an exiting stdio server
+        // cannot mistake an in-progress deletion for a completed one.
+        let mut live = LIVE_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(directory) = live.as_mut().and_then(|dirs| dirs.remove(&self.0)) {
+            close_directory(directory);
+        }
+    }
+}
+
+fn close_directory(directory: tempfile::TempDir) {
+    if let Err(error) = directory.close() {
+        eprintln!("file-scanner: could not remove private snapshot: {error}");
+    }
+}
+
+/// Only for the stdio transport immediately before process::exit. A stalled
+/// filesystem must not turn the bounded shutdown into an indefinite wait.
+pub(crate) async fn cleanup_before_exit() {
+    let cleanup = tokio::task::spawn_blocking(|| {
+        let owned = LIVE_DIRS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for directory in owned.unwrap_or_default().into_values() {
+            close_directory(directory);
+        }
+    });
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), cleanup).await,
+        Ok(Ok(()))
+    ) {
+        eprintln!("file-scanner: private snapshot cleanup did not finish, check temporary storage");
+    }
+}
+
 pub(super) struct Snapshot {
     /// For output, metadata, policy checks and detached signature lookup.
     pub source: PathBuf,
@@ -102,7 +181,7 @@ pub(super) struct Snapshot {
     pub sha256: String,
     /// Only this path goes to readers of the sample bytes.
     pub data: PathBuf,
-    _directory: tempfile::TempDir,
+    _directory: SnapshotDirectory,
     // Fields drop in declaration order. Release capacity after cleanup.
     _reservation: Reservation,
 }
@@ -126,28 +205,10 @@ impl Snapshot {
         let Admission {
             source, display, ..
         } = admitted;
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let prefix = format!("file-scanner-snapshot-{}-", std::process::id());
-        builder.prefix(&prefix);
-        let directory = match std::env::var_os("FILE_SCANNER_SNAPSHOT_DIR") {
-            Some(dir) if Path::new(&dir).is_absolute() => builder.tempdir_in(dir)?,
-            Some(_) => {
-                return Err(io::Error::other(
-                    "FILE_SCANNER_SNAPSHOT_DIR must be an absolute directory",
-                ))
-            }
-            None => builder.tempdir()?,
-        };
         // Preserve the name because Java archives and some specialist formats
         // are identified in part by their extension.
         let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let data = directory.path().join(name);
-        let mut output = File::create_new(&data)?;
+        let (directory, data, mut output) = SnapshotDirectory::create(name)?;
         let sha256 = copy_digest(file, &mut output, stat.len())?;
         drop(output);
         Ok(Self {

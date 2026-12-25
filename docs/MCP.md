@@ -1983,7 +1983,12 @@ When `mcp-http` is stopped with Ctrl-C or SIGTERM it ends open streams and exits
 The server waits up to 5 seconds for calls that are still running and answers them. A call still running after that
 gets no answer: the server writes one line to stderr (`file-scanner: input closed and a call was still running after
 5 s; exiting without its answer`) and exits 0. A one-shot piped session therefore
-works for calls that take a few seconds; for longer ones keep stdin open until the answer arrives.
+works for calls that take a few seconds. For longer ones keep stdin open until the answer arrives.
+
+Before exiting, stdio allows up to two additional seconds to remove its private copies, even when a worker
+is still running. Cleanup uses the directories registered by this process. It never searches by name or PID.
+If removal fails or times out, the server warns on stderr. Check the dedicated directory for sensitive data
+before restarting. A forced kill or power loss can bypass cleanup entirely.
 
 ## The cache
 

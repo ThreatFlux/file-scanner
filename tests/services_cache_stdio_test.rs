@@ -4,9 +4,12 @@
 //! be switched off.
 
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 const BIN: &str = env!("CARGO_BIN_EXE_file-scanner");
 
@@ -21,14 +24,20 @@ impl Session {
         self.replies
             .iter()
             .find(|r| r["id"] == id)
-            .unwrap_or_else(|| panic!("no reply {id}: {:?}\n{}", self.replies, self.stderr))
+            .unwrap_or_else(|| {
+                let ids: Vec<_> = self.replies.iter().map(|r| &r["id"]).collect();
+                panic!(
+                    "no reply {id}, received IDs {ids:?}\nstderr: {}",
+                    self.stderr
+                )
+            })
     }
 
     /// The JSON the tool call `id` returned.
     fn tool_json(&self, id: u64) -> Value {
         let text = self.reply(id)["result"]["content"][0]["text"]
             .as_str()
-            .unwrap_or_else(|| panic!("no text in {:?}", self.reply(id)));
+            .unwrap_or_else(|| panic!("no text in {:?}\nstderr: {}", self.reply(id), self.stderr));
         serde_json::from_str(text).unwrap_or(Value::String(text.to_string()))
     }
 }
@@ -36,6 +45,10 @@ impl Session {
 /// Run one `mcp-stdio` session: initialize, then each tool call (ids 2..),
 /// then close stdin and wait for the process to exit.
 fn session(extra_args: &[&str], envs: &[(&str, &Path)], calls: &[(&str, Value)]) -> Session {
+    finish_session(start_session(extra_args, envs, calls))
+}
+
+fn start_session(extra_args: &[&str], envs: &[(&str, &Path)], calls: &[(&str, Value)]) -> Child {
     let mut command = Command::new(BIN);
     command
         .arg("mcp-stdio")
@@ -49,7 +62,7 @@ fn session(extra_args: &[&str], envs: &[(&str, &Path)], calls: &[(&str, Value)])
         command.env(key, value);
     }
     let mut child = command.spawn().expect("spawn");
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
     let mut send = |value: Value| {
         writeln!(stdin, "{value}").unwrap();
     };
@@ -65,7 +78,11 @@ fn session(extra_args: &[&str], envs: &[(&str, &Path)], calls: &[(&str, Value)])
             "params": {"name": name, "arguments": arguments}}),
         );
     }
-    drop(stdin);
+    child
+}
+
+fn finish_session(child: Child) -> Session {
+    // wait_with_output closes any remaining stdin before reading both streams.
     let output = child.wait_with_output().unwrap();
     Session {
         replies: String::from_utf8_lossy(&output.stdout)
@@ -267,10 +284,35 @@ fn the_cache_directory_can_come_from_the_environment() {
     assert!(cache.join("metadata.json").exists());
 }
 
-/// A call that is still running when stdin closes (the `printf | file-scanner`
-/// pattern) is answered, not dropped: the server drains for several seconds.
+/// Keep the original high-cardinality input, but let the client wait for
+/// replies. A 20 MiB scan on a busy runner can outlive the EOF grace period.
+fn collect_scan_replies(mut child: Child) -> Session {
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(reply) = serde_json::from_str::<Value>(&line) {
+                if reply.get("id").is_some() && tx.send(reply).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        let Ok(reply) = rx.recv_timeout(Duration::from_secs(60)) else {
+            break;
+        };
+        replies.push(reply);
+    }
+    let mut run = finish_session(child);
+    reader.join().unwrap();
+    run.replies = replies;
+    run
+}
+
 #[test]
-fn a_slow_call_is_still_answered_after_stdin_closes() {
+fn large_concurrent_scan_and_search_return_both_replies() {
     let work = tempfile::tempdir().unwrap();
     let cache = work.path().join("cache");
     let big = work.path().join("big.txt");
@@ -285,7 +327,7 @@ fn a_slow_call_is_still_answered_after_stdin_closes() {
     }
     std::fs::write(&big, text).unwrap();
     let cache_arg = cache.to_string_lossy().into_owned();
-    let run = session(
+    let run = collect_scan_replies(start_session(
         &["--cache-dir", &cache_arg],
         &[],
         &[
@@ -298,14 +340,146 @@ fn a_slow_call_is_still_answered_after_stdin_closes() {
                 json!({"file_path": big.to_string_lossy(), "query": "marker"}),
             ),
         ],
-    );
+    ));
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(run.tool_json(2).is_object(), "{:?}", run.replies);
+    assert!(run.tool_json(2)["hashes"].is_object(), "{:?}", run.reply(2));
+    assert!(!run.tool_json(3)["items"].as_array().unwrap().is_empty());
+    for id in [2, 3] {
+        assert_ne!(run.reply(id)["result"]["isError"], true, "{}", run.stderr);
+    }
+}
+
+/// Hold a real signature worker after it has received a private copy. Only
+/// the child sees the stub. It exits on release, snapshot removal or timeout.
+#[cfg(unix)]
+fn held_verification(root: &Path, store: &Path) -> Child {
+    use std::os::unix::fs::PermissionsExt;
+    let source = root.join("sample");
+    std::fs::write(&source, b"private fixture").unwrap();
+    std::fs::write(root.join("sample.sig"), b"detached").unwrap();
+    let stub = root.join("gpg");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+[ -f "$3" ] || exit 1
+printf '%s' "$3" > "$READY"
+i=0
+while [ -f "$3" ] && [ ! -f "$RELEASE" ] && [ "$i" -lt 300 ]; do
+    /bin/sleep 0.05
+    i=$((i + 1))
+done
+echo 'gpg: BAD signature from test verifier' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    start_session(
+        &["--no-cache", "--require-empty-snapshot-dir"],
+        &[
+            ("PATH", root),
+            ("READY", &root.join("ready")),
+            ("RELEASE", &root.join("release")),
+            ("FILE_SCANNER_SNAPSHOT_DIR", store),
+        ],
+        &[(
+            "analyze_file",
+            json!({"file_path": source, "sections": ["signatures"]}),
+        )],
+    )
+}
+
+#[cfg(unix)]
+fn wait_for_worker(child: &mut Child, ready: &Path, store: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        if let Ok(path) = std::fs::read_to_string(ready) {
+            let file = Path::new(&path);
+            if file.starts_with(store) && file.is_file() {
+                assert_eq!(std::fs::read(file).unwrap(), b"private fixture");
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the verifier did not receive a snapshot in the dedicated directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_call_is_still_answered_after_stdin_closes() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let store = root.join("copies");
+    std::fs::create_dir(&store).unwrap();
+    let mut child = held_verification(&root, &store);
+    wait_for_worker(&mut child, &root.join("ready"), &store);
+    drop(child.stdin.take());
+    std::fs::write(root.join("release"), b"").unwrap();
+    let run = finish_session(child);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(
-        run.reply(3)["result"].is_object(),
-        "{:?}\n{}",
-        run.replies,
+        run.tool_json(2)["signatures"]
+            .to_string()
+            .contains("test verifier"),
+        "{:?}",
+        run.reply(2)
+    );
+    assert!(store.read_dir().unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_deadline_cleans_only_its_live_snapshots_and_allows_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let store = root.join("copies");
+    std::fs::create_dir(&store).unwrap();
+    let mut child = held_verification(&root, &store);
+    wait_for_worker(&mut child, &root.join("ready"), &store);
+    // A prefix match, even with this PID, is not proof of ownership.
+    let other = store.join(format!("file-scanner-snapshot-{}-other", child.id()));
+    std::fs::create_dir(&other).unwrap();
+    let sentinel = other.join("sentinel");
+    std::fs::write(&sentinel, b"unrelated").unwrap();
+    let started = Instant::now();
+    drop(child.stdin.take());
+    let deadline = started + Duration::from_secs(12);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stdio shutdown waited for the blocked verifier");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let run = finish_session(child);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "{}",
         run.stderr
+    );
+    assert!(run.replies.iter().all(|r| r["id"] != 2), "{}", run.stderr);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+    std::fs::remove_file(sentinel).unwrap();
+    std::fs::remove_dir(other).unwrap();
+    assert!(
+        store.read_dir().unwrap().next().is_none(),
+        "snapshot left behind: {}",
+        run.stderr
+    );
+    let next = session(
+        &["--no-cache", "--require-empty-snapshot-dir"],
+        &[("FILE_SCANNER_SNAPSHOT_DIR", &store)],
+        &[],
+    );
+    assert_eq!(next.code, Some(0), "{}", next.stderr);
+    assert_eq!(
+        next.reply(1)["result"]["serverInfo"]["name"],
+        "file-scanner"
     );
 }
 
@@ -313,7 +487,6 @@ fn a_slow_call_is_still_answered_after_stdin_closes() {
 #[cfg(unix)]
 #[test]
 fn sigterm_ends_the_stdio_server_with_exit_zero() {
-    use std::io::{BufRead, BufReader};
     let mut child = Command::new(BIN)
         .args(["mcp-stdio", "--no-cache"])
         .stdin(Stdio::piped())
