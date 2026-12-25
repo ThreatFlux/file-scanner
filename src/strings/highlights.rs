@@ -165,6 +165,13 @@ impl Highlights {
         } else {
             2
         };
+        self.observe_tokens(base, stride, encoding, text);
+        if let Some(category) = category {
+            self.observe_category(base, stride, encoding, text, category);
+        }
+    }
+
+    fn observe_tokens(&mut self, base: usize, stride: usize, encoding: StringEncoding, text: &str) {
         if text.len() >= 7 && text.contains(['/', '_', '.', '=', ' ']) {
             for captures in TOKENS.captures_iter(text).take(64) {
                 let token = captures.get(0).expect("matched token");
@@ -190,9 +197,6 @@ impl Highlights {
                     value,
                 );
             }
-        }
-        if let Some(category) = category {
-            self.observe_category(base, stride, encoding, text, category);
         }
     }
 
