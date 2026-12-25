@@ -471,7 +471,12 @@ Start here for a triage overview of a file or directory.
 For a single file, `analyze_file`, `query_analysis`, `disassemble`, `compare_files` and file-scoped
 `search_strings` hash the bytes as they make a private temporary copy. Readers and rescans use that copy.
 Allow space in the server's temporary directory for the files being analyzed concurrently, including
-both inputs to a comparison. The server removes each copy after the request. A detected change to the
+both inputs to a comparison. The default limit across all live copies in one process is 4 GiB.
+Set `FILE_SCANNER_SNAPSHOT_MAX_BYTES` to a positive byte count to fit your temporary filesystem.
+The server rejects a request that would exceed the limit before writing that copy. The limit applies
+even on cache hits and with `--no-cache`. It covers the logical bytes of the inputs. Filesystem overhead
+and other processes require separate capacity. The server removes copies after each request.
+For virtual files that report a size of zero, save the contents to a regular file first. A detected change to the
 source can require a retry. The isolated metadata worker continues to use its admitted file descriptor.
 
 | Argument | Notes |

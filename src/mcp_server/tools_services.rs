@@ -1137,7 +1137,7 @@ impl FileScannerMcp {
                 if total == 0 {
                     out["hint"] = "Try a shorter substring or remove category, encoding and entropy filters.".into();
                     out["next_steps"] = json!([{
-                        "tool": "query_analysis", "arguments": {"file_path":display_path, "section":"strings", "list":"highlights", "min_string_length":min_len},
+                        "tool": "query_analysis", "arguments": {"file_path":display_path, "expected_sha256":sha256, "section":"strings", "list":"highlights", "min_string_length":min_len},
                         "gives": "ranked strings and categories in this file"
                     }]);
                 }
@@ -1145,7 +1145,7 @@ impl FileScannerMcp {
                     if rescan {
                         out["next_steps"] = json!([{
                             "tool": "query_analysis",
-                            "arguments": {"file_path":display_path, "section":"strings", "filter":first, "min_string_length":min_len},
+                            "arguments": {"file_path":display_path, "expected_sha256":sha256, "section":"strings", "filter":first, "min_string_length":min_len},
                             "gives": "individual occurrences in the file including rows outside the session index"
                         }]);
                     } else if first.is_string() {

@@ -210,11 +210,6 @@ pub(super) fn with_arch(mut arguments: Value, arch: Option<&str>) -> Value {
 pub(super) struct Planned {
     pub name: &'static str,
     pub key: String,
-    /// False when the answer depends on something the key cannot capture (the
-    /// detached signature files next to this path, the user's keyring): the
-    /// section is then computed on every call and neither read from nor
-    /// written to the cache.
-    pub cacheable: bool,
 }
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
@@ -249,9 +244,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         // logic change, so ratings stored by an earlier build are not served.
         "threats" => format!("threats:basic:r{THREATS_REVISION}"),
         "enhanced_threats" => format!("threats:enhanced:r{THREATS_REVISION}"),
-        // Revision 2: answers stored under the bare name by an earlier build did
-        // not know about detached signature files.
-        "signatures" => "signatures:r2".to_string(),
+        // Earlier keys could hold a verification that used a detached file.
+        "signatures" => "signatures:r3".to_string(),
         // The parser routes a file by the class of its name (a Java archive
         // or class name is read as one, whatever the bytes are).
         "binary_info" => format!("binary_info:r3{arch}:name={}", name_class(path)),
@@ -263,16 +257,11 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         "taint" => format!("taint:{path}"),
         other => other.to_string(),
     };
-    // A detached signature next to this path is read by the check but is not
-    // part of the file's SHA-256, so the shared answer is only valid when there
-    // is none.
-    let cacheable = name != "signatures" || !has_detached_signature(Path::new(path));
     Planned {
         name,
         // Entries from before snapshots could describe a different version
         // of the public path, even if their digest key matches.
         key: format!("{key}:snapshot1"),
-        cacheable,
     }
 }
 
@@ -294,16 +283,9 @@ fn name_class(path: &str) -> &'static str {
     }
 }
 
-/// Whether a detached signature file (`<file>.sig`, `<file>.asc`) exists for
-/// `path`. An entry that cannot be inspected counts as present.
-fn has_detached_signature(path: &Path) -> bool {
-    crate::signature::detached_signature_candidates(path)
-        .iter()
-        .any(|candidate| match std::fs::symlink_metadata(candidate) {
-            Ok(_) => true,
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        })
-}
+// Resolve the candidates once. Cache admission and the verifier must use
+// exactly the same decisions, including refusals under an exact-file grant.
+type SideFiles = std::collections::BTreeMap<std::path::PathBuf, crate::signature::SideFile>;
 
 /// Why a section produced nothing.
 #[derive(Debug, Clone)]
@@ -477,16 +459,33 @@ impl<'a> Ctx<'a> {
         Ok(hashes)
     }
 
-    /// The signatures section: a detached signature file beside the path is
-    /// read only when the roots policy of the call allows where it resolves.
-    fn verify_signature(&self) -> anyhow::Result<crate::signature::SignatureInfo> {
+    fn side_files(&self, name: &str) -> SideFiles {
+        if name != "signatures" {
+            return SideFiles::new();
+        }
+        crate::signature::detached_signature_candidates(&self.input.source)
+            .into_iter()
+            .filter_map(|candidate| {
+                let decision = self.policy.side_file(&candidate);
+                (decision != crate::signature::SideFile::Absent).then_some((candidate, decision))
+            })
+            .collect()
+    }
+
+    fn verify_signature(
+        &self,
+        side_files: &SideFiles,
+    ) -> anyhow::Result<crate::signature::SignatureInfo> {
         verify_signature_at(self.path, &self.input.source, &|candidate| {
-            self.policy.side_file(candidate)
+            side_files
+                .get(candidate)
+                .cloned()
+                .unwrap_or(crate::signature::SideFile::Absent)
         })
     }
 
     /// Compute section `name` in full.
-    pub(super) fn compute(&mut self, name: &str) -> Result<Value, Failure> {
+    fn compute(&mut self, name: &str, side_files: &SideFiles) -> Result<Value, Failure> {
         mark_section(match name {
             "metadata" => "metadata",
             "hashes" => "hashes",
@@ -527,7 +526,7 @@ impl<'a> Ctx<'a> {
                 let info = self.binary_info().map_err(classify_binary)?;
                 to_value(&*info)
             }
-            "signatures" => match self.verify_signature() {
+            "signatures" => match self.verify_signature(side_files) {
                 Ok(info) => {
                     let mut value = to_value(&info)?;
                     value["status"] = "success".into();
@@ -1173,7 +1172,8 @@ impl<'a> Engine<'a> {
     /// computed, stored and returned. A failure is not stored.
     pub(super) fn load(&mut self, planned: &Planned) -> SectionResult {
         self.verify_version()?;
-        if planned.cacheable {
+        let side_files = self.ctx.side_files(planned.name);
+        if side_files.is_empty() {
             if let Some(hit) = self.cache.get(self.sha, &planned.key) {
                 self.cached += 1;
                 return Ok(hit);
@@ -1183,10 +1183,10 @@ impl<'a> Engine<'a> {
         // not the whole call.
         let ctx = &mut self.ctx;
         let name = planned.name;
-        let value = contain(name, || ctx.compute(name))?;
+        let value = contain(name, || ctx.compute(name, &side_files))?;
         self.verify_version()?;
         self.computed += 1;
-        if !planned.cacheable {
+        if !side_files.is_empty() {
             return Ok(Arc::new(value));
         }
         let outcome = self.cache.put(self.sha, &planned.key, &value);

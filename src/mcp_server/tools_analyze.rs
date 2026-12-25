@@ -920,7 +920,7 @@ impl FileScannerMcp {
                     if name == "strings" && value["total"] == 0 && narrowed {
                         value["hint"] = "No matching string. Try a shorter substring without anchors, category or encoding filters. Inspect the ranked strings first.".into();
                         value["next_steps"] = serde_json::json!([{
-                            "tool": "query_analysis", "arguments":{"file_path":file_path,"section":"strings","list":"highlights","min_string_length": options.min},
+                            "tool": "query_analysis", "arguments":{"file_path":file_path,"expected_sha256":input.sha256,"section":"strings","list":"highlights","min_string_length": options.min},
                             "gives":"available categories and ranked evidence"
                         }]);
                     }
@@ -1009,6 +1009,40 @@ mod tests {
     async fn review_retire_old_entropy_classification() {
         let key = super::sections::plan("entropy", &super::Options::default(), "sample", 0).key;
         assert_ne!(key, "entropy:r2");
+    }
+
+    #[tokio::test]
+    async fn review_sidecar_appearing_after_planning_never_enters_the_shared_cache() {
+        use super::{sections, Ctx, Engine, Options, Snapshot};
+        use crate::mcp_server::state::SectionCache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, "sample").unwrap();
+        let input = Snapshot::capture(path.clone()).unwrap();
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = sections::plan("signatures", &options, path.to_str().unwrap(), 0);
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, true);
+        let sidecar = dir.path().join("sample.sig");
+        // A directory is classified without invoking an external verifier.
+        std::fs::create_dir(&sidecar).unwrap();
+        let first = engine.load(&planned).unwrap();
+        assert!(
+            first["verification_status"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+                || first["verification_status"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Not checked")
+        );
+        std::fs::remove_dir(sidecar).unwrap();
+        assert!(cache.get(&input.sha256, &planned.key).is_none());
+        let second = engine.load(&planned).unwrap();
+        assert_eq!(second["verification_status"], "No signature found");
     }
 
     #[tokio::test]

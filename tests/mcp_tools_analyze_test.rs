@@ -2549,6 +2549,7 @@ async fn string_tools_accept_the_same_patterns_and_recover_from_empty_results() 
         let (empty, _) = h.ok(tool, args.clone()).await;
         assert_eq!(empty["total"], 0);
         let step = &empty["next_steps"][0];
+        assert_eq!(step["arguments"]["expected_sha256"], empty["sha256"]);
         let (retry, _) = h
             .ok(step["tool"].as_str().unwrap(), step["arguments"].clone())
             .await;

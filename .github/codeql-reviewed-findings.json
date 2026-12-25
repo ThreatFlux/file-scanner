@@ -317,7 +317,7 @@
     "src/java_analysis.rs": "09b146487001962f5aee03a3e2e5b5ab292a5abd541fdbfed416229044d4f836",
     "src/pdf_analysis.rs": "c740b874c3d70a974aeb9edf2de79521f1d1d9177851887b5404874a23e8fc2d",
     "src/signature.rs": "a249e01522c40097271add50b0e74370e1f014a9bb9d04094fd717a94b634495",
-    "src/mcp_server/tools_analyze.rs": "6a5eb4f73c0941c3def2d3ab584bcfe213559c84b94a40056c95ad990f1cc111",
+    "src/mcp_server/tools_analyze.rs": "9d9c8fdad57d270b4226404fc5f3533f0cb049229e7f95027d3b35ef5f45c940",
     "tests/binary_formats_test.rs": "3559346ac6ac9c5553292cf20d502e25e30e2bbf55e25e437185273a26bff30f",
     "tests/java_analysis_test.rs": "b2188807dce8292680720c03d61162f5663edb8c1f47a99d61681f25aeb32bf5",
     "tests/pdf_analysis_test.rs": "4192eca28de9f953c215fe2f47b7e4b2c8a6aaa7d41be6ec4f01783347f8f943",

@@ -1283,9 +1283,7 @@ impl ServerState {
         // A manifest expands to its entire parent, even for library calls.
         // Authorize that derived target before walking, fingerprinting or
         // consulting a cached package. An exact file grant cannot cover it.
-        let target = self
-            .policy
-            .resolve(&dir.to_string_lossy(), "Package", Expect::FileOrDir)?;
+        let target = self.policy.package_target(dir)?;
         self.policy
             .check_tree_skipping(&target, true, crate::package_scan::SKIPPED_DIRS)
     }

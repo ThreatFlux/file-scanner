@@ -121,8 +121,10 @@ def run_session(binary, root, cache_dir, messages, *, server_args=None):
     # output into a shell command. Each wait is bounded.
     args = ["--allow-root", str(root)] if server_args is None else server_args
     validate_scope_args(args)
+    # Pin the executable independently of argv[0]. Windows does not use
+    # the child's cwd to resolve the program to launch.
     server = subprocess.Popen(  # nosec B603
-        ["./file-scanner", "mcp-stdio", *args], cwd=binary.parent,
+        ["file-scanner", "mcp-stdio", *args], executable=str(binary), cwd=binary.parent,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, shell=False, env=env,
     )

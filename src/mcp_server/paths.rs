@@ -87,7 +87,27 @@ impl PathPolicy {
             ));
         }
         let expanded = expand_tilde_with(raw, self.home.as_deref())?;
+        self.resolve_expanded(expanded, raw, noun, expect)
+    }
 
+    /// A derived package target is already expanded and can contain bytes
+    /// that cannot be represented in the original JSON request.
+    pub(super) fn package_target(&self, path: &Path) -> Result<PathBuf, String> {
+        self.resolve_expanded(
+            path.to_owned(),
+            &path.to_string_lossy(),
+            "Package",
+            Expect::FileOrDir,
+        )
+    }
+
+    fn resolve_expanded(
+        &self,
+        expanded: PathBuf,
+        raw: &str,
+        noun: &str,
+        expect: Expect,
+    ) -> Result<PathBuf, String> {
         let metadata = match std::fs::metadata(&expanded) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -723,6 +743,30 @@ mod tests {
         assert!(policy
             .resolve(other.to_str().unwrap(), "File", Expect::File)
             .is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_package_authorization_never_substitutes_a_lossy_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let native = base.join(std::ffi::OsStr::from_bytes(b"package-\xff"));
+        let other = base.join("package-�");
+        std::fs::create_dir(&other).unwrap();
+        let policy = PathPolicy::new([other]);
+        assert!(policy.package_target(&native).is_err());
+        if let Err(error) = std::fs::create_dir(&native) {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            return;
+        }
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&native, &alias).unwrap();
+        let policy = PathPolicy::new([alias.clone()]);
+        let resolved = policy
+            .resolve(alias.to_str().unwrap(), "Package", Expect::FileOrDir)
+            .unwrap();
+        assert_eq!(policy.package_target(&resolved).unwrap(), native);
     }
 
     #[test]

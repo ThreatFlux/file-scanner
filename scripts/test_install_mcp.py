@@ -69,6 +69,15 @@ class Installer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 INSTALL["invoke"](*cmd)
 
+    def test_smoke_uses_the_absolute_executable_even_when_cwd_is_ignored(self):
+        exe = self.root / INSTALL["EXE"]
+        exe.write_bytes(SAMPLE)
+        with patch("subprocess.Popen", side_effect=RuntimeError("launch intercepted")) as launch:
+            with self.assertRaisesRegex(RuntimeError, "launch intercepted"):
+                INSTALL["SMOKE"]["run_session"](str(exe), self.root, self.root, [])
+        self.assertEqual(launch.call_args.kwargs.get("executable"), str(exe.resolve()))
+        self.assertFalse(launch.call_args.kwargs["shell"])
+
     def test_supported_tools_launch_with_fixed_operations(self):
         from unittest.mock import AsyncMock
         exe = self.root / INSTALL["EXE"]
