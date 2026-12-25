@@ -4193,6 +4193,7 @@ dependencies = [
  "cfb",
  "clap",
  "criterion",
+ "dunce",
  "encoding_rs",
  "flate2",
  "goblin",

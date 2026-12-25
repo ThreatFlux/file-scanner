@@ -89,9 +89,13 @@ If verification fails after the write, inspect the entry before use. The install
 
 - `--binary target/release/file-scanner` uses an existing trusted build. `--verify-only` skips installation
   and registration. Building from source still creates Cargo artifacts.
-- The installer defaults to the current directory only when no scope is supplied. To allow one download,
-  pass `--allow-file "$HOME/Downloads/sample"`. Combine repeated file or directory grants as needed.
-  A grant follows the canonical path. Replacing the file at that path changes which bytes it permits.
+- Registration requires an explicit scope, including when replacing a saved entry. Use `--allow-root "$PWD"`
+  for the current directory or `--allow-file "$HOME/Downloads/sample"` for one download. Grants are additive.
+  With no explicit scope, `--verify-only` uses a disposable sample.
+- The installer saves canonical paths with `--require-canonical-scope`. If a saved path or one of its parents
+  later points elsewhere, the server refuses to start. Verify the destination before reinstalling.
+  Existing registrations need an explicit reinstall with `--replace` to gain this check.
+  Replacing the contents at the same canonical path is permitted.
   npm and Python manifest scans read sibling files and require a directory grant covering the package.
   The scanner rechecks the file version and digest before reporting a provenance comparison. If the
   file changes during analysis, retry with a stable copy.
@@ -1727,6 +1731,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | --- | --- | --- |
 | `--allow-root <DIR>` | all | Directory the tools may read. Repeatable. |
 | `--allow-file <FILE>` | all | Grant an existing regular file without its siblings. Repeatable. |
+| `--require-canonical-scope` | all | Require explicit grants and reject redirection of saved paths at startup. |
 | `--release-catalog <FILE>` | all | Startup catalog for offline release digest matching. |
 | `--cache-dir <DIR>` | all | Cache directory (created with mode 0700). |
 | `--no-cache` | all | Keep no section cache or analysis history, in memory or on disk. |
@@ -1773,7 +1778,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 
 | Variable | Meaning |
 | --- | --- |
-| `FILE_SCANNER_ALLOWED_ROOTS` | `:`-separated allow-roots, used when no `--allow-root` is given. |
+| `FILE_SCANNER_ALLOWED_ROOTS` | Directory grants separated by `:` (`;` on Windows), used without scope flags. |
 | `FILE_SCANNER_AUTH_TOKEN` | The bearer token. Prefer it to `--auth-token`: command lines are visible to other users. |
 | `FILE_SCANNER_CACHE_DIR` | Cache directory, used when no `--cache-dir` is given. |
 | `FILE_SCANNER_CACHE_DISK_MB` | Section cache disk budget in MiB (default 1,024); the history gets a quarter of it. |

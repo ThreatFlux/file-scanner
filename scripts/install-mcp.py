@@ -152,9 +152,9 @@ def release_entry(repository, tag, asset, member):
 
 
 def scopes(roots, files):
-    args = []
     if not roots and not files:
-        roots = [Path.cwd()]
+        raise ValueError("Choose --allow-root or --allow-file for this registration")
+    args = ["--require-canonical-scope"]
     for flag, paths in (("--allow-root", roots), ("--allow-file", files)):
         for path in paths:
             canonical = path.expanduser().resolve(strict=True)
@@ -171,7 +171,10 @@ def verify(binary, args):
         sample = base / "sample.txt"
         sample.write_text("MCP smoke test " + SMOKE["SAMPLE_URL"], encoding="utf-8")
         messages = SMOKE["requests_for"](sample)
-        SMOKE["run_session"](binary, base, base / "cache", messages[:3], server_args=args)
+        # A grant-free --verify-only run uses this disposable sample for both checks.
+        sample_args = scopes([], [sample])
+        probe = [*sample_args, *args] if not args or args[0] == "--release-catalog" else args
+        SMOKE["run_session"](binary, base, base / "cache", messages[:3], server_args=probe)
         expected = file_hash(sample)
         messages[3]["params"]["arguments"].update(profile="triage", expected_sha256=expected)
         denied = base / "sibling.txt"
@@ -179,7 +182,7 @@ def verify(binary, args):
         messages.append(dict(jsonrpc="2.0", id=6, method="tools/call", params=dict(
             name="analyze_file", arguments=dict(file_path=str(denied)))))
         responses = SMOKE["run_session"](binary, base, base / "cache", messages,
-                                         server_args=["--allow-file", str(sample)])
+                                         server_args=sample_args)
         SMOKE["validate_responses"](responses, sample)
         result = SMOKE["tool_text"](responses[3]["result"], "analyze_file")
         if result["sha256"] != expected or result["trust"]["expected_sha256_match"] is not True:
@@ -309,7 +312,10 @@ def install_file(source, root, executable=False):
 
 
 def parse_options():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Registration requires --allow-root or --allow-file. Grants override FILE_SCANNER_ALLOWED_ROOTS.",
+    )
     parser.add_argument("--name", default="file-scanner")
     parser.add_argument("--binary", type=Path, help="Trusted local build. Default builds the native release.")
     parser.add_argument("--allow-root", type=Path, action="append", default=[])
@@ -329,6 +335,8 @@ def parse_options():
         parser.error("Invalid server name")
     if options.catalog_only and not options.github_release:
         parser.error("--catalog-only requires --github-release")
+    if not (options.verify_only or options.catalog_only or options.allow_root or options.allow_file):
+        parser.error("Registration requires --allow-root or --allow-file. Grants override FILE_SCANNER_ALLOWED_ROOTS.")
     if not (options.verify_only or options.catalog_only) and not shutil.which("codex"):
         parser.error("Codex CLI is required for registration. Use --verify-only to check the server alone.")
     return options
@@ -364,7 +372,9 @@ def main():
             out.write(payload)
         print(f"Wrote {len(options.github_release)} release(s) to {options.catalog_only}")
         return
-    args = scopes(options.allow_root, options.allow_file)
+    args = []
+    if options.allow_root or options.allow_file:
+        args = scopes(options.allow_root, options.allow_file)
     host = f"{platform.system().lower()}-{platform.machine().lower()}"
     binary = (options.binary or native_binary()).expanduser().resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory:

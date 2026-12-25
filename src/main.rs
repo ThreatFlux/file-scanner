@@ -181,6 +181,9 @@ struct ScopeArgs {
     /// Grant a single existing regular file without granting its parent. Repeatable.
     #[arg(long, value_name = "FILE")]
     allow_file: Vec<PathBuf>,
+    /// Require explicit, canonical grants. Reject redirected paths on later launches.
+    #[arg(long)]
+    require_canonical_scope: bool,
     /// Operator-supplied JSON catalog of release SHA-256 digests for offline comparison.
     #[arg(long, value_name = "FILE")]
     release_catalog: Option<PathBuf>,
@@ -264,11 +267,85 @@ impl HttpArgs {
     }
 }
 
-/// The server state for the command line: `--allow-root` wins over the environment.
+impl ScopeArgs {
+    /// The installer records canonical paths. A later launch must never
+    /// silently grant the target of a new symlink, even in a parent directory.
+    fn registered_scope(&self) -> Result<Option<Vec<PathBuf>>> {
+        if !self.require_canonical_scope {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !self.allow_root.is_empty() || !self.allow_file.is_empty(),
+            "--require-canonical-scope requires an explicit --allow-root or --allow-file"
+        );
+        let mut expected = Vec::new();
+        for path in self.allow_root.iter().chain(&self.allow_file) {
+            let resolved = path.canonicalize()?;
+            // Rust may add a verbatim Windows prefix to a normal absolute path.
+            anyhow::ensure!(
+                path.is_absolute() && dunce::simplified(path) == dunce::simplified(&resolved),
+                "Registered scope changed at {}. Verify the path before reinstalling.",
+                path.display()
+            );
+            expected.push(resolved);
+        }
+        anyhow::ensure!(
+            self.allow_root.iter().all(|root| root.is_dir()),
+            "A registered --allow-root is no longer a directory"
+        );
+        Ok(Some(expected))
+    }
+}
+
+async fn configure_isolation(
+    config: &mut mcp_server::StateConfig,
+    isolation: isolation::IsolationProfile,
+    memory_mb: Option<u32>,
+    timeout_seconds: Option<u32>,
+) -> Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    match isolation {
+        isolation::IsolationProfile::None => {
+            if memory_mb.is_some() || timeout_seconds.is_some() {
+                anyhow::bail!("analysis memory and deadline settings require --isolation bwrap");
+            }
+        }
+        isolation::IsolationProfile::Bwrap => {
+            anyhow::ensure!(
+                config.allow_files.is_empty(),
+                "--isolation bwrap requires directory roots and does not support --allow-file"
+            );
+            // The roots are opened now; every file is later opened beneath them.
+            let memory_bytes =
+                memory_mb.map_or(isolation::DEFAULT_MEMORY_BYTES, |mb| u64::from(mb) * MIB);
+            let deadline = timeout_seconds.map_or(isolation::DEFAULT_DEADLINE, |seconds| {
+                std::time::Duration::from_secs(u64::from(seconds))
+            });
+            let sandbox = isolation::Sandbox::detect_running_with_limits(
+                &config.allow_roots,
+                deadline,
+                memory_bytes,
+            )
+            .await?;
+            eprintln!(
+                "file-scanner: --isolation bwrap: only analyze_file sections [\"metadata\"] runs, \
+                 in a sandbox ({}, {} MiB address space per process, {} s deadline); every other \
+                 analysis is refused",
+                sandbox.bwrap_path().display(),
+                sandbox.memory_bytes() / MIB,
+                sandbox.deadline().as_secs()
+            );
+            config.sandbox = Some(std::sync::Arc::new(sandbox));
+        }
+    }
+    Ok(())
+}
+
+/// Explicit command-line grants take precedence over the environment.
 /// `--isolation bwrap` verifies and probes the sandbox first; a failure is a
 /// typed error before any transport starts, never a fall back to `none`.
 async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
-    const MIB: u64 = 1024 * 1024;
+    let expected = scope.registered_scope()?;
     let mut config = mcp_server::StateConfig::from_env();
     if !scope.allow_root.is_empty() || !scope.allow_file.is_empty() {
         config.allow_roots = scope.allow_root;
@@ -289,44 +366,23 @@ async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
         config.cache_dir = dir;
     }
     config.cache_enabled = !scope.no_cache;
-    match scope.isolation {
-        isolation::IsolationProfile::None => {
-            if scope.analysis_memory_mb.is_some() || scope.analysis_timeout_seconds.is_some() {
-                anyhow::bail!("analysis memory and deadline settings require --isolation bwrap");
-            }
-        }
-        isolation::IsolationProfile::Bwrap => {
-            anyhow::ensure!(
-                config.allow_files.is_empty(),
-                "--isolation bwrap requires directory roots and does not support --allow-file"
-            );
-            // The roots are opened now; every file is later opened beneath them.
-            let memory_bytes = scope
-                .analysis_memory_mb
-                .map_or(isolation::DEFAULT_MEMORY_BYTES, |mb| u64::from(mb) * MIB);
-            let deadline = scope
-                .analysis_timeout_seconds
-                .map_or(isolation::DEFAULT_DEADLINE, |seconds| {
-                    std::time::Duration::from_secs(u64::from(seconds))
-                });
-            let sandbox = isolation::Sandbox::detect_running_with_limits(
-                &config.allow_roots,
-                deadline,
-                memory_bytes,
-            )
-            .await?;
-            eprintln!(
-                "file-scanner: --isolation bwrap: only analyze_file sections [\"metadata\"] runs, \
-                 in a sandbox ({}, {} MiB address space per process, {} s deadline); every other \
-                 analysis is refused",
-                sandbox.bwrap_path().display(),
-                sandbox.memory_bytes() / MIB,
-                sandbox.deadline().as_secs()
-            );
-            config.sandbox = Some(std::sync::Arc::new(sandbox));
-        }
+    configure_isolation(
+        &mut config,
+        scope.isolation,
+        scope.analysis_memory_mb,
+        scope.analysis_timeout_seconds,
+    )
+    .await?;
+    let server = McpTransportServer::with_config(config);
+    // Check the policy actually installed, including any further resolution
+    // during construction. No transport has started yet.
+    if let Some(paths) = expected {
+        anyhow::ensure!(
+            server.handler().state().allowed_roots() == paths,
+            "Registered scope changed during startup. Verify the paths and retry."
+        );
     }
-    Ok(McpTransportServer::with_config(config))
+    Ok(server)
 }
 
 #[derive(Subcommand, Debug)]
@@ -809,6 +865,53 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_scope_rejects_redirects_on_later_launches() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let allowed = root.join("allowed");
+        let other = root.join("other");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = allowed.join("sample");
+        let sibling = other.join("sample");
+        std::fs::write(&file, b"permitted").unwrap();
+        std::fs::write(&sibling, b"private").unwrap();
+        let scope = |flag: &str, path: &std::path::Path| {
+            let args = Args::try_parse_from([
+                "file-scanner",
+                "mcp-stdio",
+                "--require-canonical-scope",
+                flag,
+                path.to_str().unwrap(),
+                "--isolation",
+                "none",
+            ])
+            .unwrap();
+            let Some(Commands::McpStdio { scope }) = args.command else {
+                panic!("expected stdio")
+            };
+            scope
+        };
+        let file_grant = || scope("--allow-file", &file);
+        let root_grant = || scope("--allow-root", &allowed);
+        mcp_server_for(file_grant()).await.unwrap();
+        mcp_server_for(root_grant()).await.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&sibling, &file).unwrap();
+        assert!(mcp_server_for(file_grant()).await.is_err());
+        std::fs::rename(&allowed, root.join("original")).unwrap();
+        symlink(&other, &allowed).unwrap();
+        for grant in [file_grant(), root_grant()] {
+            let Err(error) = mcp_server_for(grant).await else {
+                panic!("accepted a redirect")
+            };
+            assert!(error.to_string().contains("Registered scope changed"));
+        }
+    }
 
     #[tokio::test]
     async fn mcp_cli_file_grants_do_not_expose_the_catalog_or_accept_directory_scope() {

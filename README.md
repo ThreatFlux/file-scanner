@@ -114,7 +114,8 @@ From this checkout, install and verify a native Codex server with access to one 
 python3 scripts/install-mcp.py --allow-root "$PWD"
 ```
 
-Use `--allow-file /absolute/path` to grant one file or `--verify-only` to test without changing Codex.
+Registration requires an explicit directory or file grant. Use `--allow-file /absolute/path` for one file.
+Use `--verify-only` to test without changing Codex.
 The [Codex guide](docs/MCP.md#codex) covers profiles, ranked strings and offline release matching.
 
 ```bash

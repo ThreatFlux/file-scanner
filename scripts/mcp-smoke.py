@@ -103,6 +103,8 @@ def exchange(binary, fixture, cache_dir):
 
 
 def validate_scope_args(args):
+    if args and args[0] == "--require-canonical-scope":
+        args = args[1:]
     flags = {"--allow-root", "--allow-file", "--release-catalog"}
     if len(args) % 2 or not ({"--allow-root", "--allow-file"} & set(args[::2])):
         raise ValueError("Expected scoped stdio arguments")

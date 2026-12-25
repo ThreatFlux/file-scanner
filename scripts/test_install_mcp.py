@@ -1,7 +1,9 @@
 """Offline regression checks for scripts/install-mcp.py."""
+from contextlib import redirect_stderr
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import tarfile
@@ -24,7 +26,8 @@ class Installer(unittest.TestCase):
         self.path.write_bytes(SAMPLE)
 
     def test_scope_and_idempotent_publication(self):
-        self.assertEqual(INSTALL["scopes"]([], [self.path]), ["--allow-file", str(self.path)])
+        self.assertEqual(INSTALL["scopes"]([], [self.path]),
+                         ["--require-canonical-scope", "--allow-file", str(self.path)])
         with self.assertRaises(ValueError):
             INSTALL["scopes"]([], [self.root])
         dest = INSTALL["install_file"](self.path, self.root, True)
@@ -33,6 +36,29 @@ class Installer(unittest.TestCase):
         dest.write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             INSTALL["install_file"](self.path, self.root, True)
+
+    def test_registration_requires_explicit_grants_even_with_environment_roots(self):
+        with self.assertRaisesRegex(ValueError, "--allow-root"):
+            INSTALL["scopes"]([], [])
+        for flags in ([], ["--replace"]):
+            err = io.StringIO()
+            with patch.dict(os.environ, FILE_SCANNER_ALLOWED_ROOTS=str(self.root)), \
+                    patch("sys.argv", ["install-mcp.py", *flags]), redirect_stderr(err), \
+                    self.assertRaises(SystemExit):
+                INSTALL["parse_options"]()
+            self.assertIn("--allow-root or --allow-file", err.getvalue())
+        with patch("sys.argv", ["install-mcp.py", "--verify-only"]):
+            self.assertTrue(INSTALL["parse_options"]().verify_only)
+
+    def test_pinned_scope_is_validated_as_part_of_the_startup_arguments(self):
+        validate = INSTALL["SMOKE"]["validate_scope_args"]
+        args = INSTALL["scopes"]([self.root], [self.path])
+        self.assertEqual(args, ["--require-canonical-scope", "--allow-root", str(self.root),
+                                "--allow-file", str(self.path)])
+        validate(args)
+        for invalid in (args[:1], args[:1] + args, args + ["--no-cache", str(self.root)]):
+            with self.assertRaises(ValueError):
+                validate(invalid)
 
     def test_registration_requires_explicit_replacement_and_verifies_readback(self):
         # Only the local shim is invoked. Never write to a user's configuration.

@@ -292,7 +292,7 @@ impl FileScannerMcp {
         };
         // Each entry is vetted as the walk meets it, inside max_files and the
         // deadline, so a huge tree is not walked twice or to its end.
-        options.entry_check = Some(entry_check_for(self.state.config(), &path));
+        options.entry_check = Some(entry_check_for(self.state.path_policy(), &path));
         let offset = request.offset.unwrap_or(0);
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
         let rule_text_is_a_path = request.yara_rule.as_deref().is_some_and(looks_like_a_path);
@@ -346,11 +346,7 @@ impl FileScannerMcp {
 }
 
 /// The path policy applied to each entry the scan's walk meets under `root`.
-fn entry_check_for(
-    config: &crate::mcp_server::state::StateConfig,
-    root: &std::path::Path,
-) -> EntryCheck {
-    let policy = PathPolicy::new(config.allow_roots.clone()).with_files(&config.allow_files);
+fn entry_check_for(policy: PathPolicy, root: &std::path::Path) -> EntryCheck {
     let root = root.to_path_buf();
     EntryCheck(Arc::new(move |path, file_type, is_symlink| {
         policy.check_entry(&root, path, file_type, is_symlink)
@@ -827,7 +823,7 @@ impl FileScannerMcp {
                 timeout: Duration::from_secs(request.timeout_seconds.unwrap_or(24 * 60 * 60)),
                 // Each entry is vetted as the walk meets it, as the tool does.
                 entry_check: (!self.state.allowed_roots().is_empty())
-                    .then(|| entry_check_for(self.state.config(), &path_for_check)),
+                    .then(|| entry_check_for(self.state.path_policy(), &path_for_check)),
                 ..YaraScanOptions::default()
             },
         };
