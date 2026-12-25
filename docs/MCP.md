@@ -691,6 +691,8 @@ run `analyze_file` again to refresh the report.
 For ranked strings, pass `section: "strings"` and `list: "highlights"`. The default list remains in file order.
 Highlights select bounded, deduplicated excerpts, including individual indicators in long printable runs.
 Offsets refer to the start of the excerpt in bytes. An assignment may be shown as `[redacted assignment]`.
+Ranked URLs preserve the original spelling of validated ASCII and Punycode hosts, IP addresses and ports.
+Long paths may be shortened. An endpoint is omitted if the full host and port do not fit.
 Highlights and LLM key strings omit printable runs containing URL user information, such as a username
 before the host. The rule generator needs literal bytes, so it cannot substitute a rewritten URL.
 Use raw rows only when needed, since they may contain credentials.

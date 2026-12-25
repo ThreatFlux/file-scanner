@@ -4198,6 +4198,7 @@ dependencies = [
  "flate2",
  "goblin",
  "hyper",
+ "idna",
  "jiff",
  "libc",
  "libz-sys",

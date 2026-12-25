@@ -13,7 +13,8 @@ const MAX_VALUE: usize = 144;
 // in particular in Go binaries, where the strings are stored back to back.
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-    r"(?P<url>(?i:https?)://(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|(?i:localhost)\b",
+    r"(?P<url>(?i:https?)://(?:(?P<dns>(?:[A-Za-z0-9-]+\.)+",
+    r"(?:(?i:xn--)[A-Za-z0-9-]{1,59}|[A-Za-z]{2,63}))|(?i:localhost)\b",
     r"|(?P<ipv4>(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b|\[(?P<ipv6>[a-fA-F0-9:.]{2,45})\])",
     r"(?::(?P<port>[0-9]{1,5}))?(?P<path>/[A-Za-z0-9_./@~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
@@ -34,6 +35,17 @@ fn url_kind(text: &str, captures: &regex::Captures<'_>, end: usize) -> Option<(u
     }
     if let Some(port) = captures.name("port") {
         port.as_str().parse::<u16>().ok()?;
+    }
+    if let Some(host) = captures.name("dns") {
+        // Validate DNS labels and Punycode, keeping the literal input for evidence.
+        let name = host.as_str();
+        if name.len() > 253
+            || !idna::domain_to_ascii_strict(name)
+                .ok()?
+                .eq_ignore_ascii_case(name)
+        {
+            return None;
+        }
     }
     if let Some(host) = captures.name("ipv4") {
         host.as_str().parse::<std::net::Ipv4Addr>().ok()?;
@@ -302,6 +314,8 @@ mod tests {
             "http://127.0.0.1.example.org/app",
             "https://localhost:9443/test",
             "http://127.0.0.1/ready",
+            "https://XN--BCHER-KVA.example:9443/docs",
+            "http://host.example.XN--P1AI:443",
         ] {
             let mut ranked = Highlights::default();
             ranked.observe(0, StringEncoding::Ascii, url, None);
@@ -342,10 +356,31 @@ mod tests {
     }
 
     #[test]
+    fn ranked_urls_keep_idna_hosts_and_skip_userinfo() {
+        let mut ranked = Highlights::default();
+        ranked.observe(
+            0,
+            StringEncoding::Ascii,
+            "https://user.name@example.org/path",
+            Some("URL"),
+        );
+        let url = "https://host.example.xn--p1ai/path";
+        ranked.observe(42, StringEncoding::Ascii, url, Some("URL"));
+        let rows = ranked.finish();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, url);
+        assert_eq!(rows[0].offset, 42);
+    }
+
+    #[test]
     fn ranked_url_requires_a_complete_authority() {
         let mut ranked = Highlights::default();
         for value in [
             "https://prefix.example-continued/path",
+            "https://host.example.xn--a/path",
+            "https://-broken.example/path",
+            "https://example-.org/",
+            "https://host.example.xn--p1ai:65536/",
             "http://host.example:123456/path",
             "http://host.example:65536/path",
             "https://[::1]trailing",

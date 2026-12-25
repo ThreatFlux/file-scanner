@@ -40,6 +40,7 @@ blake3 = "1.8.9"
 
 # String processing
 regex = "1.13.2"
+idna = "1.1.0"
 encoding_rs = "0.8.44"
 
 # Binary parsing
@@ -196,6 +197,7 @@ object = { workspace = true }
 
 # String extraction
 regex = { workspace = true }
+idna = { workspace = true }
 encoding_rs = { workspace = true }
 
 # Digital signature verification
