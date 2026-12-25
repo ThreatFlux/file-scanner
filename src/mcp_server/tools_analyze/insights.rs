@@ -83,15 +83,11 @@ pub(super) fn findings(report: &Value) -> Value {
     })
 }
 
-pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Option<&str>) {
+fn trust_summary(value: &Value, catalog: &ReleaseCatalog, expected: Option<&str>) -> Value {
     let sha = value["sha256"].as_str().unwrap_or_default();
     let release = catalog.lookup(sha);
     let expected_match = expected.map(|digest| digest.eq_ignore_ascii_case(sha));
     let signature = value.get("signature").unwrap_or(&value["signatures"]);
-    let valid = signature["verification_status"] == "Valid";
-    let invalid = signature["verification_status"].as_str().is_some_and(|s| {
-        s == "Invalid" || s.starts_with("Malformed:") || s.contains("verification failed")
-    });
     let mut trust = json!({
         "publisher": signature["signer"],
         "signature_status": signature["verification_status"],
@@ -102,6 +98,42 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
     if let Some(release) = trust.get_mut("release").and_then(Value::as_object_mut) {
         release.remove("sha256");
     }
+    trust
+}
+
+fn signature_failed(status: &Value) -> bool {
+    status.as_str().is_some_and(|s| {
+        s == "Invalid"
+            || s.starts_with("Malformed:")
+            || s.contains("verification failed")
+            || s.starts_with("Code signature load command present but codesign could not read it")
+    })
+}
+
+fn review_reasons(value: &Value, trust: &Value) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if trust["expected_sha256_match"] == false {
+        reasons.push("The file differs from the supplied SHA-256.");
+    }
+    if signature_failed(&trust["signature_status"]) {
+        reasons.push("Signature verification failed.");
+    }
+    if value["entropy"]["likely_packed"] == true || value["entropy"]["likely_encrypted"] == true {
+        reasons.push("Packing or unexplained high entropy warrants inspection.");
+    }
+    if value
+        .pointer("/behavioral/suspicious_behaviors/count")
+        .or_else(|| value.pointer("/behavioral/suspicious_behaviors_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        reasons.push("Behavioral analysis identified suspicious patterns.");
+    }
+    reasons
+}
+
+fn rule_status(value: &Value) -> (Option<&str>, bool, bool) {
     let reports = [value.get("threats"), value.get("enhanced_threats")];
     let results = || reports.iter().copied().flatten();
     let level = results()
@@ -124,25 +156,17 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
     let unconfirmed = results().any(|v| {
         v["engine_merged"] == false && v["engine_matched_rules"].as_u64().unwrap_or(0) > 0
     });
-    let mut reasons = Vec::new();
-    if expected_match == Some(false) {
-        reasons.push("The file differs from the supplied SHA-256.");
-    }
-    if invalid {
-        reasons.push("Signature verification failed.");
-    }
-    if value["entropy"]["likely_packed"] == true || value["entropy"]["likely_encrypted"] == true {
-        reasons.push("Packing or unexplained high entropy warrants inspection.");
-    }
-    if value
-        .pointer("/behavioral/suspicious_behaviors/count")
-        .or_else(|| value.pointer("/behavioral/suspicious_behaviors_count"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-    {
-        reasons.push("Behavioral analysis identified suspicious patterns.");
-    }
+    (level, incomplete, unconfirmed)
+}
+
+fn assess(
+    value: &Value,
+    trust: &Value,
+    level: Option<&str>,
+    incomplete: bool,
+    unconfirmed: bool,
+) -> Value {
+    let mut reasons = review_reasons(value, trust);
     let needs_review = !reasons.is_empty();
     if incomplete {
         reasons.push("Some requested checks failed or had incomplete coverage.");
@@ -158,7 +182,9 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
             reasons.push("Additional engine matches lack corroboration. Review engine_note and the raw evidence.");
             ("no_significant_findings", "medium")
         }
-        Some("Clean") if release.is_some() && valid => {
+        Some("Clean")
+            if trust["release_status"] == "matched" && trust["signature_status"] == "Valid" =>
+        {
             reasons.push("Signature verified, release bytes matched the operator catalog and threat rules rated the file clean.");
             ("likely_benign", "high")
         }
@@ -171,6 +197,10 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
             ("unassessed", "low")
         }
     };
+    json!({"verdict": verdict, "confidence": confidence, "reasons": reasons})
+}
+
+fn suggest_evidence(value: &mut Value, unconfirmed: bool) {
     // Keep evidence reachable when the other engine's result differs from
     // the merged rating. No sample-controlled text becomes a tool argument.
     let section = if value.get("enhanced_threats").is_some() {
@@ -193,8 +223,14 @@ pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Opti
             steps.insert(0, step);
         }
     }
+}
+
+pub(super) fn enrich(value: &mut Value, catalog: &ReleaseCatalog, expected: Option<&str>) {
+    let trust = trust_summary(value, catalog, expected);
+    let (level, incomplete, unconfirmed) = rule_status(value);
+    value["assessment"] = assess(value, &trust, level, incomplete, unconfirmed);
+    suggest_evidence(value, unconfirmed);
     value["trust"] = trust;
-    value["assessment"] = json!({"verdict": verdict, "confidence": confidence, "reasons": reasons});
     if value.get("identity").is_none() {
         value["identity"] = json!({
             "format": value["format"]["format"],
@@ -262,6 +298,48 @@ pub(super) fn fit_profile(value: &mut Value, budget: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_match_requires_independent_corroboration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        let sha = "a".repeat(64);
+        std::fs::write(
+            &path,
+            json!([{"repository":"org/tool", "tag":"v1",
+            "asset":"tool", "asset_sha256":sha, "sha256":sha}])
+            .to_string(),
+        )
+        .unwrap();
+        let catalog = ReleaseCatalog::load(&path).unwrap();
+        let mut value = json!({"sha256":sha, "signature":{"verification_status":"Valid"},
+            "threats":{"threat_level":"Clean"}, "next_steps":[]});
+        enrich(&mut value, &catalog, Some(&sha));
+        assert_eq!(value["assessment"]["verdict"], "likely_benign");
+        assert_eq!(value["trust"]["expected_sha256_match"], true);
+        value["enhanced_threats"] = json!({"threat_level":"Clean",
+            "engine_merged":false, "engine_matched_rules":3});
+        enrich(&mut value, &catalog, None);
+        assert_eq!(value["assessment"]["confidence"], "medium");
+        assert_eq!(
+            value["next_steps"][0]["arguments"]["list"],
+            "engine_evidence"
+        );
+        value["entropy"] = json!({"likely_encrypted":true});
+        value["behavioral"] = json!({"suspicious_behaviors_count":1});
+        enrich(&mut value, &catalog, None);
+        assert_eq!(value["assessment"]["verdict"], "review");
+        assert_eq!(value["assessment"]["reasons"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn review_damaged_signature_overrides_clean_rules() {
+        let mut value = json!({"signature":{"verification_status":
+            "Code signature load command present but codesign could not read it (damaged or stripped signature)"},
+            "threats":{"threat_level":"Clean"}});
+        enrich(&mut value, &ReleaseCatalog::default(), None);
+        assert_eq!(value["assessment"]["verdict"], "review");
+    }
 
     #[test]
     fn partial_coverage_and_conflicting_reports_remain_visible() {

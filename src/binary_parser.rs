@@ -1,7 +1,3 @@
-mod build_info;
-
-pub use build_info::BuildIdentity;
-
 use crate::java_analysis::{
     analyze_class_file, analyze_java_archive, JavaAnalysisResult, JavaArchiveType,
 };
@@ -10,6 +6,9 @@ use goblin::{elf, pe, Object};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+
+mod build_info;
+pub use build_info::BuildIdentity;
 
 // ThreatFlux binary analysis imports
 use threatflux_binary_analysis::{

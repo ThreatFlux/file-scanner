@@ -2595,3 +2595,89 @@ async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
         assert!(rows["items"][0]["strings_total"].is_number(), "{rows}");
     }
 }
+
+#[tokio::test]
+async fn review_manifest_grants_do_not_expand_to_package_trees() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("private.js"), b"unrelated sibling").unwrap();
+    for (tool, manifest, body) in [
+        (
+            "analyze_npm_package",
+            "package.json",
+            r#"{"name":"demo","version":"1.0.0"}"#,
+        ),
+        (
+            "analyze_python_package",
+            "pyproject.toml",
+            "[project]\nname='demo'\nversion='1.0.0'",
+        ),
+        (
+            "analyze_python_package",
+            "setup.py",
+            "from setuptools import setup\nsetup()",
+        ),
+        (
+            "analyze_python_package",
+            "setup.cfg",
+            "[metadata]\nname=demo\nversion=1.0.0",
+        ),
+    ] {
+        let path = dir.path().join(manifest);
+        std::fs::write(&path, body).unwrap();
+        let path = path.canonicalize().unwrap();
+        let h = Harness::with_config(|c| c.allow_files.push(path.clone())).await;
+        h.ok("analyze_file", json!({"file_path": path})).await;
+        let error = h.err(tool, json!({"package_path":path})).await;
+        assert!(error.contains("outside"), "{error}");
+        assert!(!error.contains("private.js"));
+    }
+}
+
+#[tokio::test]
+async fn review_automatic_excerpts_and_rules_exclude_assignment_values() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("strings");
+    let h = Harness::new().await;
+    std::fs::write(&path, b"password=$ tool auth private-token\0token=https://secret.example.org/hidden\0plain marker value\0").unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let excerpts = overview["interesting_strings"].to_string();
+    assert!(
+        !excerpts.contains("private-token") && !excerpts.contains("secret.example.org"),
+        "{excerpts}"
+    );
+    std::fs::write(&path, b"password=hunter2\0plain marker value\0").unwrap();
+    let (digest, _) = h
+        .ok(
+            "llm_analyze_file",
+            json!({"file_path":path,"max_strings":1}),
+        )
+        .await;
+    assert_eq!(digest["key_strings"], json!(["plain marker value"]));
+}
+
+#[tokio::test]
+async fn review_ranks_local_and_ip_endpoints_and_filters_tracker_labels() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("strings");
+    let h = Harness::new().await;
+    std::fs::write(
+        &path,
+        b"http://127.0.0.1:8080/app\0http://localhost/path\0plain marker value\0",
+    )
+    .unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let excerpts = overview["interesting_strings"].to_string();
+    assert!(
+        excerpts.contains("127.0.0.1:8080/app") && excerpts.contains("localhost/path"),
+        "{excerpts}"
+    );
+    for category in ["generic", "file_string"] {
+        let request = json!({"file_path":path,"category":category,"query":"plain marker"});
+        let (indexed, _) = h.ok("search_strings", request.clone()).await;
+        let mut args = request;
+        args["encoding"] = "ascii".into();
+        let (rescanned, _) = h.ok("search_strings", args).await;
+        assert_eq!(indexed["total"], 1);
+        assert_eq!(rescanned["total"], indexed["total"], "{category}");
+    }
+}

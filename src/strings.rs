@@ -1,5 +1,3 @@
-mod highlights;
-
 use anyhow::Result;
 use encoding_rs::{UTF_16BE, UTF_16LE};
 use regex::bytes::Regex;
@@ -9,6 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::LazyLock;
+
+mod highlights;
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtractedStrings {
@@ -427,7 +427,19 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         .collect()
 });
 
-/// The category of `s`: the first pattern that matches.
+/// Inspect all assignment patterns even if a URL or email matched first.
+pub(crate) fn credential_assignment(text: &str) -> Option<&'static str> {
+    if !text.contains(['=', ':']) {
+        return None;
+    }
+    CATEGORY_PATTERNS.iter().find_map(|(pattern, label)| {
+        (matches!(*label, "Password" | "Secret/Token" | "API Key")
+            && pattern.is_match(text.as_bytes()))
+        .then_some(*label)
+    })
+}
+
+/// The first matching category.
 pub(crate) fn category_of(s: &str) -> Option<&'static str> {
     // Compiling these patterns for every extracted string dominated string
     // extraction (about 2.6 ms per string), so they are compiled once.

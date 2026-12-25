@@ -52,9 +52,12 @@ impl PathPolicy {
     }
 
     pub(crate) fn with_files(mut self, files: &[PathBuf]) -> Self {
-        // Never drop a failed grant and accidentally make the scope unrestricted.
-        // CLI grants are validated and canonicalized before this point.
-        self.allow_roots.extend(files.iter().cloned());
+        // Library callers may pass relative paths. A failed grant must remain
+        // restrictive, so never drop the last entry on a resolution error.
+        self.allow_roots.extend(files.iter().map(|file| {
+            let expanded = expand_tilde(&file.to_string_lossy()).unwrap_or_else(|_| file.clone());
+            std::fs::canonicalize(&expanded).unwrap_or(expanded)
+        }));
         self
     }
 
@@ -444,6 +447,15 @@ mod tests {
             .resolve(&fifo.to_string_lossy(), "File", Expect::File)
             .unwrap_err();
         assert!(error.contains("named pipe"), "{error}");
+    }
+
+    #[test]
+    fn file_only_policy_resolves_relative_grants_and_stays_restricted() {
+        let policy = PathPolicy::default().with_files(&[PathBuf::from("Cargo.toml")]);
+        assert!(policy.resolve("Cargo.toml", "File", Expect::File).is_ok());
+        assert!(policy.resolve("src/lib.rs", "File", Expect::File).is_err());
+        let policy = PathPolicy::default().with_files(&[PathBuf::from("nonexistent-file")]);
+        assert!(policy.resolve("Cargo.toml", "File", Expect::File).is_err());
     }
 
     #[test]

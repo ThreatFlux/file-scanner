@@ -111,7 +111,7 @@ file-scanner file.bin --format yaml
 From this checkout, install and verify a native Codex server with access to one directory.
 
 ```bash
-python3 scripts/install-mcp.py --allow-root "$HOME/samples"
+python3 scripts/install-mcp.py --allow-root "$PWD"
 ```
 
 Use `--allow-file /absolute/path` to grant one file or `--verify-only` to test without changing Codex.

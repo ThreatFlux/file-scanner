@@ -8,7 +8,8 @@ pub struct BuildIdentity {
     pub language: String,
     pub product: String,
     pub compiler: String,
-    pub module: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub command: String,
     pub version: Option<String>,
     pub repository: Option<String>,
@@ -65,10 +66,43 @@ fn parse_record(offset: usize, data: &[u8]) -> Option<BuildIdentity> {
         .strip_suffix(MOD_END)?;
     let mut lines = std::str::from_utf8(module_data).ok()?.lines();
     let command = field(lines.next()?.strip_prefix("path\t")?)?;
-    let mut parts = lines.next()?.strip_prefix("mod\t")?.split('\t');
-    let module = field(parts.next()?)?;
-    let version = field(parts.next()?).filter(|s| s != "(devel)");
-    let repository = module.strip_prefix("github.com/").and_then(|path| {
+    let mut identity = BuildIdentity {
+        product: command.rsplit('/').next().unwrap_or(&command).to_owned(),
+        language: "Go".into(),
+        compiler,
+        module: None,
+        command,
+        version: None,
+        repository: None,
+        revision: None,
+        modified: None,
+        os: None,
+        arch: None,
+        vcs_time: None,
+        build_date: None,
+        source: "embedded_go_buildinfo".into(),
+        offset,
+    };
+    // Go programs built from individual files may have no main module.
+    // Dispatch by record type so their first build setting is retained.
+    for line in lines {
+        if let Some(main) = line.strip_prefix("mod\t") {
+            let mut parts = main.split('\t');
+            let module = field(parts.next()?)?;
+            identity.repository = repository_name(&module);
+            identity.module = Some(module);
+            identity.version = parts.next().and_then(field).filter(|s| s != "(devel)");
+        } else if let Some((key, value)) =
+            line.strip_prefix("build\t").and_then(|s| s.split_once('='))
+        {
+            apply_setting(&mut identity, key, value);
+        }
+    }
+    Some(identity)
+}
+
+fn repository_name(module: &str) -> Option<String> {
+    module.strip_prefix("github.com/").and_then(|path| {
         let mut parts = path.split('/');
         let (owner, repo) = (parts.next()?, parts.next()?);
         [owner, repo]
@@ -81,54 +115,34 @@ fn parse_record(offset: usize, data: &[u8]) -> Option<BuildIdentity> {
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
             })
             .then(|| format!("github.com/{owner}/{repo}"))
-    });
-    let mut identity = BuildIdentity {
-        product: command.rsplit('/').next().unwrap_or(&command).to_owned(),
-        language: "Go".into(),
-        compiler,
-        module,
-        command,
-        version,
-        repository,
-        revision: None,
-        modified: None,
-        os: None,
-        arch: None,
-        vcs_time: None,
-        build_date: None,
-        source: "embedded_go_buildinfo".into(),
-        offset,
-    };
-    for line in lines {
-        let Some((key, value)) = line.strip_prefix("build\t").and_then(|s| s.split_once('='))
-        else {
-            continue;
-        };
-        match key {
-            "vcs.revision"
-                if matches!(value.len(), 40 | 64)
-                    && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                identity.revision = field(value);
-            }
-            "vcs.modified" => identity.modified = value.parse().ok(),
-            "GOOS" => identity.os = field(value),
-            "GOARCH" => identity.arch = field(value),
-            "vcs.time" => identity.vcs_time = field(value),
-            "-ldflags" => {
-                for flag in value.trim_matches('"').split_ascii_whitespace() {
-                    if let Some((_, date)) = flag.split_once(".Date=") {
-                        if date.len() == 10 && date.bytes().all(|c| c.is_ascii_digit() || c == b'-')
-                        {
-                            identity.build_date = field(date);
-                        }
-                    }
-                }
-            }
-            _ => {}
+    })
+}
+
+fn linker_date(value: &str) -> Option<String> {
+    value
+        .trim_matches('"')
+        .split_ascii_whitespace()
+        .find_map(|flag| {
+            let (_, date) = flag.split_once(".Date=")?;
+            (date.len() == 10 && date.bytes().all(|c| c.is_ascii_digit() || c == b'-'))
+                .then(|| date.to_owned())
+        })
+}
+
+fn apply_setting(identity: &mut BuildIdentity, key: &str, value: &str) {
+    match key {
+        "vcs.revision"
+            if matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            identity.revision = field(value);
         }
+        "vcs.modified" => identity.modified = value.parse().ok(),
+        "GOOS" => identity.os = field(value),
+        "GOARCH" => identity.arch = field(value),
+        "vcs.time" => identity.vcs_time = field(value),
+        "-ldflags" => identity.build_date = linker_date(value),
+        _ => {}
     }
-    Some(identity)
 }
 
 pub(super) fn read_go_build(bytes: &[u8]) -> Option<BuildIdentity> {
@@ -146,6 +160,23 @@ pub(super) fn read_go_build(bytes: &[u8]) -> Option<BuildIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_command_without_module_preserves_first_build_setting() {
+        let mut data = MAGIC.to_vec();
+        data.extend([8, 2]);
+        data.resize(32, 0);
+        data.extend(b"\x08go1.26.1");
+        let body = b"path\tcommand-line-arguments\nbuild\tGOOS=linux\nbuild\tGOARCH=amd64\n";
+        data.push(u8::try_from(body.len() + 32).unwrap());
+        data.extend(MOD_START);
+        data.extend(body);
+        data.extend(MOD_END);
+        let build = read_go_build(&data).unwrap();
+        assert_eq!(build.os.as_deref(), Some("linux"));
+        assert_eq!(build.arch.as_deref(), Some("amd64"));
+        assert!(build.repository.is_none() && build.version.is_none());
+    }
 
     #[test]
     fn parses_inline_metadata_and_rejects_incomplete_records() {

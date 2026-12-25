@@ -292,7 +292,8 @@ jobs:
         run: |
           echo "📊 Current memory and swap:"
           free -h
-          if sudo swapon --noheadings --show=NAME | grep -qx "/swapfile"; then
+          active_swap=$(sudo swapon --noheadings --show=NAME)
+          if grep -qx "/swapfile" <<< "$active_swap"; then
             echo "ℹ️ Existing /swapfile is already active; reusing it"
           else
             if [ -f /swapfile ]; then
@@ -421,7 +422,8 @@ jobs:
           # Generate coverage for main package only, not entire workspace
           # This reduces memory usage and build time significantly
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --locked --all-features --lib --bins --no-report -- --skip signature::tests::
+          # Include the end-to-end profile, evidence and path policy cases.
+          cargo llvm-cov --locked --all-features --lib --bins --test mcp_tools_analyze_test --no-report -- --skip signature::tests::
           cargo llvm-cov --locked --all-features --lib --bins --no-report -- signature::tests:: --test-threads=1
           cargo llvm-cov report --lcov --output-path lcov.info
           test -s lcov.info

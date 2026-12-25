@@ -25,7 +25,7 @@ use crate::{
     hash::{calculate_all_hashes, Hashes},
     hexdump::{generate_hex_dump, HexDumpOptions},
     mcp_server::{
-        state::{mark_section, SectionCache},
+        state::{mark_section, FileIdentity, SectionCache},
         tools_formats::{detect_file_kind, format_overview},
     },
     metadata::FileMetadata,
@@ -230,7 +230,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .unwrap_or_default();
     let key = match name {
         "metadata" => format!("metadata:{path}:{mtime_ns}"),
-        "strings" => format!("strings:r2:min={}", options.min),
+        "strings" => format!("strings:r3:min={}", options.min),
         "entropy" => "entropy:r2".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
@@ -253,7 +253,7 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         "signatures" => "signatures:r2".to_string(),
         // The parser routes a file by the class of its name (a Java archive
         // or class name is read as one, whatever the bytes are).
-        "binary_info" => format!("binary_info:r2{arch}:name={}", name_class(path)),
+        "binary_info" => format!("binary_info:r3{arch}:name={}", name_class(path)),
         // Everything built from the symbol table or the parsed binary.
         "symbols" | "control_flow" | "vulnerabilities" | "code_quality" | "disassembly"
         | "call_graph" => format!("{name}{arch}"),
@@ -1132,6 +1132,7 @@ pub(super) struct Engine<'a> {
     cache: &'a SectionCache,
     sha: &'a str,
     ctx: Ctx<'a>,
+    version: Option<FileIdentity>,
     /// Sections answered from the cache.
     pub cached: usize,
     /// Sections computed (and stored).
@@ -1156,6 +1157,7 @@ impl<'a> Engine<'a> {
             cache_enabled,
             cache,
             sha,
+            version: FileIdentity::stat(ctx.path),
             ctx,
             cached: 0,
             computed: 0,
@@ -1170,9 +1172,22 @@ impl<'a> Engine<'a> {
         self.ctx.disassembly()
     }
 
+    // Fail closed on disappearance or replacement, including when a cache
+    // hit would otherwise make the analysis appear to have succeeded.
+    fn verify_version(&self) -> Result<(), Failure> {
+        self.version
+            .as_ref()
+            .ok_or_else(|| {
+                Failure::Error("Cannot establish file identity. Retry with a stable copy.".into())
+            })?
+            .verify(self.ctx.path)
+            .map_err(Failure::Error)
+    }
+
     /// The section: from the cache when this unchanged file has it, otherwise
     /// computed, stored and returned. A failure is not stored.
     pub(super) fn load(&mut self, planned: &Planned) -> SectionResult {
+        self.verify_version()?;
         if planned.cacheable {
             if let Some(hit) = self.cache.get(self.sha, &planned.key) {
                 self.cached += 1;
@@ -1184,6 +1199,7 @@ impl<'a> Engine<'a> {
         let ctx = &mut self.ctx;
         let name = planned.name;
         let value = contain(name, || ctx.compute(name))?;
+        self.verify_version()?;
         self.computed += 1;
         if !planned.cacheable {
             return Ok(Arc::new(value));

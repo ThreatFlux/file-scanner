@@ -13,13 +13,52 @@ const MAX_VALUE: usize = 144;
 // in particular in Go binaries, where the strings are stored back to back.
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-    r"(?P<url>https?://(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,15}(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
+    r"(?P<url>(?i:https?)://(?:(?i:localhost)\b|(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,15})(?::[0-9]{1,5})?(?:/[A-Za-z0-9_./~-]{0,96})?)",
     r"|(?P<build>(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d{1,3}\.\d{1,3}|[Vv]ersion=\d+\.\d+\.\d+|github\.com/[\w.-]+/[\w.-]+(?:/v\d+)?/cmd/[\w.-]+))",
     r"|(?P<config>[A-Z][A-Z0-9]{1,23}(?:_[A-Z0-9]{1,24}){0,3}_(?:TOKEN|KEY|HOST|PROXY|CONFIG|ENDPOINT|DEBUG|URL|PASSWORD|SECRET))",
     r"|(?P<command>(?:^|\$ )(?:[a-z][\w.-]{1,19} [a-z][a-z-]{1,20} (?:[a-z-][\w-]*|--[\w-]+))(?: --[\w-]+)?)",
     r"|(?P<shell>(?i:(?:\b(?:powershell(?:\.exe)?|cmd\.exe|curl|wget|ssh|sudo)|/bin/(?:ba)?sh)\s+[-/][-\w./]{1,60}))",
 )).expect("fixed highlight patterns")
 });
+
+fn token_kind(captures: &regex::Captures<'_>) -> Option<(u8, &'static str)> {
+    if let Some(url) = captures.name("url") {
+        let host = url.as_str().split_once("://")?.1.split([':', '/']).next()?;
+        if host.bytes().all(|c| c == b'.' || c.is_ascii_digit()) {
+            host.parse::<std::net::Ipv4Addr>().ok()?;
+        }
+        return Some((0, "URL"));
+    }
+    if captures.name("build").is_some() {
+        return Some((1, "Build"));
+    }
+    if captures.name("config").is_some() {
+        return Some((2, "Environment Variable"));
+    }
+    if let Some(command) = captures.name("command") {
+        if !command.as_str().starts_with("$ ") && !command.as_str().contains(" --") {
+            return None;
+        }
+    }
+    Some((3, "Command"))
+}
+
+// Concatenated string tables can turn versions into IPs and SSH algorithm
+// identifiers into email addresses.
+fn address_span(text: &str, category: &str, start: usize, end: usize) -> bool {
+    let boundary = |c: char| c.is_ascii_whitespace() || "[]()<>:,;=\"'".contains(c);
+    if !text[..start].chars().next_back().is_none_or(boundary)
+        || !text[end..].chars().next().is_none_or(boundary)
+    {
+        return false;
+    }
+    let value = &text[start..end];
+    match category {
+        "IP Address" => value.parse::<std::net::Ipv4Addr>().is_ok(),
+        "Email" => !value.starts_with('%') && !value.contains("@openssh."),
+        _ => false,
+    }
+}
 
 /// First by quality, then by offset. Candidates are bounded even on inputs
 /// with millions of unique strings.
@@ -77,30 +116,29 @@ impl Highlights {
         text: &str,
         category: Option<&'static str>,
     ) {
+        // A URL or a command may itself be the secret. Check the complete
+        // printable run before extracting spans, regardless of primary label.
+        if let Some(label) = super::credential_assignment(text) {
+            if text.len() <= MAX_VALUE {
+                self.insert((9, label), 0, base, encoding, "[redacted assignment]");
+            }
+            return;
+        }
         let stride = if encoding == StringEncoding::Ascii {
             1
         } else {
             2
         };
-        let offset = |i| base + i * stride;
-        if text.len() >= 7 && (text.contains(['/', '_', '.', '=', ' '])) {
+        if text.len() >= 7 && text.contains(['/', '_', '.', '=', ' ']) {
             for captures in TOKENS.captures_iter(text).take(64) {
                 let token = captures.get(0).expect("matched token");
-                let value = token.as_str();
-                let (kind, value) = if captures.name("url").is_some() {
-                    ((0, "URL"), value.trim_end_matches(['.', '-']))
-                } else if captures.name("build").is_some() {
-                    ((1, "Build"), value)
-                } else if captures.name("config").is_some() {
-                    ((2, "Environment Variable"), value)
+                let Some(kind) = token_kind(&captures) else {
+                    continue;
+                };
+                let value = if kind.1 == "URL" {
+                    token.as_str().trim_end_matches(['.', '-'])
                 } else {
-                    if captures.name("command").is_some()
-                        && !value.starts_with("$ ")
-                        && !value.contains(" --")
-                    {
-                        continue;
-                    }
-                    ((3, "Command"), value)
+                    token.as_str()
                 };
                 let embedded =
                     token.start() > 0 && text.as_bytes()[token.start() - 1].is_ascii_alphanumeric();
@@ -108,57 +146,56 @@ impl Highlights {
                     + u8::from(embedded)
                     + u8::from(text.len() > 512)
                     + 2 * u8::from(value.contains("LICENSE") || value.contains("/licenses/"));
-                self.insert(kind, quality, offset(token.start()), encoding, value);
+                self.insert(
+                    kind,
+                    quality,
+                    base + token.start() * stride,
+                    encoding,
+                    value,
+                );
             }
         }
-        let Some(category) = category else { return };
+        if let Some(category) = category {
+            self.observe_category(base, stride, encoding, text, category);
+        }
+    }
+
+    fn observe_category(
+        &mut self,
+        base: usize,
+        stride: usize,
+        encoding: StringEncoding,
+        text: &str,
+        category: &'static str,
+    ) {
         let rank = match category {
             "IP Address" => 4,
             "Email" => 5,
             "File Path" => 6,
             "Version" | "Copyright" => 7,
             "Error/Warning" => 8,
-            // Don't echo credential values into automatic summaries.
-            "Password" | "API Key" | "Secret/Token" => {
-                if text.len() <= MAX_VALUE {
-                    self.insert((9, category), 0, base, encoding, "[redacted assignment]");
-                }
-                return;
-            }
             _ => return,
         };
-        if let Some((start, end)) = super::category_span(text) {
-            let value = &text[start..end];
-            // Concatenated string tables often turn versions into IPs and
-            // SSH algorithm identifiers into email addresses.
-            if matches!(category, "IP Address" | "Email") {
-                let boundary = |c: char| c.is_ascii_whitespace() || "[]()<>:,;=\"'".contains(c);
-                if text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| !boundary(c))
-                    || text[end..].chars().next().is_some_and(|c| !boundary(c))
-                    || (category == "IP Address" && value.parse::<std::net::Ipv4Addr>().is_err())
-                    || (category == "Email"
-                        && (value.starts_with('%') || value.contains("@openssh.")))
-                {
-                    return;
-                }
-            }
-            if matches!(category, "Error/Warning" | "Version" | "Copyright") && start != 0 {
-                return;
-            }
-            let noisy = value.contains("/vendor/")
-                || value.contains("/pkg/mod/")
-                || value.contains("github.com/");
-            self.insert(
-                (rank, category),
-                u8::from(noisy),
-                offset(start),
-                encoding,
-                value,
-            );
+        let Some((start, end)) = super::category_span(text) else {
+            return;
+        };
+        if matches!(category, "IP Address" | "Email") && !address_span(text, category, start, end) {
+            return;
         }
+        if rank >= 7 && start != 0 {
+            return;
+        }
+        let value = &text[start..end];
+        let noisy = ["/vendor/", "/pkg/mod/", "github.com/"]
+            .iter()
+            .any(|s| value.contains(s));
+        self.insert(
+            (rank, category),
+            u8::from(noisy),
+            base + start * stride,
+            encoding,
+            value,
+        );
     }
 
     pub(super) fn finish(self) -> Vec<FoundString> {

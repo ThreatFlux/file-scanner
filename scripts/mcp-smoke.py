@@ -102,17 +102,27 @@ def exchange(binary, fixture, cache_dir):
     return run_session(binary, fixture.parent, cache_dir, requests_for(fixture))
 
 
+def validate_scope_args(args):
+    flags = {"--allow-root", "--allow-file", "--release-catalog"}
+    if len(args) % 2 or not ({"--allow-root", "--allow-file"} & set(args[::2])):
+        raise ValueError("Expected scoped stdio arguments")
+    for flag, path in zip(args[::2], args[1::2]):
+        if flag not in flags or not Path(path).is_absolute():
+            raise ValueError("Only absolute local scope and catalog paths are supported")
+
+
 def run_session(binary, root, cache_dir, messages, *, server_args=None):
     """Send `messages` in order to one `mcp-stdio` server confined to `root`; answers by id."""
     binary = Path(binary).resolve(strict=True)
-    if binary.name not in ("file-scanner", "file-scanner.exe") or not binary.is_file():
+    if binary.name != ("file-scanner.exe" if os.name == "nt" else "file-scanner") or not binary.is_file():
         raise ValueError("Pass a local file-scanner build artifact")
     env = dict(os.environ, FILE_SCANNER_CACHE_DIR=str(cache_dir))
     # Only local operator-supplied arguments. Never interpolate the sample or
     # output into a shell command. Each wait is bounded.
     args = ["--allow-root", str(root)] if server_args is None else server_args
+    validate_scope_args(args)
     server = subprocess.Popen(  # nosec B603
-        [str(binary), "mcp-stdio", *args], cwd=binary.parent,
+        ["./file-scanner", "mcp-stdio", *args], cwd=binary.parent,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, shell=False, env=env,
     )

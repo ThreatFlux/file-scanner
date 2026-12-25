@@ -76,3 +76,45 @@ impl ReleaseCatalog {
         self.0.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_enforces_digest_label_and_size_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        let reference = "A".repeat(64);
+        let record = json!({"repository":"org/tool", "tag":"v1", "asset":"tool",
+            "asset_sha256":reference, "sha256":reference});
+        let load = |rows: serde_json::Value| {
+            std::fs::write(&path, rows.to_string()).unwrap();
+            ReleaseCatalog::load(&path)
+        };
+        let valid = load(json!([record])).unwrap();
+        assert!(valid.lookup(&reference.to_ascii_lowercase()).is_some());
+        assert!(valid.lookup(&"0".repeat(64)).is_none());
+        assert!(load(json!([record, record])).is_err());
+        for (field, value) in [
+            ("sha256", "x".repeat(64)),
+            ("asset_sha256", "b".repeat(64)),
+            ("tag", "é".repeat(129)),
+            ("asset", "bad\u{85}name".into()),
+            ("repository", String::new()),
+            ("unexpected", "x".into()),
+        ] {
+            let mut bad = record.clone();
+            bad[field] = value.into();
+            assert!(load(json!([bad])).is_err(), "{field}");
+        }
+        let mut member = record;
+        member["member"] = "bin/tool".into();
+        member["asset_sha256"] = "0".repeat(64).into();
+        assert!(load(json!([member])).is_ok());
+        File::create(&path).unwrap().set_len((4 << 20) + 1).unwrap();
+        assert!(ReleaseCatalog::load(&path).is_err());
+        assert!(ReleaseCatalog::load(dir.path()).is_err());
+    }
+}

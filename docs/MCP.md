@@ -75,7 +75,7 @@ which do not expand it.
 From this checkout, use Python 3.9+, the repository's Rust toolchain and the Codex CLI on PATH.
 
 ```bash
-python3 scripts/install-mcp.py --allow-root "$HOME/samples"
+python3 scripts/install-mcp.py --allow-root "$PWD"
 ```
 
 The installer builds the locked release for the Rust host architecture, checks the stdio handshake, all
@@ -90,6 +90,9 @@ registration, including its existing settings.
 - The installer defaults to the current directory only when no scope is supplied. To allow one download,
   pass `--allow-file "$HOME/Downloads/sample"`. Combine repeated file or directory grants as needed.
   A grant follows the canonical path. Replacing the file at that path changes which bytes it permits.
+  npm and Python manifest scans read sibling files and require a directory grant covering the package.
+  The scanner rechecks the file version and digest before reporting a provenance comparison. If the
+  file changes during analysis, retry with a stable copy.
 - Scope flags override `FILE_SCANNER_ALLOWED_ROOTS`. Bare server commands with neither flags nor that
   environment variable allow all readable paths. File grants and analysis profiles are unavailable in
   the metadata-only `bwrap` isolation mode.
@@ -466,7 +469,7 @@ Start here. Triage overview of a file or directory.
 | Argument | Notes |
 | --- | --- |
 | `file_path`* | Absolute path of a file, or of a directory (triage table). |
-| `profile` | One of `quick`, `triage`, `deep`, `forensic`. Applies to one file. Choose a profile or explicit sections. |
+| `profile` | Choose `quick`, `triage`, `deep`, `forensic`. One file only. Omit explicit sections. |
 | `expected_sha256` | Optional 64-digit hexadecimal digest of the file itself, independent of the operator catalog. |
 | `sections` | Names to run (listed below the table). |
 | `all` | Run every section; return summaries only. |
@@ -485,10 +488,10 @@ Section names: `metadata`, `hashes`, `strings`, `hex_dump`, `binary_info`, `sign
 
 | Profile | What it runs |
 | --- | --- |
-| `quick` | Default overview, including signature, entropy, build identity when available, and ranked string excerpts. No threat rules. |
+| `quick` | Overview with signature, entropy, available build metadata and ranked strings. No threat rules. |
 | `triage` | Quick plus built-in threat rules, sorted findings, severity, reasons and first matching offsets. |
 | `deep` | Overview plus enhanced threat detection, dependency analysis, behavioral patterns and YARA indicators. |
-| `forensic` | All 19 sections with compact counts, findings, errors and applicability notes. Use `query_analysis` to inspect rows. |
+| `forensic` | All 19 sections with counts, findings and errors. Use `query_analysis` to inspect rows. |
 
 ```json
 {"name":"analyze_file","arguments":{"file_path":"/samples/app","profile":"triage"}}
@@ -644,7 +647,8 @@ Both string tools accept `query` or `filter`, a regex string or `regex: true` al
 both. Empty filtered file results suggest a runnable follow-up. To combine a separate literal and regex use
 `search_strings`.
 
-Lists by section: `strings` (strings, highlights); `binary_info` (sections, imports, exports); `symbols` (functions, imports, exports,
+Lists by section: `strings` (strings, highlights); `binary_info` (sections, imports, exports);
+`symbols` (functions, imports, exports,
 global_variables, cross_references); `control_flow` (functions); `vulnerabilities`; `code_quality` (functions,
 quality_issues); `dependencies` (dependencies, compliance_issues); `entropy` (sections, high_entropy_regions);
 `disassembly` (functions, instructions, suspicious_patterns); `call_graph` (functions, edges,

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build, check and register a local File Scanner stdio server with Codex."""
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -10,9 +11,9 @@ import re
 import runpy
 import shutil
 import stat
-import subprocess
 import sys
 import tarfile
+import unicodedata
 import tempfile
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -53,16 +54,24 @@ def member_hash(path, member):
     """Stream exactly one regular member. Archive paths are never written to disk."""
     check_member(member)
     if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            found = [item for item in archive.infolist() if item.filename == member]
-            if len(found) != 1:
-                raise ValueError("Expected exactly one matching ZIP member")
-            item = found[0]
-            if (item.is_dir() or item.file_size > MAX_BYTES
-                    or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
-                raise ValueError("Invalid ZIP member type or size")
-            with archive.open(item) as stream:
-                return digest(stream)
+        return zip_member_hash(path, member)
+    return tar_member_hash(path, member)
+
+
+def zip_member_hash(path, member):
+    with zipfile.ZipFile(path) as archive:
+        found = [item for item in archive.infolist() if item.filename == member]
+        if len(found) != 1:
+            raise ValueError("Expected exactly one matching ZIP member")
+        item = found[0]
+        if (item.is_dir() or item.file_size > MAX_BYTES
+                or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
+            raise ValueError("Invalid ZIP member type or size")
+        with archive.open(item) as stream:
+            return digest(stream)
+
+
+def tar_member_hash(path, member):
     # Bound the cumulative uncompressed data, including skipped entries.
     result = None
     with tarfile.open(path, "r|*") as archive:
@@ -93,16 +102,19 @@ def github(url):
     return response
 
 
-def release_entry(repository, tag, asset, member):
-    """Only user-selected public GitHub releases. Never look up data from a sample."""
+def validate_release(repository, tag, asset, member):
+    """Match the UTF-8 byte and Unicode control limits enforced by Rust."""
     for value in [repository, tag, asset, member]:
-        if not value or len(value) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        if not value or len(value.encode("utf-8")) > 256 or any(unicodedata.category(c) == "Cc" for c in value):
             raise ValueError("Invalid catalog field")
     if (not re.fullmatch(r"[\w.-]+/[\w.-]+", repository, flags=re.ASCII)
             or "/" in asset or any(s in (".", "..") for s in [*repository.split("/"), tag, asset])):
         raise ValueError("Use OWNER/REPO, an exact tag and an exact asset name")
     if member != "-":
         check_member(member)
+
+
+def release_asset(repository, tag, asset):
     suffix = quote(tag, safe="")
     with github(f"https://api.github.com/repos/{repository}/releases/tags/{suffix}") as response:
         raw = response.read((4 << 20) + 1)
@@ -115,7 +127,14 @@ def release_entry(repository, tag, asset, member):
     advertised = assets[0].get("digest") or ""
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", advertised) or assets[0]["size"] > MAX_BYTES:
         raise ValueError("GitHub must publish a SHA-256 for an asset up to 512 MiB")
-    reference = advertised.split(":")[1]
+    return advertised.split(":")[1], assets[0]["size"]
+
+
+def release_entry(repository, tag, asset, member):
+    """Only user-selected public GitHub releases. Never look up data from a sample."""
+    validate_release(repository, tag, asset, member)
+    reference, size = release_asset(repository, tag, asset)
+    suffix = quote(tag, safe="")
     entry = dict(repository=repository, tag=tag, asset=asset, asset_sha256=reference, sha256=reference)
     if member == "-":
         return entry
@@ -124,7 +143,7 @@ def release_entry(repository, tag, asset, member):
         path = Path(directory) / "asset"
         with github(url) as response, path.open("xb") as out:
             actual = digest(response, out)
-        if actual != reference or path.stat().st_size != assets[0]["size"]:
+        if actual != reference or path.stat().st_size != size:
             raise ValueError("Downloaded asset differs from GitHub's published digest or size")
         entry.update(member=member, sha256=member_hash(path, member))
     return entry
@@ -167,8 +186,34 @@ def verify(binary, args):
             raise RuntimeError("Single-file boundary failed")
 
 
+async def run_tool(program, args, *, capture, timeout):
+    # Only these local tools may run. Avoid a shell, relative PATH entries,
+    # sample-derived executable names and inherited working directories.
+    if program not in {"cargo", "rustc", "codex"}:
+        raise ValueError("Unknown installer tool")
+    exe = shutil.which(program)
+    if not exe or not Path(exe).is_absolute():
+        raise ValueError(f"Missing absolute path to {program}")
+    pipe = asyncio.subprocess.PIPE if capture else None
+    child = await asyncio.create_subprocess_exec(exe, *args, cwd=ROOT, stdout=pipe)
+    try:
+        output, _ = await asyncio.wait_for(child.communicate(), timeout)
+    except asyncio.TimeoutError as error:
+        if child.returncode is None:
+            child.kill()
+        await child.wait()
+        raise RuntimeError(f"{program} timed out") from error
+    if child.returncode:
+        raise RuntimeError(f"{program} exited with status {child.returncode}")
+    return output.decode() if output else ""
+
+
+def invoke(program, *args, capture=True, timeout=30):
+    return asyncio.run(run_tool(program, args, capture=capture, timeout=timeout))
+
+
 def configured(name):
-    entries = json.loads(subprocess.check_output(["codex", "mcp", "list", "--json"], timeout=30))
+    entries = json.loads(invoke("codex", "mcp", "list", "--json"))
     return next((entry for entry in entries if entry["name"] == name), None)
 
 
@@ -181,11 +226,11 @@ def register(name, binary, args, replace):
                 and transport.get("command") == command[0] and transport.get("args") == command[1:])
 
     old = configured(name)
-    if matches(old):
+    if not replace and matches(old):
         return
     if old and not replace:
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
-    subprocess.run(["codex", "mcp", "add", name, "--", *command], check=True, timeout=30)
+    invoke("codex", "mcp", "add", name, "--", *command, capture=False)
     if not matches(configured(name)):
         raise RuntimeError("Codex did not report the expected stdio registration")
 
@@ -208,7 +253,7 @@ def install_file(source, root, executable=False):
     return dest
 
 
-def main():
+def parse_options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", default="file-scanner")
     parser.add_argument("--binary", type=Path, help="Trusted local build. Default builds the native release.")
@@ -231,39 +276,51 @@ def main():
         parser.error("--catalog-only requires --github-release")
     if not (options.verify_only or options.catalog_only) and not shutil.which("codex"):
         parser.error("Codex CLI is required for registration. Use --verify-only to check the server alone.")
+    return options
+
+
+def prepare_catalog(options):
     entries = [release_entry(*spec) for spec in options.github_release]
     if len({entry["sha256"] for entry in entries}) != len(entries):
-        parser.error("Duplicate file digest in release catalog")
+        raise ValueError("Duplicate file digest in release catalog")
     payload = json.dumps(entries, indent=2) + "\n"
     if len(payload) > 4 << 20:
-        parser.error("Catalog exceeds 4 MiB")
+        raise ValueError("Catalog exceeds 4 MiB")
+    return payload if entries else None
+
+
+def native_binary():
+    metadata = json.loads(invoke("cargo", "metadata", "--format-version=1", "--locked", "--no-deps"))
+    target = Path(metadata["target_directory"])
+    rustc = invoke("rustc", "-vV")
+    native = next((line[6:] for line in rustc.splitlines() if line.startswith("host: ")), "")
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)+", native):
+        raise ValueError("Invalid Rust host target")
+    invoke("cargo", "build", "--locked", "--release", "--target", native,
+           "--bin", "file-scanner", capture=False, timeout=3600)
+    return target / native / "release" / EXE
+
+
+def main():
+    options = parse_options()
+    payload = prepare_catalog(options)
     if options.catalog_only:
         with options.catalog_only.open("x", encoding="utf-8") as out:
             out.write(payload)
-        print(f"Wrote {len(entries)} release(s) to {options.catalog_only}")
+        print(f"Wrote {len(options.github_release)} release(s) to {options.catalog_only}")
         return
     args = scopes(options.allow_root, options.allow_file)
     host = f"{platform.system().lower()}-{platform.machine().lower()}"
-    binary = options.binary
-    if not binary:
-        metadata = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--format-version=1", "--locked", "--no-deps"], cwd=ROOT))
-        target = Path(metadata["target_directory"])
-        rustc = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
-        native = next(line[6:] for line in rustc.splitlines() if line.startswith("host: "))
-        subprocess.run(["cargo", "build", "--locked", "--release", "--target", native,
-                        "--bin", "file-scanner"], cwd=ROOT, check=True)
-        binary = target / native / "release" / EXE
-    binary = binary.expanduser().resolve(strict=True)
+    binary = (options.binary or native_binary()).expanduser().resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory:
         catalog = Path(directory) / "releases.json"
         if options.release_catalog:
             existing = options.release_catalog.expanduser().resolve(strict=True)
             if not existing.is_file() or existing.stat().st_size > 4 << 20:
-                parser.error("Expected a regular catalog file up to 4 MiB")
+                raise ValueError("Expected a regular catalog file up to 4 MiB")
             # Stage a snapshot. The server validates this exact copy at startup.
             shutil.copyfile(existing, catalog)
-        elif entries:
+        elif payload:
             catalog.write_text(payload, encoding="utf-8")
         if catalog.exists():
             args.extend(["--release-catalog", str(catalog)])
@@ -283,6 +340,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError,
+    except (KeyError, ValueError, OSError, RuntimeError,
             tarfile.TarError, zipfile.BadZipFile) as error:
         sys.exit(f"Installation failed. {error}")

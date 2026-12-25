@@ -56,7 +56,7 @@ pub struct StateConfig {
     pub cache_max_bytes: u64,
     /// Byte bound of the section files on disk (0: sections stay in memory).
     pub section_disk_max_bytes: u64,
-    /// Directories every tool path must be under (empty: no limit).
+    /// Allowed directory trees. Access is unrestricted only if both grant lists are empty.
     pub allow_roots: Vec<PathBuf>,
     /// Individual file paths explicitly granted by the operator.
     pub allow_files: Vec<PathBuf>,
@@ -1280,8 +1280,14 @@ impl ServerState {
     /// directories it never enters (`node_modules`, `.git` and the like) are
     /// left out (see [`PathPolicy::check_tree_skipping`]).
     pub fn check_package_tree(&self, dir: &std::path::Path) -> Result<(), String> {
+        // A manifest expands to its entire parent, even for library calls.
+        // Authorize that derived target before walking, fingerprinting or
+        // consulting a cached package. An exact file grant cannot cover it.
+        let target = self
+            .policy
+            .resolve(&dir.to_string_lossy(), "Package", Expect::FileOrDir)?;
         self.policy
-            .check_tree_skipping(dir, true, crate::package_scan::SKIPPED_DIRS)
+            .check_tree_skipping(&target, true, crate::package_scan::SKIPPED_DIRS)
     }
 
     /// Run blocking work off the async workers; a panic becomes an error text
@@ -1460,7 +1466,7 @@ const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 /// identity lives in memory only, so no stored entry of an older build exists.
 /// When anything differs the file is hashed again, which is always correct.
 #[derive(Debug, Clone)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     len: u64,
     modified: SystemTime,
     /// Last status change (Unix `ctime`), or the creation time elsewhere.
@@ -1472,7 +1478,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn stat(path: &Path) -> Option<Self> {
+    pub(super) fn stat(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         Self::from_metadata(&meta)
     }
@@ -1504,12 +1510,26 @@ impl FileIdentity {
         })
     }
 
-    fn matches(&self, now: &Self) -> bool {
+    /// Compare two observations within the same request. Cache reuse also
+    /// requires the time window below because filesystem clocks can be coarse.
+    fn same_version(&self, now: &Self) -> bool {
         self.len == now.len
             && self.modified == now.modified
             && self.changed == now.changed
             && self.inode == now.inode
             && self.device == now.device
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
+        if Self::stat(path).is_some_and(|current| self.same_version(&current)) {
+            Ok(())
+        } else {
+            Err("The file changed during analysis. Retry with a stable copy.".into())
+        }
+    }
+
+    fn matches(&self, now: &Self) -> bool {
+        self.same_version(now)
             && self
                 .modified
                 .max(self.changed)

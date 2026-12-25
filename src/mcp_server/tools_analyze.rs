@@ -489,6 +489,10 @@ impl FileScannerMcp {
                 ));
             }
         }
+        // Capture the same version across hashing, analysis and recording.
+        let Some(original) = super::state::FileIdentity::stat(&path) else {
+            return tool_error("Cannot identify the file. Retry with a stable copy.");
+        };
         let (path, sha256, file_size, mtime_ns) =
             match identify(self, &raw_path, Expect::File).await {
                 Ok(identity) => identity,
@@ -529,6 +533,7 @@ impl FileScannerMcp {
                 let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
                 let mut engine =
                     Engine::new(state.section_cache(), &sha, ctx, state.cache_enabled());
+                original.verify(&path)?;
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let mut tracker_source: Option<Arc<Value>> = None;
                 let mut value;
@@ -550,6 +555,11 @@ impl FileScannerMcp {
                             let planned = sections::plan(name, &options, &file_path, mtime_ns);
                             match engine.load(&planned) {
                                 Ok(section) => {
+                                    if *name == "strings" && tracker_source.is_none() {
+                                        // The overview omits expensive sections on large
+                                        // files. Forensic still collects them for the session.
+                                        tracker_source = Some(Arc::clone(&section));
+                                    }
                                     if matches!(*name, "threats" | "enhanced_threats") {
                                         value[name] = insights::findings(&section);
                                     } else {
@@ -678,6 +688,19 @@ impl FileScannerMcp {
                         ignored_directory_arguments.join(", ")
                     )
                     .into();
+                }
+                original.verify(&path)?;
+                if value.get("trust").is_some() || request.expected_sha256.is_some() {
+                    // Recheck bytes for provenance even on a coarse filesystem.
+                    let final_sha = runtime
+                        .block_on(calculate_sha256_only(&path))
+                        .map_err(|error| format!("Could not recheck file digest: {error}"))?;
+                    original.verify(&path)?;
+                    if final_sha != sha {
+                        return Err(
+                            "The file changed during analysis. Retry with a stable copy.".into(),
+                        );
+                    }
                 }
                 let strings = tracker_source.as_deref().map(sections::tracker_strings);
                 let entry = value.clone();
@@ -959,6 +982,27 @@ mod tests {
         state::{ServerState, StateConfig, ENTRY_RESULT_MAX_BYTES},
         FileScannerMcp,
     };
+
+    #[tokio::test]
+    async fn review_replaced_file_cannot_populate_the_original_digest_cache() {
+        use super::{sections, Ctx, Engine, Options};
+        use crate::mcp_server::state::SectionCache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        std::fs::write(&path, "first version").unwrap();
+        let sha = crate::hash::calculate_sha256_only(&path).await.unwrap();
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = sections::plan("strings", &options, "input", 0);
+        let ctx = Ctx::new(&path, &runtime, options, None);
+        let mut engine = Engine::new(&cache, &sha, ctx, true);
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "other version").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(engine.load(&planned).is_err());
+        assert!(cache.get(&sha, &planned.key).is_none());
+    }
 
     fn sample(name: &str) -> String {
         format!("{}/test_programs/{name}", env!("CARGO_MANIFEST_DIR"))

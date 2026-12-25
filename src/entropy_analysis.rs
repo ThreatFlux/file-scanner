@@ -600,6 +600,9 @@ fn pe_certificate_table_is_valid(buffer: &[u8], start: u64, size: u64) -> bool {
 /// Largest total of non-code-directory blobs (certificate chain, requirements,
 /// entitlements) in an exempted code signature.
 const MAX_EXEMPT_SIGNATURE_EXTRAS: usize = 64 << 10;
+/// Maximum zero-filled slack after a Mach-O SuperBlob. This reservation
+/// is independent of the budget for actual signed metadata inside the blob.
+const MAX_SIGNATURE_PADDING: usize = 64 << 10;
 /// Most bytes a CodeDirectory may spend before its hash slots (header,
 /// identifier, team id and the special-slot hashes after them).
 const MAX_CODE_DIRECTORY_PREFIX: usize = 2048;
@@ -653,7 +656,7 @@ fn macho_signature_is_valid(data: &[u8], off: u64, size: u64) -> bool {
         || length > blob.len()
         // Signing tools reserve slack for CMS signatures. Never exempt
         // non-zero data there, even in a short alignment gap.
-        || blob.len() - length > MAX_EXEMPT_SIGNATURE_EXTRAS
+        || blob.len() - length > MAX_SIGNATURE_PADDING
         || blob[length..].iter().any(|byte| *byte != 0)
         || count > 64
         || 12 + count * 8 > length

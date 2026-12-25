@@ -930,8 +930,13 @@ impl FileScannerMcp {
                         encoding.as_deref().is_none_or(|enc| row.encoding.name().eq_ignore_ascii_case(enc))
                             && query.as_ref().is_none_or(|q| row.value.to_ascii_lowercase().contains(q))
                             && pattern.as_ref().is_none_or(|p| p.is_match(&row.value))
-                            && category.as_ref().is_none_or(|c| super::string_filters::category_matches(
-                                &row.value, row.category.as_deref(), c))
+                            && category.as_deref().is_none_or(|wanted| {
+                                // The tracker assigns additional labels such as generic and
+                                // file_string. Check them before the retention cap as well.
+                                super::string_filters::category_matches(&row.value, row.category.as_deref(), wanted)
+                                    || tracker.classify(&row.value).is_some_and(|entry|
+                                        entry_accepted(&entry, Some(wanted), None, false))
+                            })
                     };
                     let scan = crate::strings::scan_strings_limited(&path, min_len, &crate::strings::ScanLimits {
                         only: Some(&accept), ..Default::default()

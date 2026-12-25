@@ -39,14 +39,16 @@ class Installer(unittest.TestCase):
         calls = []
         entries = [{"name": "scanner", "transport": {"type": "http"}}]
 
-        def add(cmd, **kwargs):
+        def fake_cli(*argv, **kwargs):
+            if argv[2] == "list":
+                return json.dumps(entries)
+            cmd = list(argv)
             calls.append(cmd)
             entries[0] = dict(name=cmd[3], enabled=True, transport=dict(
                 type="stdio", command=cmd[5], args=cmd[6:]))
 
         args = ["--allow-root", str(self.root)]
-        with patch("subprocess.check_output", side_effect=lambda *a, **kw: json.dumps(entries)), \
-                patch("subprocess.run", side_effect=add):
+        with patch.dict(INSTALL["register"].__globals__, invoke=fake_cli):
             with self.assertRaises(ValueError):
                 INSTALL["register"]("scanner", self.path, args, False)
             INSTALL["register"]("scanner", self.path, args, True)
@@ -75,6 +77,24 @@ class Installer(unittest.TestCase):
         entry = release(data)
         self.assertEqual(entry["sha256"], SHA)
         self.assertEqual(entry["asset_sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_replace_even_if_existing_stdio_command_matches(self):
+        args = ["--allow-root", str(self.root)]
+        transport = dict(type="stdio", command=str(self.path), args=["mcp-stdio", *args])
+        old = dict(name="scanner", enabled=True, transport=transport, enabled_tools=["read_hex"])
+        calls = []
+        with patch.dict(INSTALL["register"].__globals__, configured=lambda _: old,
+                        invoke=lambda *args, **kw: calls.append(args)):
+            INSTALL["register"]("scanner", self.path, args, True)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:4], ("codex", "mcp", "add", "scanner"))
+
+    def test_catalog_uses_utf8_bytes_and_rejects_unicode_controls(self):
+        for label in ["é" * 129, "v1\u0085foo"]:
+            with patch.dict(INSTALL["release_entry"].__globals__,
+                            github=lambda _: self.fail("invalid label reached the network")):
+                with self.assertRaises(ValueError):
+                    INSTALL["release_entry"]("owner/repo", label, "release.zip", "-")
 
     def test_zip_and_tar_path_and_link_checks(self):
         with zipfile.ZipFile(self.path, "w") as archive:

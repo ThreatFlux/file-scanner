@@ -520,12 +520,6 @@ impl FileScannerMcp {
             let mut seen = std::collections::HashSet::new();
             ranked
                 .chain(fallback)
-                .filter(|value| {
-                    !matches!(
-                        crate::strings::category_of(value),
-                        Some("Password" | "Secret/Token" | "API Key")
-                    )
-                })
                 .filter(|value| seen.insert(value.clone()))
                 .take(limit)
                 .collect()
@@ -669,6 +663,9 @@ impl FileScannerMcp {
             .interesting_strings
             .iter()
             .filter_map(|s| {
+                if crate::strings::credential_assignment(&s.value).is_some() {
+                    return None;
+                }
                 let text = key_text(&s.value, 100)?;
                 Some((category_rank(&s.category), s.offset, text))
             })
@@ -686,7 +683,10 @@ impl FileScannerMcp {
             if key_strings.len() >= max_count {
                 break;
             }
-            if (8..=100).contains(&s.len()) && seen.insert(s.as_str()) {
+            if (8..=100).contains(&s.len())
+                && crate::strings::credential_assignment(s).is_none()
+                && seen.insert(s.as_str())
+            {
                 key_strings.push(s.clone());
             }
         }
