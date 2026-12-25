@@ -228,7 +228,7 @@ pub(crate) fn verify_signature_at(
     }
     not_checked.extend(unreadable);
 
-    if let Some(info) = verify_macho(path, &mut not_checked) {
+    if let Some(info) = verify_macho(path, path != source, &mut not_checked) {
         return Ok(info);
     }
     Ok(SignatureInfo {
@@ -247,12 +247,16 @@ pub(crate) fn verify_signature_at(
 
 /// Load commands can establish the presence of a signature even when
 /// codesign is unavailable. Keep an inspection failure distinct from absence.
-fn verify_macho(path: &Path, not_checked: &mut Vec<String>) -> Option<SignatureInfo> {
+fn verify_macho(
+    path: &Path,
+    isolated: bool,
+    not_checked: &mut Vec<String>,
+) -> Option<SignatureInfo> {
     let mut reader = FileReader::open(path).ok()?;
     let found = macho_code_signature(&mut reader)?;
     let can_verify = cfg!(target_os = "macos") && tool_available("codesign");
     if can_verify {
-        if let Ok(info) = check_macos_codesign(path) {
+        if let Ok(info) = check_macos_codesign(path, isolated) {
             return Some(info);
         }
     }
@@ -589,7 +593,24 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
     anyhow::bail!("No GPG signature found")
 }
 
-fn check_macos_codesign(path: &Path) -> Result<SignatureInfo> {
+pub(crate) const MACOS_BUNDLE_UNAVAILABLE: &str =
+    "Not verified: app bundle metadata or resources unavailable in the isolated copy.";
+
+/// Interpret only the diagnostic following the exact path, never text inside
+/// the file name. The copy contains no Info.plist or sealed app resources.
+fn missing_bundle_context(path: &Path, diagnostic: &[u8]) -> bool {
+    let Some(reason) = diagnostic
+        .strip_prefix(path.as_os_str().as_encoded_bytes())
+        .and_then(|rest| rest.strip_prefix(b": "))
+    else {
+        return false;
+    };
+    reason.starts_with(b"invalid Info.plist")
+        || reason.starts_with(b"code has no resources but signature indicates they must be present")
+        || reason.starts_with(b"a sealed resource is missing or invalid")
+}
+
+fn check_macos_codesign(path: &Path, isolated: bool) -> Result<SignatureInfo> {
     if let Ok(output) = Command::new("codesign")
         .arg("-dv")
         .arg("--verbose=4")
@@ -639,6 +660,7 @@ fn check_macos_codesign(path: &Path) -> Result<SignatureInfo> {
 
             // Verify signature
             if let Ok(verify_output) = Command::new("codesign")
+                .env("LC_ALL", "C")
                 .arg("--verify")
                 .arg("--deep")
                 .arg("--strict")
@@ -651,6 +673,8 @@ fn check_macos_codesign(path: &Path) -> Result<SignatureInfo> {
                     } else {
                         "Valid".to_string()
                     }
+                } else if isolated && missing_bundle_context(path, &verify_output.stderr) {
+                    MACOS_BUNDLE_UNAVAILABLE.to_string()
                 } else {
                     "Invalid".to_string()
                 };
@@ -1168,12 +1192,33 @@ mod tests {
     }
 
     #[test]
+    fn bundle_diagnostics_do_not_hide_other_signature_failures() {
+        let path = Path::new("Fixture");
+        assert!(missing_bundle_context(
+            path,
+            b"Fixture: invalid Info.plist (plist or signature have been modified)\n"
+        ));
+        assert!(missing_bundle_context(
+            path,
+            b"Fixture: code has no resources but signature indicates they must be present"
+        ));
+        assert!(!missing_bundle_context(
+            path,
+            b"Fixture: invalid signature (code or signature have been modified)"
+        ));
+        assert!(!missing_bundle_context(
+            Path::new("Fixture: invalid Info.plist"),
+            b"Fixture: invalid Info.plist: invalid signature"
+        ));
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn test_check_macos_codesign() {
         let content = b"Test binary content";
         let (_temp_dir, file_path) = create_test_file(content).unwrap();
 
-        let result = check_macos_codesign(&file_path);
+        let result = check_macos_codesign(&file_path, false);
         // Should fail because test file is not a proper macOS binary
         assert!(result.is_err());
     }

@@ -179,6 +179,31 @@ class Installer(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "manual"):
                     INSTALL["register"]("scanner", self.path, args, True)
 
+    def test_direct_upgrade_checks_the_previous_installed_build(self):
+        publish = INSTALL["install_file"]
+        first = publish(self.path, self.root, True)
+        self.path.write_bytes(b"new build")
+        second = publish(self.path, self.root, True)
+        transport = dict(command=str(first), args=["mcp-stdio", "--allow-root", str(self.root)])
+        self.assertTrue(INSTALL["direct_registration"](transport, second))
+        first.write_bytes(b"changed")
+        self.assertFalse(INSTALL["direct_registration"](transport, second))
+
+    def test_replace_refuses_wrappers_without_running_them(self):
+        args = INSTALL["scopes"]([self.root], [])
+        commands = [
+            ("sh", ["-c", "exec /opt/file-scanner mcp-stdio --isolation bwrap"]),
+            (str(self.root / "proxy"), ["mcp-stdio", *args]),
+            ("env", [str(self.path), "mcp-stdio", *args]),
+        ]
+        for program, argv in commands:
+            old = dict(name="scanner", transport=dict(type="stdio", command=program, args=argv))
+            with self.subTest(program=program), patch.dict(
+                    INSTALL["register"].__globals__, configured=lambda _: old,
+                    invoke=lambda *a, **kw: self.fail("wrapper must not be replaced")):
+                with self.assertRaisesRegex(ValueError, "manual"):
+                    INSTALL["register"]("scanner", self.path, args, True)
+
     def test_bwrap_operators_get_manual_instructions_before_preflight(self):
         err = io.StringIO()
         with patch.dict(os.environ, FILE_SCANNER_ISOLATION="bwrap"), \

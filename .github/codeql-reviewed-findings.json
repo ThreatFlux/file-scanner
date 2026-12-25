@@ -316,7 +316,7 @@
     "src/entropy_analysis.rs": "12ae6128fb2e1a231847220a00a87f707156ef60e1234c841894f4fbde83a37d",
     "src/java_analysis.rs": "09b146487001962f5aee03a3e2e5b5ab292a5abd541fdbfed416229044d4f836",
     "src/pdf_analysis.rs": "c740b874c3d70a974aeb9edf2de79521f1d1d9177851887b5404874a23e8fc2d",
-    "src/signature.rs": "a249e01522c40097271add50b0e74370e1f014a9bb9d04094fd717a94b634495",
+    "src/signature.rs": "f0f0f4cb3823b3e05d048944f176c148be90e2b2ee72236aa82d2bdedcad2bea",
     "src/mcp_server/tools_analyze.rs": "d96176e8c8d32f6ce36bbba13dd160e4afb1662a11de22f4dafaf4b3117330b8",
     "tests/binary_formats_test.rs": "3559346ac6ac9c5553292cf20d502e25e30e2bbf55e25e437185273a26bff30f",
     "tests/java_analysis_test.rs": "b2188807dce8292680720c03d61162f5663edb8c1f47a99d61681f25aeb32bf5",

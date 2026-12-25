@@ -2634,6 +2634,27 @@ async fn evidence_review_utf16be_agrees_with_and_without_a_filter() {
 }
 
 #[tokio::test]
+async fn encoding_followup_excludes_other_encodings_of_the_same_text() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mixed");
+    std::fs::write(&path, b"ABCD\xff\0A\0B\0C\0D").unwrap();
+    let h = Harness::new().await;
+    for encoding in ["ascii", "utf16be"] {
+        let (page, _) = h
+            .ok(
+                "search_strings",
+                json!({"file_path":path, "query":"ABCD", "encoding":encoding}),
+            )
+            .await;
+        let args = &page["next_steps"][0]["arguments"];
+        let (rows, _) = h.ok("query_analysis", args.clone()).await;
+        assert_eq!(rows["total"], 1, "{rows}");
+        assert_eq!(args["encoding"], encoding);
+        assert_eq!(rows["items"][0]["offset"], page["items"][0]["offset"]);
+    }
+}
+
+#[tokio::test]
 async fn evidence_review_string_link_preserves_the_minimum() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("short");

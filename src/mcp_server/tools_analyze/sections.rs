@@ -254,8 +254,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         // logic change, so ratings stored by an earlier build are not served.
         "threats" => format!("threats:basic:r{THREATS_REVISION}"),
         "enhanced_threats" => format!("threats:enhanced:r{THREATS_REVISION}"),
-        // Earlier keys could hold a verification that used a detached file.
-        "signatures" => "signatures:r3".to_string(),
+        // Retire failures caused by verifying a snapshot outside its app bundle.
+        "signatures" => "signatures:r4".to_string(),
         // Everything built from the symbol table or the parsed binary.
         "symbols" | "control_flow" | "vulnerabilities" | "code_quality" | "disassembly"
         | "call_graph" => format!("{name}{arch}"),

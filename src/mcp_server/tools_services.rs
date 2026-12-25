@@ -1127,9 +1127,16 @@ impl FileScannerMcp {
                 }
                 if let Some(first) = out["items"].get(0).map(|row| row["value"].clone()) {
                     if rescan {
+                        let mut arguments = json!({
+                            "file_path":display_path, "expected_sha256":sha256, "section":"strings",
+                            "filter":first, "min_string_length":min_len
+                        });
+                        if let Some(enc) = &encoding {
+                            arguments["encoding"] = enc.as_str().into();
+                        }
                         out["next_steps"] = json!([{
                             "tool": "query_analysis",
-                            "arguments": {"file_path":display_path, "expected_sha256":sha256, "section":"strings", "filter":first, "min_string_length":min_len},
+                            "arguments": arguments,
                             "gives": "individual occurrences in the file including rows outside the session index"
                         }]);
                     } else if first.is_string() {

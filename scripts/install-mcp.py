@@ -292,6 +292,22 @@ def manages_isolation(entry):
     return False
 
 
+def direct_registration(transport, binary):
+    """Only upgrade a direct scanner command. Never try to interpret wrapper code."""
+    args = transport.get("args") or []
+    command = Path(transport.get("command") or "")
+    if not command.is_absolute() or args[:1] != ["mcp-stdio"]:
+        return False
+    if command == binary:
+        return True
+    # An earlier build published in this install directory can have another digest.
+    if (command.name != EXE or command.parent.parent != binary.parent.parent
+            or not re.fullmatch(r"[0-9a-f]{64}", command.parent.name)
+            or command.is_symlink() or command.parent.is_symlink() or not command.is_file()):
+        return False
+    return file_hash(command) == command.parent.name
+
+
 def register(name, binary, args, replace):
     command = [str(binary), "mcp-stdio", *args]
 
@@ -307,6 +323,8 @@ def register(name, binary, args, replace):
         return
     if old and not replace:
         raise ValueError(f"{name} is already configured. Use another --name or pass --replace to change it.")
+    if old and old.get("transport", {}).get("type") == "stdio" and not direct_registration(old["transport"], binary):
+        raise ValueError(f"Cannot establish isolation for {name}. Use manual registration or another --name.")
     invoke("codex", "mcp", "add", name, "--", *command, capture=False)
     current = json.loads(invoke("codex", "mcp", "get", name, "--json")) if replace else configured(name)
     if not matches(current) or current.get("name") != name:

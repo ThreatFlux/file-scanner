@@ -169,6 +169,10 @@ fn assess(
 ) -> Value {
     let mut reasons = review_reasons(value, trust);
     let needs_review = !reasons.is_empty();
+    let missing_bundle = trust["signature_status"] == crate::signature::MACOS_BUNDLE_UNAVAILABLE;
+    if missing_bundle {
+        reasons.push("Verify the original app bundle to check its signature and sealed resources.");
+    }
     if incomplete {
         reasons.push("Some requested checks failed or had incomplete coverage.");
     }
@@ -178,7 +182,7 @@ fn assess(
             ("review", "medium")
         }
         _ if needs_review => ("review", "medium"),
-        _ if incomplete => ("incomplete", "low"),
+        _ if incomplete || missing_bundle => ("incomplete", "low"),
         Some("Clean") if unconfirmed => {
             reasons.push("Additional engine matches lack corroboration. Review engine_note and the raw evidence.");
             ("no_significant_findings", "medium")
@@ -454,6 +458,22 @@ mod tests {
             "threats":{"threat_level":"Clean"}});
         enrich(&mut value, &ReleaseCatalog::default(), None);
         assert_eq!(value["assessment"]["verdict"], "review");
+    }
+
+    #[test]
+    fn missing_bundle_context_cannot_clear_a_sample_or_claim_tampering() {
+        let trust = json!({
+            "signature_status": crate::signature::MACOS_BUNDLE_UNAVAILABLE,
+            "release_status": "matched"
+        });
+        let assessment = assess(&json!({}), &trust, Some("Clean"), false, false);
+        assert_eq!(assessment["verdict"], "incomplete");
+        assert!(assessment["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("app bundle"));
+        let warning = assess(&json!({}), &trust, Some("Suspicious"), false, false);
+        assert_eq!(warning["verdict"], "review");
     }
 
     #[test]
