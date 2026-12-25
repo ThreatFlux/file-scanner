@@ -184,6 +184,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_multibyte_go_records_with_build_and_revision_settings() {
+        let revision = "a1".repeat(20);
+        let timestamp = "2026-03-26T11:00:00Z";
+        let body = format!(
+            "path\tgithub.com/acme/app\nbuild\tvcs.revision={revision}\n\
+             build\tvcs.modified=false\nbuild\tvcs.time={timestamp}\n\
+             build\t-ldflags=\"-s -X main.Date=2026-03-26\"\n"
+        );
+        let len = body.len() + MOD_START.len() + MOD_END.len();
+        assert!((128..16384).contains(&len));
+        let mut data = MAGIC.to_vec();
+        data.extend([8, 2]);
+        data.resize(32, 0);
+        data.extend(b"\x08go1.26.1");
+        data.extend([
+            u8::try_from(len & 127).unwrap() | 128,
+            u8::try_from(len >> 7).unwrap(),
+        ]);
+        data.extend(MOD_START);
+        data.extend(body.as_bytes());
+        data.extend(MOD_END);
+        let build = read_go_build(&data).unwrap();
+        assert_eq!(build.revision, Some(revision));
+        assert_eq!(build.modified, Some(false));
+        assert_eq!(build.vcs_time.as_deref(), Some(timestamp));
+        assert_eq!(build.build_date.as_deref(), Some("2026-03-26"));
+        data[33] = b'x';
+        assert!(read_go_build(&data).is_none());
+        data[33] = b'g';
+        data[15] = 0;
+        assert!(read_go_build(&data).is_none());
+    }
+
+    #[test]
     fn parses_inline_metadata_and_rejects_incomplete_records() {
         let mut data = MAGIC.to_vec();
         data.extend([8, 2]);

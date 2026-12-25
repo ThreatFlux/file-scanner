@@ -205,18 +205,32 @@ pub(super) fn with_arch(mut arguments: Value, arch: Option<&str>) -> Value {
     arguments
 }
 
-/// One section to produce and the key it is cached under.
+/// One section to produce and the part of its key known before reading the snapshot.
 #[derive(Debug, Clone)]
 pub(super) struct Planned {
     pub name: &'static str,
     pub key: String,
 }
 
+impl Planned {
+    /// A UTF-8 alias used for follow-up calls can have a different extension
+    /// from the native filename seen by the parser. Both the binary report
+    /// and its derived YARA indicators must use the parser's actual input.
+    fn storage_key(&self, input: &Path) -> std::borrow::Cow<'_, str> {
+        match self.name {
+            "binary_info" | "yara_indicators" => {
+                format!("{}:name={}", self.key, name_class(input)).into()
+            }
+            _ => self.key.as_str().into(),
+        }
+    }
+}
+
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
 const THREATS_REVISION: u32 = 3;
 
-/// The cache key of `name` under `options`. The metadata key holds the path
+/// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.
 pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: u128) -> Planned {
     let arch = options
@@ -233,22 +247,15 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
             options.hex_size, options.hex_offset
         ),
         "dependencies" | "behavioral" => format!("{name}:min={}{arch}", options.min),
-        // Reads the imports and sections of `binary_info`, so it depends on the
-        // name's class too.
-        "yara_indicators" => format!(
-            "yara_indicators:min={}{arch}:name={}",
-            options.min,
-            name_class(path)
-        ),
+        // Invalidate entries that derived the parser class from a replay alias.
+        "yara_indicators" => format!("yara_indicators:r2:min={}{arch}", options.min),
+        "binary_info" => format!("binary_info:r4{arch}"),
         // Bump THREATS_REVISION whenever the built-in rules or the weak-evidence
         // logic change, so ratings stored by an earlier build are not served.
         "threats" => format!("threats:basic:r{THREATS_REVISION}"),
         "enhanced_threats" => format!("threats:enhanced:r{THREATS_REVISION}"),
         // Earlier keys could hold a verification that used a detached file.
         "signatures" => "signatures:r3".to_string(),
-        // The parser routes a file by the class of its name (a Java archive
-        // or class name is read as one, whatever the bytes are).
-        "binary_info" => format!("binary_info:r3{arch}:name={}", name_class(path)),
         // Everything built from the symbol table or the parsed binary.
         "symbols" | "control_flow" | "vulnerabilities" | "code_quality" | "disassembly"
         | "call_graph" => format!("{name}{arch}"),
@@ -270,8 +277,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
 /// `.class` as a Java class file, any other name by its content alone. Two
 /// names of one class never differ in the answer; a cached answer is shared
 /// only inside a class.
-fn name_class(path: &str) -> &'static str {
-    let extension = Path::new(path)
+fn name_class(path: &Path) -> &'static str {
+    let extension = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -1168,9 +1175,10 @@ impl<'a> Engine<'a> {
     /// computed, stored and returned. A failure is not stored.
     pub(super) fn load(&mut self, planned: &Planned) -> SectionResult {
         self.verify_version()?;
+        let key = planned.storage_key(self.ctx.path);
         let side_files = self.ctx.side_files(planned.name);
         if side_files.is_empty() {
-            if let Some(hit) = self.cache.get(self.sha, &planned.key) {
+            if let Some(hit) = self.cache.get(self.sha, &key) {
                 self.cached += 1;
                 return Ok(hit);
             }
@@ -1185,7 +1193,7 @@ impl<'a> Engine<'a> {
         if !side_files.is_empty() {
             return Ok(Arc::new(value));
         }
-        let outcome = self.cache.put(self.sha, &planned.key, &value);
+        let outcome = self.cache.put(self.sha, &key, &value);
         if !outcome.kept {
             self.not_kept.push((planned.name, outcome.bytes));
         }
@@ -3203,6 +3211,65 @@ mod tests {
         assert!(notes
             .iter()
             .all(|n| n.starts_with("built on a partial control-flow analysis. Limit:")));
+    }
+
+    #[test]
+    fn review_parser_cache_uses_the_captured_name_not_the_replay_alias() {
+        use crate::mcp_server::snapshot::Admission;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::copy(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/test_programs/c_advanced_binary"
+                ),
+                &path,
+            )
+            .unwrap();
+            Snapshot::capture(Admission::new(&Default::default(), path.to_str().unwrap()).unwrap())
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"input-\xff.JAR");
+            assert_eq!(name_class(Path::new(raw)), "java-archive");
+        }
+        let native = capture("native.py");
+        let archive = capture("real.jar");
+        assert_eq!(native.sha256, archive.sha256);
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let options = Options::default();
+        let load = |input: &Snapshot, display: &str, section| {
+            let ctx = Ctx::new(
+                input,
+                runtime.handle(),
+                Options::default(),
+                Default::default(),
+            );
+            let mut engine = Engine::new(&cache, ctx, true);
+            let result = engine.load(&plan(section, &options, display, 0));
+            (result, engine.cached)
+        };
+        // For a non-UTF-8 target the usable alias can have a different extension.
+        for section in ["binary_info", "yara_indicators"] {
+            let (result, hits) = load(&native, "alias.jar", section);
+            result.unwrap();
+            assert_eq!(hits, 0);
+            let (other, hits) = load(&archive, "real.jar", section);
+            assert_eq!(hits, 0, "{section} crossed parser classes");
+            if section == "binary_info" {
+                assert!(other.is_err());
+            } else {
+                other.unwrap();
+            }
+            assert_eq!(load(&native, "alias.class", section).1, 1);
+        }
     }
 
     /// Every section that reads code is keyed by the slice, so two slices of

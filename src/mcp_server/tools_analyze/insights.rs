@@ -378,6 +378,31 @@ mod tests {
     }
 
     #[test]
+    fn compact_reports_keep_the_strongest_evidence_and_both_engine_counts() {
+        let summary = findings(&json!({
+            "matches": [
+                {"rule_identifier":"low", "metadata":{"severity":"low","description":"x".repeat(4096)}},
+                {"rule_identifier":"crypto_operations", "metadata":{"severity":"medium"}},
+                {"rule_identifier":"important", "metadata":{"severity":"critical","evidence_reason":"confirmed"}}
+            ],
+            "evidence": [{"rule_identifier":"important","strings_total":3,"strings":[{"offset":123}]}],
+            "threat_level":"Critical"
+        }));
+        let mut report = json!({"profile":"forensic","threats":summary,"enhanced_threats":summary});
+        fit_profile(&mut report, 2048);
+        assert!(report.to_string().len() <= 2048);
+        assert_eq!(report["profile_note"]["findings_shortened"], true);
+        for name in ["threats", "enhanced_threats"] {
+            let engine = &report[name];
+            assert_eq!(engine["matched_rules"], 3);
+            assert_eq!(engine["threat_level"], "Critical");
+            assert_eq!(engine["findings"].as_array().unwrap().len(), 1);
+            assert_eq!(engine["findings"][0]["reason"], "confirmed");
+            assert_eq!(engine["findings"][0]["first_offset"], 123);
+        }
+    }
+
+    #[test]
     fn review_forensic_retains_late_entropy_flags_before_compaction() {
         for (packed, encrypted) in [(true, false), (false, true), (false, false)] {
             let mut report = json!({"profile":"forensic","threats":{"threat_level":"Clean"},

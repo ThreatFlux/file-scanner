@@ -805,3 +805,54 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mcp_cli_file_grants_do_not_expose_the_catalog_or_accept_directory_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("sample");
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(&sample, b"data").unwrap();
+        let digest = "a".repeat(64);
+        let entries = serde_json::json!([{
+            "repository":"example/app", "tag":"v1", "asset":"sample",
+            "asset_sha256":digest, "sha256":digest
+        }]);
+        std::fs::write(&catalog, entries.to_string()).unwrap();
+        let scope = |input: &std::path::Path, isolation: &str| {
+            let args = Args::try_parse_from([
+                "file-scanner",
+                "mcp-stdio",
+                "--allow-file",
+                input.to_str().unwrap(),
+                "--release-catalog",
+                catalog.to_str().unwrap(),
+                "--isolation",
+                isolation,
+                "--no-cache",
+            ])
+            .unwrap();
+            let Some(Commands::McpStdio { scope }) = args.command else {
+                panic!("expected stdio")
+            };
+            scope
+        };
+        let server = mcp_server_for(scope(&sample, "none")).await.unwrap();
+        let state = server.handler().state();
+        assert!(state.path_is_visible(sample.to_str().unwrap()));
+        assert!(!state.path_is_visible(catalog.to_str().unwrap()));
+        assert_eq!(state.config().releases.lookup(&digest).unwrap().tag, "v1");
+        for (input, isolation, message) in [
+            (dir.path(), "none", "requires a regular file"),
+            (sample.as_path(), "bwrap", "does not support --allow-file"),
+        ] {
+            let Err(error) = mcp_server_for(scope(input, isolation)).await else {
+                panic!("unexpectedly allowed {input:?} with {isolation}");
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+}
