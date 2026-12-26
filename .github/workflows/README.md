@@ -25,6 +25,7 @@ finding.
 - `crate-chain.yml` (every three hours, manual): opens a pull request that moves
   to new versions of the ThreatFlux crates this repository uses, once they are
   live on crates.io and none of those repositories is part-way through a release.
+  It waits at most 72 hours for an unfinished release; a manual run can change that.
   Dependabot handles every other dependency on Fridays.
 - `release.yml` (`v*.*.*` tags, manual): builds the release binaries and the SBOM,
   uploads them to the GitHub Release, and handles crates.io.
