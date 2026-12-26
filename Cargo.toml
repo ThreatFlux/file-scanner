@@ -13,23 +13,23 @@ members = [
 # Workspace-wide dependency specifications for consistency
 [workspace.dependencies]
 # Core Rust async and runtime
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 
 # Error handling
-anyhow = "1.0.104"
-thiserror = "2.0.21"
+anyhow = "1.0.105"
+thiserror = "2.0.24"
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Retain the source API alias while replacing unmaintained serde_yaml/libyaml.
-serde_yaml = { package = "serde-saphyr", version = "3.1.0" }
+serde_yaml = { package = "serde-saphyr", version = "3.2.0" }
 
 # CLI and configuration
-clap = { version = "4.6.9", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # File and system utilities
-jiff = { version = "1.1.0", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 memmap2 = "0.9.12"
 walkdir = "3.1.1"
 
@@ -45,7 +45,7 @@ encoding_rs = "0.8.44"
 
 # Binary parsing
 goblin = "0.10.7"
-object = "0.41.0"
+object = "0.41.1"
 
 # Cryptography and signatures
 ring = "0.17.14"
@@ -60,8 +60,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 # CORS answers preflights itself (explicit origin allow-list, no wildcard).
 tower-http = { version = "0.7.1", features = ["cors"] }
 tower = "0.5.3"
-hyper = "1.12.0"
-uuid = { version = "1.29.3", features = ["v4"] }
+hyper = "1.13.1"
+uuid = { version = "1.30.0", features = ["v4"] }
 
 # OpenAPI documentation
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid"] }
@@ -86,12 +86,12 @@ reqwest = { version = "0.13.5", features = ["json", "blocking"] }
 
 # Archive handling
 cfb = "0.17.0"
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 flate2 = "1.1.11"
-tar = "0.4.46"
+tar = "0.4.47"
 
 # XML and data processing
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 base64 = "0.23.1"
 
 # Test dependencies
@@ -106,9 +106,9 @@ serial_test = "4.0.1"
 predicates = "3.1.4"
 assert_fs = "1.1.4"
 assert_cmd = "2.2.2"
-rand = "0.10.4"
-libc = "0.2.191"
-rustix = { version = "1.1.6", features = ["fs"] }
+rand = "0.10.5"
+libc = "0.2.192"
+rustix = { version = "1.1.7", features = ["fs"] }
 winx = "0.36.5"
 dunce = "1.0.5"
 tokio-test = "0.4.6"
@@ -171,8 +171,8 @@ path = "src/main.rs"
 [dependencies]
 dunce = { workspace = true }
 # ThreatFlux libraries - migrated to crates.io
-threatflux-string-analysis = { version = "1.0.0" }
-threatflux-binary-analysis = { version = "0.4.1", features = ["serde-support"] }
+threatflux-string-analysis = { version = "1.0.1" }
+threatflux-binary-analysis = { version = "0.4.2", features = ["serde-support"] }
 # Enhanced threat detection with YARA integration and malware analysis
 threatflux-threat-detection = { version = "0.3.0", default-features = false, features = ["yara-engine", "builtin-rules", "pattern-matching", "serde-support"] }
 
