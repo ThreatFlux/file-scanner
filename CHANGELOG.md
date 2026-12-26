@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The MCP server was rebuilt. It now runs on the rmcp SDK, has 17 tools that give an overview first and paged detail
+The MCP server was rebuilt. It now runs on the rmcp SDK, has 19 tools that give an overview first and paged detail
 on request, and is safe by default over HTTP. Read "Changed" before you upgrade a deployment: the HTTP server binds
 to loopback, the tool output shapes changed, and some arguments and routes are gone.
 
 ### Added
+
+- Offline Debian and Cargo package inspection in the library, CLI and MCP server. Includes control scripts,
+  Rust build and dependency checks, limited advisory matching and static scans of embedded files.
+  Archive listings now mark nested `.deb` and `.crate` files as uninspected. The public `ArchiveType` enum
+  gains `Debian` and `CargoCrate` variants. Downstream exhaustive matches need to handle both.
+  Reports count their findings (`findings_total`, `findings_returned`, `findings_truncated`). The MCP findings page
+  covers the package, its scripts and YARA matches. Ordinary symbolic links and gzip documentation do not make a
+  Debian report incomplete: the content of a gzip file that holds one plain file is scanned.
 
 - MCP file profiles (`quick`, `triage`, `deep`, `forensic`), ranked string highlights, rule evidence with
   offsets and embedded Go build metadata. See [the MCP guide](docs/MCP.md#analysis-profiles).
@@ -281,6 +289,18 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Fixed
 
+- Tar reading: npm, Python, Debian and Cargo packages with sparse PAX records or sparse entries, whose stored name
+  differs from the extracted path, are refused. So are empty or NUL-bearing name records, non-standard entry types and
+  name prefixes outside ustar headers. `inspect_archive` lists a sparse file under the name and size GNU tar extracts,
+  and an archive with names that tar readers resolve differently is never rated low.
+- A tar that ends without its end marker, or in a long-name or PAX header without its entry, is reported as not fully
+  read. When several entries write the same file, the scan reads the one that other tar readers leave on disk.
+- The built-in rule `hardcoded_xor_key` took seconds per MiB on long runs of digits and could reach the time limit, so
+  the same file could get different results. Its pattern now has a fixed length and matches the same files.
+- An ELF or PE file whose string tables hold more than 4,194,304 strings is not parsed. Overlapping tables in a small
+  package could use more than 1 GiB of memory.
+- The npm, Python and archive listing results are cached under new keys (`package:npm:v6`, `package:python:v6`,
+  `archive:listing:v8`), so stored results are recomputed.
 - The entropy check accepts up to 64 KiB of zero padding after a structurally valid Mach-O signature.
   Nonzero or oversized trailing data still triggers measurement of the region.
 

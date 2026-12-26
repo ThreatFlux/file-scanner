@@ -247,106 +247,112 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
         );
     }
     let file_data = fs::read(path).context("Failed to read file for threat analysis")?;
-    let file_size = file_data.len() as u64;
+    analyze_threat_bytes(&file_data, start_time, BUILTIN_SCAN_TIMEOUT, None)
+}
 
-    // Scan with the compiled built-in rule set (compiled once per process)
+/// Run the same built-in rules and weak-evidence checks on an in-memory file.
+/// Package scans share a deadline and only need rule names, so they can also
+/// cap the engine's per-pattern match storage.
+pub(crate) fn analyze_threat_bytes(
+    file_data: &[u8],
+    start_time: Instant,
+    timeout: Duration,
+    match_limit: Option<usize>,
+) -> Result<ThreatAnalysis> {
     let rules = builtin_compiled_rules()?;
     let mut scanner = yara_x::Scanner::new(rules);
-    scanner.set_timeout(BUILTIN_SCAN_TIMEOUT);
+    scanner.set_timeout(timeout);
+    if let Some(limit) = match_limit {
+        scanner.max_matches_per_pattern(limit);
+    }
     let scan_results = scanner
-        .scan(&file_data)
+        .scan(file_data)
         .map_err(|e| anyhow::anyhow!("Built-in YARA scan failed: {e}"))?;
 
-    // Every matching rule is a real engine match: tags, metadata and the
-    // matched strings all come from the scan, not from the rule text.
-    let mut matches = Vec::new();
-    let mut evidence = Vec::new();
-    let mut threat_classifications = Vec::new();
-    let mut indicators = Vec::new();
-
-    let text_file = looks_like_text(&file_data);
-    for matching_rule in scan_results.matching_rules() {
-        // The built-in rules are few and small: no detail budget applies.
-        let (mut budget, mut trimmed) = (usize::MAX, false);
-        let (mut rule_match, first_offset) = convert_rule_match(
-            &matching_rule,
-            &file_data,
-            true,
-            EVIDENCE_STRINGS_PER_RULE,
-            &mut budget,
-            &mut trimmed,
-        );
-        // A match on weak evidence is reported, marked, and counts for nothing.
-        let weak = weak_evidence_reason(
-            &matching_rule,
-            &file_data,
-            &rule_match.tags,
-            text_file,
-            rule_match.metadata.get("severity").map(String::as_str) == Some("high"),
-        );
-        if let Some(reason) = weak {
-            rule_match
-                .metadata
-                .insert(WEAK_EVIDENCE_KEY.to_string(), "weak".to_string());
-            rule_match
-                .metadata
-                .insert("evidence_reason".to_string(), reason.to_string());
-        }
-
-        for tag in &rule_match.tags {
-            if weak.is_some() {
-                break;
-            }
-            if let Some(classification) = tag_to_classification(tag) {
-                if !threat_classifications.contains(&classification) {
-                    threat_classifications.push(classification);
-                }
-            }
-        }
-
-        let yara_match = YaraMatch {
-            rule_identifier: rule_match.rule_identifier.clone(),
-            tags: rule_match.tags.clone(),
-            metadata: rule_match.metadata.clone(),
-        };
-        if weak.is_none() {
-            if let Some(indicator) = create_threat_indicator(&yara_match) {
-                indicators.push(indicator);
-            }
-        }
-        evidence.push(RuleEvidence {
-            rule_identifier: rule_match.rule_identifier,
-            first_offset,
-            strings_total: rule_match.strings_total,
-            strings: rule_match.strings,
-        });
-        matches.push(yara_match);
-    }
-
-    let rules_evaluated = rules.iter().count();
+    let text_file = looks_like_text(file_data);
+    let (matches, evidence): (Vec<_>, Vec<_>) = scan_results
+        .matching_rules()
+        .map(|rule| builtin_rule_evidence(&rule, file_data, text_file))
+        .unzip();
+    let (classifications, indicators) = classify_builtin_matches(&matches);
     let threat_level = level_for_matches(&matches, &indicators);
-
-    // Generate recommendations
-    let recommendations =
-        generate_recommendations(&threat_level, &matches, &threat_classifications);
+    let recommendations = generate_recommendations(&threat_level, &matches, &classifications);
 
     let scan_stats = ScanStatistics {
         scan_duration: start_time.elapsed(),
-        rules_evaluated,
+        rules_evaluated: rules.iter().count(),
         patterns_matched: matches.len(),
-        file_size_scanned: file_size,
+        file_size_scanned: file_data.len() as u64,
     };
 
     Ok(ThreatAnalysis {
         matches,
         threat_level,
-        classifications: threat_classifications,
+        classifications,
         indicators,
         scan_stats,
         recommendations,
         enhanced_analysis: None,
         evidence,
     })
+}
+
+/// Preserve the engine's match and evidence even when the strings are too
+/// weak to count toward the verdict.
+fn builtin_rule_evidence(
+    rule: &yara_x::Rule<'_, '_>,
+    data: &[u8],
+    text_file: bool,
+) -> (YaraMatch, RuleEvidence) {
+    // The built-in rules are few and small: no detail budget applies.
+    let (mut budget, mut trimmed) = (usize::MAX, false);
+    let (hit, first_offset) = convert_rule_match(
+        rule,
+        data,
+        true,
+        EVIDENCE_STRINGS_PER_RULE,
+        &mut budget,
+        &mut trimmed,
+    );
+    let mut metadata = hit.metadata;
+    let high_severity = metadata.get("severity").map(String::as_str) == Some("high");
+    if let Some(reason) = weak_evidence_reason(rule, data, &hit.tags, text_file, high_severity) {
+        metadata.insert(WEAK_EVIDENCE_KEY.to_string(), "weak".to_string());
+        metadata.insert("evidence_reason".to_string(), reason.to_string());
+    }
+    let matched = YaraMatch {
+        rule_identifier: hit.rule_identifier.clone(),
+        tags: hit.tags,
+        metadata,
+    };
+    let evidence = RuleEvidence {
+        rule_identifier: hit.rule_identifier,
+        first_offset,
+        strings_total: hit.strings_total,
+        strings: hit.strings,
+    };
+    (matched, evidence)
+}
+
+fn classify_builtin_matches(
+    matches: &[YaraMatch],
+) -> (Vec<ThreatClassification>, Vec<ThreatIndicator>) {
+    let mut classifications = Vec::new();
+    let mut indicators = Vec::new();
+    for hit in matches {
+        if hit.metadata.get(WEAK_EVIDENCE_KEY).map(String::as_str) == Some("weak") {
+            continue;
+        }
+        for class in hit.tags.iter().filter_map(|tag| tag_to_classification(tag)) {
+            if !classifications.contains(&class) {
+                classifications.push(class);
+            }
+        }
+        if let Some(indicator) = create_threat_indicator(hit) {
+            indicators.push(indicator);
+        }
+    }
+    (classifications, indicators)
 }
 
 /// Metadata key set on a built-in match that rests on weak evidence.
@@ -1284,7 +1290,9 @@ rule hardcoded_xor_key : obfuscation {
         // A key literal: the name in its constant spellings with a run of
         // digits right after it. Identifiers such as xorKeyStream123 and
         // the standard library's XORKeyStream do not have that shape.
-        $key = /XOR_?(Key|KEY)[0-9]{6,}/ ascii
+        // The run has a fixed length: with an open end the engine reads a long
+        // run of digits again from every digit in it.
+        $key = /XOR_?(Key|KEY)[0-9]{6}/ ascii
     condition:
         $key
 }"#,
@@ -3561,5 +3569,48 @@ mod tests {
             reserve_detail(&held, MAX_FILE_DETAIL_BYTES),
             MAX_FILE_DETAIL_BYTES
         );
+    }
+
+    /// The fixed-length pattern fires on the same data as the open-ended one
+    /// it replaced.
+    #[test]
+    fn the_xor_key_rule_matches_what_the_open_ended_pattern_matched() {
+        let reference = regex::bytes::Regex::new(r"(?-u)XOR_?(Key|KEY)[0-9]{6,}").unwrap();
+        let source = get_builtin_rules()
+            .into_iter()
+            .find(|rule| rule.contains("rule hardcoded_xor_key"))
+            .unwrap();
+        let rules = compile_rule_sources(&[("r".into(), source.into())]).unwrap();
+        let parts = [
+            "XOR", "xor", "_", "__", "Key", "KEY", "key", "1", "23", "456", "7890", "123456", " ",
+            "a", "\0",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).unwrap()
+        };
+        let mut matched = 0;
+        for round in 0..20_000 {
+            let mut text = String::new();
+            if round % 2 == 0 {
+                text.push_str(["XORKey", "XOR_KEY", "XOR_Key", "XORKEY"][next(4)]);
+            }
+            for _ in 0..next(8) {
+                text.push_str(parts[next(parts.len())]);
+            }
+            let expected = reference.is_match(text.as_bytes());
+            let found = yara_x::Scanner::new(&rules)
+                .scan(text.as_bytes())
+                .unwrap()
+                .matching_rules()
+                .count()
+                == 1;
+            assert_eq!(found, expected, "{text:?}");
+            matched += usize::from(expected);
+        }
+        assert!(matched > 1000 && matched < 19_000, "{matched}");
     }
 }

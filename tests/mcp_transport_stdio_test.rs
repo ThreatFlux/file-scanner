@@ -74,7 +74,9 @@ type Client = RunningService<RoleClient, TestClient>;
 
 /// The exact inventory lives in this one list (checked by the annotations test);
 /// every other test only checks that these names are present.
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 19] = [
+    "analyze_cargo_package",
+    "analyze_deb_package",
     "analyze_document",
     "analyze_file",
     "analyze_java_file",
@@ -865,6 +867,11 @@ async fn allow_roots_confine_every_tool() {
         ("analyze_file", json!({"file_path": outside_file})),
         ("llm_analyze_file", json!({"file_path": outside_file})),
         ("analyze_java_file", json!({"file_path": outside_file})),
+        ("analyze_deb_package", json!({"package_path": outside_file})),
+        (
+            "analyze_cargo_package",
+            json!({"package_path": outside_file}),
+        ),
         (
             "analyze_npm_package",
             json!({"package_path": outside.path()}),

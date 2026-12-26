@@ -228,7 +228,7 @@ impl Planned {
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
-const THREATS_REVISION: u32 = 4;
+const THREATS_REVISION: u32 = 5;
 
 /// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.
@@ -239,14 +239,19 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .map(|a| format!(":arch={a}"))
         .unwrap_or_default();
     let key = match name {
-        "metadata" => format!("metadata:r2:{path}:{mtime_ns}"),
+        "metadata" => format!("metadata:r3:{path}:{mtime_ns}"),
         "strings" => format!("strings:r{STRING_SCAN_REVISION}:min={}", options.min),
         "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
         ),
-        "dependencies" | "behavioral" => {
+        // The loader reports limits and native-image parse failures.
+        "dependencies" => format!(
+            "dependencies:r3:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+            options.min
+        ),
+        "behavioral" => {
             format!(
                 "{name}:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
                 options.min
@@ -1417,6 +1422,7 @@ pub(super) fn limit_notes(name: &str, section: &Value) -> Vec<String> {
             .filter(|n| n.starts_with("Limit"))
             .collect(),
         "call_graph" | "code_quality" => lines("/notes"),
+        "dependencies" => lines("/loader_notes"),
         "disassembly" => {
             // The instruction cap has its own note beside the page.
             let mut notes: Vec<String> = lines("/notes")
@@ -1579,7 +1585,10 @@ fn digest(value: &Value, depth: usize) -> Value {
 
 /// Keys that hold what an analyzer said about its own limits and failures.
 pub(super) fn is_note_key(key: &str) -> bool {
-    matches!(key, "note" | "notes" | "errors" | "warnings")
+    matches!(
+        key,
+        "note" | "notes" | "loader_notes" | "errors" | "warnings"
+    )
 }
 
 /// Longest note kept whole, in bytes.
@@ -2513,6 +2522,35 @@ pub(super) fn overview(
         .filter(|_| kind_is_known)
         .map(|k| specialist_steps(k, path, file_path, archive_unreadable))
         .unwrap_or_default();
+    let cargo_manifest = out
+        .get("format_details")
+        .is_some_and(|d| d["archive"]["cargo_manifest"] == true);
+    if cargo_manifest
+        || (kind
+            .as_ref()
+            .is_some_and(|k| k.kind == "gzip" && k.label.contains("tar"))
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("crate")))
+    {
+        // A name hint alone is insufficient to classify the tarball. The
+        // specialized tool validates the manifest before reporting identity.
+        if cargo_manifest {
+            out.insert("kind".into(), "crate".into());
+            out.insert(
+                "type".into(),
+                "Rust Cargo package candidate (.crate)".into(),
+            );
+        }
+        steps.insert(
+            0,
+            json!({
+                "tool": "analyze_cargo_package",
+                "arguments": {"package_path": file_path},
+                "gives": "check a possible Rust crate for build scripts, dependencies and source findings",
+            }),
+        );
+    }
     // Sections that suit this kind of file, all of them in `available_sections`.
     let suggested: Vec<&str> = if binary_ok {
         ["symbols", "threats"]
@@ -2726,7 +2764,10 @@ fn is_non_x86(architecture: &str) -> bool {
 
 /// Whether a detected kind is a plain archive (never native code).
 fn is_archive_kind(kind: &str) -> bool {
-    matches!(kind, "zip" | "gzip" | "tar" | "rar" | "7z" | "bzip2" | "xz")
+    matches!(
+        kind,
+        "deb" | "zip" | "gzip" | "tar" | "rar" | "7z" | "bzip2" | "xz"
+    )
 }
 
 /// The kind of a Java archive named by its extension (`war`, `ear`, `aar`).
@@ -2784,6 +2825,15 @@ fn specialist_steps(
         .to_lowercase();
     let mut steps = Vec::new();
     match kind.kind.as_str() {
+        "deb" => {
+            steps.push(package(
+                "analyze_deb_package",
+                "Debian metadata, dependencies, maintainer scripts and installed files",
+            ));
+            if !archive_unreadable {
+                steps.push(call("inspect_archive", "list the outer ar members"));
+            }
+        }
         "pdf" | "ole2" | "ooxml" => steps.push(call(
             "analyze_document",
             "structure, macros, embedded objects and risk flags of this document",
@@ -2978,6 +3028,19 @@ mod tests {
             notes.contains("not stored") && notes.contains("decodes"),
             "{notes}"
         );
+    }
+
+    #[test]
+    fn dependency_pages_and_summaries_keep_loader_limits() {
+        for note in [
+            "Loader dependencies were not enumerated because the image exceeded a limit.",
+            "Only the first 4096 distinct needed libraries are listed.",
+        ] {
+            let section = json!({"dependencies": [], "loader_notes": [note]});
+            assert_eq!(limit_notes("dependencies", &section), [note]);
+            assert_eq!(digest(&section, 0)["loader_notes"][0], note);
+        }
+        assert!(limit_notes("dependencies", &json!({"dependencies": []})).is_empty());
     }
 
     /// A note about a limit is kept whole up to a few hundred bytes and is cut

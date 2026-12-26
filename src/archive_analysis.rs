@@ -34,6 +34,8 @@ pub const LISTING_PARTIAL: &str = "Entry listing is incomplete";
 /// Prefix of the note an analyzer adds when a name was cut before the risk
 /// checks ran, so a "low" risk cannot be claimed for the archive.
 pub const NAMES_UNCHECKED: &str = "Some names were cut before the risk checks";
+/// Prefix of the note about tar headers that readers resolve in different ways.
+pub const NAMES_AMBIGUOUS: &str = "Tar headers that readers resolve differently were found";
 /// Text of the note an analyzer adds when entries are password-protected; the
 /// note reads "N entries are password-protected; their content was not inspected".
 pub const ENCRYPTED_NOTE: &str = "password-protected; their content was not inspected";
@@ -162,6 +164,8 @@ pub enum ArchiveType {
     TarGz,
     TarBz2,
     TarXz,
+    Debian,
+    CargoCrate,
     Unknown,
 }
 
@@ -327,6 +331,9 @@ pub struct SuspiciousArchiveIndicators {
     /// was spent, or the name is too long to scan for keywords).
     #[serde(default, skip_serializing)]
     pub names_unscanned: usize,
+    /// Entries whose name, size or type tar readers resolve differently.
+    #[serde(default, skip_serializing)]
+    pub ambiguous_names: usize,
 }
 
 impl SuspiciousArchiveIndicators {
@@ -1278,7 +1285,16 @@ pub(crate) fn finish_analysis(
             KEYWORD_SCAN_BYTES >> 10
         ));
     }
-    let compressed = !matches!(archive_type, ArchiveType::Tar);
+    if suspicious_indicators.ambiguous_names > 0 {
+        notes.push(format!(
+            "{NAMES_AMBIGUOUS} {} time(s); an entry may be extracted under a name or with \
+             content that is not listed here, so a low risk level is not claimed.",
+            suspicious_indicators.ambiguous_names
+        ));
+    }
+    // A .deb stores its members verbatim in ar. Compression inside a member
+    // is accounted for by the package reader.
+    let compressed = !matches!(archive_type, ArchiveType::Tar | ArchiveType::Debian);
     let mut security_analysis = perform_security_analysis(&entries, &metadata, compressed)?;
     if security_analysis.zip_bomb_indicators.is_potential_bomb {
         mark_bomb_entries(&mut entries, compressed);
@@ -1289,6 +1305,11 @@ pub(crate) fn finish_analysis(
     // "unknown" rather than a level.
     if encrypted_entries > 0
         && encrypted_entries < entries.len()
+        && matches!(security_analysis.overall_risk, RiskLevel::Low)
+    {
+        security_analysis.overall_risk = RiskLevel::Medium;
+    }
+    if suspicious_indicators.ambiguous_names > 0
         && matches!(security_analysis.overall_risk, RiskLevel::Low)
     {
         security_analysis.overall_risk = RiskLevel::Medium;
@@ -1465,9 +1486,14 @@ fn determine_file_type(file_name: &str, _path: &str) -> FileType {
     {
         FileType::Document
     } else if lower_name.ends_with(".zip")
+        || lower_name.ends_with(".deb")
+        || lower_name.ends_with(".crate")
         || lower_name.ends_with(".rar")
         || lower_name.ends_with(".7z")
         || lower_name.ends_with(".tar")
+        || lower_name.ends_with(".tar.xz")
+        || lower_name.ends_with(".tar.zst")
+        || lower_name.ends_with(".tar.lzma")
         || lower_name.ends_with(".gz")
         || lower_name.ends_with(".bz2")
     {
@@ -1566,6 +1592,10 @@ fn detect_archive_type(file_name: &str) -> ArchiveType {
 
     if lower_name.ends_with(".zip") {
         ArchiveType::Zip
+    } else if lower_name.ends_with(".deb") {
+        ArchiveType::Debian
+    } else if lower_name.ends_with(".crate") {
+        ArchiveType::CargoCrate
     } else if lower_name.ends_with(".rar") {
         ArchiveType::Rar
     } else if lower_name.ends_with(".7z") {
@@ -1887,6 +1917,9 @@ mod tests {
 
     #[test]
     fn test_file_type_detection() {
+        for name in ["control.tar.xz", "data.tar.zst", "data.tar.lzma"] {
+            assert!(matches!(determine_file_type(name, name), FileType::Archive));
+        }
         assert!(matches!(
             determine_file_type("test.exe", "test.exe"),
             FileType::Executable
@@ -1949,6 +1982,32 @@ mod tests {
             analysis.security_analysis.overall_risk,
             RiskLevel::Low
         ));
+    }
+
+    #[test]
+    fn nested_packages_are_listed_as_uninspected_archives() {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let file = NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(file.reopen().unwrap());
+        for name in ["dir/example.DEB", "library-1.0.0.crate", "other.crate.txt"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        }
+        zip.finish().unwrap();
+        let report = analyze_zip(file.path()).unwrap();
+        assert_eq!(report.nested_archives.len(), 2);
+        assert!(report
+            .nested_archives
+            .iter()
+            .any(|entry| matches!(entry.archive_type, ArchiveType::Debian)));
+        assert!(report
+            .nested_archives
+            .iter()
+            .any(|entry| matches!(entry.archive_type, ArchiveType::CargoCrate)));
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.starts_with(NESTED_NOT_OPENED)));
     }
 
     #[test]

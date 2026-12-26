@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub mod output;
 pub mod paths;
 pub mod provenance;
-mod snapshot;
+pub(crate) mod snapshot;
 pub(crate) use snapshot::cleanup_before_exit;
 pub mod state;
 mod string_filters;
@@ -24,6 +24,7 @@ pub(crate) mod tools_analyze;
 pub(crate) mod tools_documents;
 pub(crate) mod tools_formats;
 pub(crate) mod tools_java;
+mod tools_package_archives;
 pub(crate) mod tools_packages;
 pub(crate) mod tools_services;
 pub(crate) mod tools_yara;
@@ -82,6 +83,7 @@ impl FileScannerMcp {
             + Self::yara_router()
             + Self::java_router()
             + Self::packages_router()
+            + Self::package_archives_router()
             + Self::formats_router()
             + Self::documents_router()
             + Self::services_router();
@@ -174,7 +176,7 @@ disassemble (function list, then one function's instructions), read_hex (raw byt
 compare_files, search_strings and string_details (strings across files), llm_analyze_file (a compact \
 digest and draft YARA rule) and yara_scan_file (test a rule). By file kind: analyze_document (PDF, \
 Office), analyze_script, inspect_archive (zip, tar, rar, 7z), analyze_java_file, \
-analyze_npm_package and analyze_python_package. Pass absolute paths (a leading ~/ is expanded). \
+analyze_npm_package, analyze_python_package, analyze_deb_package and analyze_cargo_package. Pass absolute paths (a leading ~/ is expanded). \
 Every result is capped at max_output_bytes (default 80000, ceiling 400000): lists come back in \
 pages (`returned`, `next_offset`, `total`; repeat the call with `offset`), anything cut is listed \
 under `truncated`, and a failed call returns isError with a message that says what to fix.";

@@ -4167,3 +4167,197 @@ fn r8_a_decoded_payload_handed_to_a_process_call_is_high_alone() {
     ]);
     assert!(!is_high(&level), "{level:?}");
 }
+
+// --- tar entries whose stored name is not the extracted path ---------------------------
+
+type Entries = Vec<(tar::Header, Vec<u8>)>;
+
+fn renaming_entries(path: &str, body: &str) -> Vec<(&'static str, Entries)> {
+    let regular = |name: &str| raw_header(name, tar::EntryType::Regular, body.as_bytes());
+    let pax = |record: &[u8]| raw_header("PaxHeaders.0/x", tar::EntryType::XHeader, record);
+    let mut cases = Vec::new();
+    for record in [
+        pax_record("GNU.sparse.name", path),
+        pax_record("GNU.sparse.major", "1"),
+        pax_record("SCHILY.realsize", "1"),
+    ] {
+        let mut entries = pax(&record);
+        entries.extend(regular("notes.txt"));
+        cases.push(("sparse", entries));
+    }
+    let mut entries = raw_header(
+        "PaxHeaders.0/g",
+        tar::EntryType::XGlobalHeader,
+        &pax_record("GNU.sparse.name", path),
+    );
+    entries.extend(regular("notes.txt"));
+    cases.push(("sparse", entries));
+    cases.push((
+        "sparse",
+        raw_header(path, tar::EntryType::GNUSparse, body.as_bytes()),
+    ));
+    cases.push((
+        "non-standard type",
+        raw_header(path, tar::EntryType::Continuous, body.as_bytes()),
+    ));
+    for record in [
+        pax_record("path", ""),
+        pax_record("path", &format!("{path}\0.txt")),
+        pax_record("size", ""),
+    ] {
+        let mut entries = pax(&record);
+        entries.extend(regular("notes.txt"));
+        cases.push(("resolve it differently", entries));
+    }
+    let mut entries = raw_header("././@LongLink", tar::EntryType::GNULongName, b"\0");
+    entries.extend(regular("notes.txt"));
+    cases.push(("empty GNU long name", entries));
+    let mut header = tar::Header::new_old();
+    header.set_path("notes.txt").unwrap();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    header.as_mut_bytes()[345..352].copy_from_slice(b"package");
+    header.set_cksum();
+    cases.push(("name prefix", vec![(header, body.as_bytes().to_vec())]));
+    cases
+}
+
+#[test]
+fn entries_extracted_under_another_name_are_refused_in_npm_and_python_packages() {
+    let dir = TempDir::new().unwrap();
+    let npm: [(&str, &[u8]); 1] = [("package/package.json", PKG.as_bytes())];
+    let python: [(&str, &[u8]); 1] = [(
+        "p-1.0/setup.py",
+        b"from setuptools import setup\nsetup(name='p', version='1.0')\n",
+    )];
+    for (number, (reason, entries)) in renaming_entries("package/evil.js", &dl_payload_js())
+        .into_iter()
+        .enumerate()
+    {
+        let path = write(
+            dir.path(),
+            &format!("{number}.tgz"),
+            &tar_with(&npm, &entries),
+        );
+        let error = analyze_npm_package(&path).unwrap_err().to_string();
+        assert!(error.contains(reason), "{number}: {error}");
+        let path = write(
+            dir.path(),
+            &format!("p{number}-1.0.tar.gz"),
+            &tar_with(&python, &entries),
+        );
+        let error = analyze_python_package(&path).unwrap_err().to_string();
+        assert!(error.contains(reason), "{number}: {error}");
+    }
+}
+
+#[test]
+fn a_file_name_with_extra_separators_is_the_file_it_extracts_to() {
+    let dir = TempDir::new().unwrap();
+    let evil = dl_payload_js();
+    let files: [(&str, &[u8]); 2] = [
+        ("package/package.json", PKG.as_bytes()),
+        ("package/index.js", b"module.exports = 1;\n"),
+    ];
+    for name in ["package//index.js", "package/./index.js"] {
+        let mut entries = raw_header(
+            "PaxHeaders.0/x",
+            tar::EntryType::XHeader,
+            &pax_record("path", name),
+        );
+        entries.extend(raw_header("x", tar::EntryType::Regular, evil.as_bytes()));
+        let path = write(dir.path(), "dup.tgz", &tar_with(&files, &entries));
+        let analysis = analyze_npm_package(&path).unwrap();
+        assert!(
+            analysis
+                .source_findings
+                .iter()
+                .any(|f| f.file == "package/index.js"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_tar_without_a_clean_end_is_not_fully_read() {
+    let dir = TempDir::new().unwrap();
+    let files: [(&str, &[u8]); 2] = [
+        ("package/package.json", PKG.as_bytes()),
+        ("package/index.js", b"module.exports = 1;\n"),
+    ];
+    let end = |mut bytes: Vec<u8>, zeros: usize| {
+        bytes.resize(bytes.len() + zeros, 0);
+        gz(&bytes)
+    };
+    let long = raw_header(
+        "././@LongLink",
+        tar::EntryType::GNULongName,
+        b"package/x.js\0",
+    );
+    let pax = raw_header(
+        "PaxHeaders.0/x",
+        tar::EntryType::XHeader,
+        &pax_record("mtime", "1"),
+    );
+    for (name, bytes, expected) in [
+        ("whole", end(open_tar(&files, &[]), 1024), None),
+        (
+            "cut",
+            end(open_tar(&files, &[]), 0),
+            Some("no end-of-archive marker"),
+        ),
+        (
+            "one",
+            end(open_tar(&files, &[]), 512),
+            Some("no end-of-archive marker"),
+        ),
+        (
+            "long",
+            end(open_tar(&files, &long), 1024),
+            Some("without its entry"),
+        ),
+        (
+            "pax",
+            end(open_tar(&files, &pax), 1024),
+            Some("without its entry"),
+        ),
+    ] {
+        let path = write(dir.path(), &format!("{name}.tgz"), &bytes);
+        let analysis = analyze_npm_package(&path).unwrap();
+        let notes = analysis.input.notes.join(" ");
+        match expected {
+            Some(text) => {
+                assert!(notes.contains(text), "{name}: {notes}");
+                assert!(analysis.input.incomplete_reason().is_some(), "{name}");
+                assert!(
+                    !matches!(analysis.malicious_indicators.risk_level, NpmRisk::Safe),
+                    "{name}"
+                );
+            }
+            None => assert!(analysis.input.incomplete_reason().is_none(), "{notes}"),
+        }
+    }
+}
+
+#[test]
+fn an_entry_behind_the_end_marker_does_not_replace_the_real_file() {
+    let dir = TempDir::new().unwrap();
+    let evil = dl_payload_js();
+    let mut bytes = open_tar(
+        &[
+            ("package/package.json", PKG.as_bytes()),
+            ("package/index.js", evil.as_bytes()),
+        ],
+        &[],
+    );
+    bytes.resize(bytes.len() + 1024, 0);
+    bytes.extend(hidden_entry("package/index.js", "module.exports = 1;\n"));
+    bytes.resize(bytes.len() + 1024, 0);
+    let path = write(dir.path(), "after.tgz", &gz(&bytes));
+    let analysis = analyze_npm_package(&path).unwrap();
+    assert!(analysis
+        .source_findings
+        .iter()
+        .any(|f| f.file == "package/index.js"));
+    assert!(analysis.input.incomplete_reason().is_some());
+}

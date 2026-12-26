@@ -20,6 +20,9 @@ pub struct DependencyAnalysisResult {
     /// functions themselves are listed by the symbols analysis.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unattributed_import_count: usize,
+    /// Limits that prevented or truncated enumeration of libraries required at load time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loader_notes: Vec<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -369,7 +372,8 @@ impl DependencyAnalyzer {
         let start_time = std::time::Instant::now();
         let mut dependencies = Vec::new();
         let mut dependency_names = HashSet::new();
-        let needed = crate::binary_parser::needed_libraries(path);
+        let mut loader_notes = Vec::new();
+        let needed = crate::binary_parser::needed_libraries_with_notes(path, &mut loader_notes);
 
         // One dependency per library. Imported functions are attached to the
         // library that provides them; they are not dependencies themselves.
@@ -521,6 +525,7 @@ impl DependencyAnalyzer {
             security_assessment,
             license_summary,
             unattributed_import_count: unattributed,
+            loader_notes,
             analysis_stats: DependencyAnalysisStats {
                 analysis_duration_ms: duration,
                 total_dependencies_found: dependencies_total,

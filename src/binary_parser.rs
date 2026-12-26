@@ -390,7 +390,7 @@ fn parse_binary_buffer(path: &Path, buffer: Vec<u8>) -> Result<BinaryInfo> {
 }
 
 /// Parse a thin native image (ELF, PE or Mach-O).
-fn parse_native_buffer(buffer: &[u8]) -> Result<BinaryInfo> {
+pub(crate) fn parse_native_buffer(buffer: &[u8]) -> Result<BinaryInfo> {
     let mut info = parse_native_image(buffer)?;
     if matches!(info.format.as_str(), "ELF" | "PE" | "Mach-O") {
         if let Some(build) = build_info::read_go_build(buffer) {
@@ -412,6 +412,9 @@ fn parse_native_image(buffer: &[u8]) -> Result<BinaryInfo> {
     let guard = mach_guard(buffer);
     if let Some(why) = guard.as_ref().and_then(|g| g.reject.as_ref()) {
         anyhow::bail!("The Mach-O file was not analyzed: {why}");
+    }
+    if let Err(why) = check_string_tables(buffer) {
+        anyhow::bail!("The binary was not analyzed: {why}");
     }
     // A PE whose import thunks all name one long string makes goblin read it
     // once per thunk.
@@ -482,22 +485,47 @@ fn complete_from_goblin(info: &mut BinaryInfo, buffer: &[u8]) {
 
 /// Shared libraries a native binary needs at load time (ELF `DT_NEEDED`, PE
 /// imported DLLs, Mach-O load commands; for a universal Mach-O, the analyzed
-/// slice). Empty for anything else or when the file cannot be read.
+/// slice). Empty for other formats, unreadable files or resource-limit refusals.
+/// Use [`needed_libraries_with_notes`] to distinguish a limit from an empty list.
 #[must_use]
 pub fn needed_libraries(path: &Path) -> Vec<String> {
+    needed_libraries_with_notes(path, &mut Vec::new())
+}
+
+/// Enumerate the same libraries as [`needed_libraries`], appending coverage
+/// notes to `notes`. A read failure, an unparseable native image or a parser
+/// refusal returns an empty list with a note. A library count limit returns
+/// the retained names with a note. Other file formats return an empty list
+/// without a note, as does a native image with no loader dependencies.
+#[must_use]
+pub fn needed_libraries_with_notes(path: &Path, notes: &mut Vec<String>) -> Vec<String> {
     let Ok(buffer) = fs::read(path) else {
+        notes.push("The file could not be read to enumerate loader dependencies.".into());
         return Vec::new();
     };
     let data = select_fat_slice(&buffer, None).map_or(&buffer[..], |s| s.data);
-    if check_mach_load_commands(data).is_err() || check_pe_imports(data).is_err() {
+    if let Err(why) = check_mach_load_commands(data)
+        .and_then(|()| check_string_tables(data))
+        .and_then(|()| check_pe_imports(data))
+    {
+        notes.push(format!("Loader dependencies were not enumerated: {why}."));
         return Vec::new();
     }
-    let mut notes = Vec::new();
     match Object::parse(data) {
-        Ok(Object::Elf(elf)) => unique_names(elf.libraries.iter().copied(), &mut notes),
-        Ok(Object::PE(pe)) => unique_names(pe.libraries.iter().copied(), &mut notes),
-        Ok(Object::Mach(goblin::mach::Mach::Binary(m))) => mach_needed_libraries(&m, &mut notes),
-        _ => Vec::new(),
+        Ok(Object::Elf(elf)) => unique_names(elf.libraries.iter().copied(), notes),
+        Ok(Object::PE(pe)) => unique_names(pe.libraries.iter().copied(), notes),
+        Ok(Object::Mach(goblin::mach::Mach::Binary(m))) => mach_needed_libraries(&m, notes),
+        _ => {
+            if matches!(
+                crate::metadata::mime_type_of(&buffer),
+                "application/x-elf" | "application/x-dosexec" | "application/x-mach-binary"
+            ) {
+                notes.push(
+                    "The native image could not be parsed to enumerate loader dependencies.".into(),
+                );
+            }
+            Vec::new()
+        }
     }
 }
 
@@ -1065,6 +1093,113 @@ fn le_u64(buf: &[u8], at: usize) -> Option<u64> {
 /// thunks. Returns `Ok` for anything that is not a PE (or whose tables are
 /// not readable: goblin fails fast on those). Every caller that hands a PE to
 /// goblin should ask first.
+/// Most strings in the string tables goblin indexes for one binary. It keeps 24
+/// bytes per string, and several tables can cover the same bytes of the file.
+const MAX_TABLE_STRINGS: usize = 1 << 22;
+
+/// Count the strings goblin would index, before it does. An unreadable table
+/// is left for goblin to report.
+fn check_string_tables(buf: &[u8]) -> Result<(), String> {
+    let ranges = if buf.starts_with(b"\x7fELF") {
+        elf_string_tables(buf).unwrap_or_default()
+    } else if buf.starts_with(b"MZ") {
+        coff_string_table(buf).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut strings = 0usize;
+    for range in ranges {
+        let table = buf.get(range).unwrap_or_default();
+        strings += table.iter().filter(|&&b| b == 0).count();
+        if strings > MAX_TABLE_STRINGS {
+            return Err(format!(
+                "its string tables hold more than {MAX_TABLE_STRINGS} strings"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn byte_range(start: u64, size: u64) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(start).ok()?;
+    Some(start..start.checked_add(usize::try_from(size).ok()?)?)
+}
+
+fn elf_section_range(
+    sections: &[goblin::elf::SectionHeader],
+    index: usize,
+) -> Option<std::ops::Range<usize>> {
+    let index = if index == goblin::elf::section_header::SHN_XINDEX as usize {
+        sections.first()?.sh_link as usize
+    } else {
+        index
+    };
+    let section = sections.get(index)?;
+    byte_range(section.sh_offset, section.sh_size)
+}
+
+/// The section-name, symbol-name and dynamic string tables, as goblin picks them.
+fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    use goblin::container::{Container, Ctx};
+    use goblin::elf::{
+        dynamic::Dynamic, header, section_header, Elf, ProgramHeader, SectionHeader,
+    };
+    let head = Elf::parse_header(buf).ok()?;
+    let container = if head.e_ident[header::EI_CLASS] == header::ELFCLASS64 {
+        Container::Big
+    } else {
+        Container::Little
+    };
+    let ctx = Ctx::new(container, head.endianness().ok()?);
+    let sections = SectionHeader::parse(
+        buf,
+        usize::try_from(head.e_shoff).ok()?,
+        usize::from(head.e_shnum),
+        ctx,
+    )
+    .unwrap_or_default();
+    let symbols = sections
+        .iter()
+        .rfind(|s| s.sh_type == section_header::SHT_SYMTAB)
+        .map(|s| s.sh_link as usize);
+    let mut tables: Vec<_> = [Some(usize::from(head.e_shstrndx)), symbols]
+        .into_iter()
+        .flatten()
+        .filter_map(|index| elf_section_range(&sections, index))
+        .collect();
+    let segments = ProgramHeader::parse(
+        buf,
+        usize::try_from(head.e_phoff).ok()?,
+        usize::from(head.e_phnum),
+        ctx,
+    )
+    .unwrap_or_default();
+    if let Ok(Some(dynamic)) = Dynamic::parse(buf, &segments, ctx) {
+        tables.extend(byte_range(
+            dynamic.info.strtab as u64,
+            dynamic.info.strsz as u64,
+        ));
+    }
+    Some(tables)
+}
+
+/// The COFF string table behind the symbol table of a PE file.
+fn coff_string_table(buf: &[u8]) -> Option<std::ops::Range<usize>> {
+    let u32_at = |at: usize| -> Option<usize> {
+        let bytes = buf.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let coff = u32_at(0x3c)?.checked_add(4)?;
+    let symbols = u32_at(coff.checked_add(8)?)?;
+    let count = u32_at(coff.checked_add(12)?)?;
+    if symbols == 0 {
+        return None;
+    }
+    let start = symbols.checked_add(count.checked_mul(18)?)?;
+    let end = start.checked_add(u32_at(start)?)?;
+    Some(start..end.min(buf.len()))
+}
+
 pub(crate) fn check_pe_imports(buf: &[u8]) -> Result<(), String> {
     pe_import_cost(buf).map_or(Ok(()), Err)
 }
@@ -2091,5 +2226,113 @@ mod tests {
             let _result = parse_binary(&file_path);
             // Would check compiler detection if we had a valid PE
         }
+    }
+
+    /// An ELF whose section names, symbol names and dynamic strings all use
+    /// one block of zero bytes.
+    fn elf_with_shared_strings(size: usize) -> Vec<u8> {
+        let words =
+            |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut elf = vec![0u8; 4096 + size];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 3;
+        elf[18] = 62;
+        elf[20] = 1;
+        elf[32..48].copy_from_slice(&words(&[64, 512]));
+        for (at, value) in [(52, 64u16), (54, 56), (56, 2), (58, 64), (60, 4), (62, 1)] {
+            elf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let total = elf.len() as u64;
+        for (at, kind, rest) in [
+            (64, 1u32, [0, 0, 0, total, total, 4096]),
+            (120, 2, [1024, 1024, 1024, 64, 64, 8]),
+        ] {
+            elf[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            elf[at + 4] = 4;
+            elf[at + 8..at + 56].copy_from_slice(&words(&rest));
+        }
+        for (index, kind, link) in [(1usize, 3u32, 0u32), (2, 2, 3), (3, 3, 0)] {
+            let at = 512 + index * 64;
+            elf[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+            if kind == 3 {
+                elf[at + 24..at + 40].copy_from_slice(&words(&[4096, size as u64]));
+            }
+            elf[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
+        }
+        elf[1024..1088].copy_from_slice(&words(&[5, 4096, 10, size as u64, 6, 0, 0, 0]));
+        elf
+    }
+
+    #[test]
+    fn loader_notes_distinguish_read_and_parse_failures_from_other_formats() {
+        let (dir, path) = create_test_file(b"plain text").unwrap();
+        let mut notes = Vec::new();
+        assert!(needed_libraries_with_notes(&path, &mut notes).is_empty());
+        assert!(notes.is_empty());
+
+        let missing = dir.path().join("missing");
+        assert!(needed_libraries_with_notes(&missing, &mut notes).is_empty());
+        assert!(notes[0].contains("could not be read"));
+
+        fs::write(&path, b"\x7fELF").unwrap();
+        assert!(needed_libraries_with_notes(&path, &mut notes).is_empty());
+        assert!(notes[1].contains("could not be parsed"));
+    }
+
+    #[test]
+    fn dependency_report_distinguishes_absent_loader_dependencies_from_refusal() {
+        use crate::dependency_analysis::analyze_dependencies;
+        use crate::function_analysis::{analyze_symbols, ImportInfo};
+
+        let mut elf = create_minimal_elf();
+        elf.resize(64 + 56, 0); // One empty program header.
+        let (_dir, path) = create_test_file(&elf).unwrap();
+        let mut symbols = analyze_symbols(&path).unwrap();
+        let empty = analyze_dependencies(&path, &symbols, None).unwrap();
+        assert!(empty.dependencies.is_empty());
+        let json = serde_json::to_value(empty).unwrap();
+        assert!(json.get("loader_notes").is_none());
+
+        let large = elf_with_shared_strings(MAX_TABLE_STRINGS / 2);
+        let (_large_dir, large_path) = create_test_file(&large).unwrap();
+        assert!(needed_libraries(&large_path).is_empty());
+        let mut notes = Vec::new();
+        assert!(needed_libraries_with_notes(&large_path, &mut notes).is_empty());
+        assert!(notes[0].contains("string tables"));
+        symbols.imports.push(ImportInfo {
+            name: "printf".into(),
+            library: Some("libc.so.6".into()),
+            address: None,
+            ordinal: None,
+            is_delayed: false,
+        });
+        let partial = analyze_dependencies(&large_path, &symbols, None).unwrap();
+        assert_eq!(partial.dependencies[0].name, "libc.so.6");
+        let json = serde_json::to_value(partial).unwrap();
+        let note = json["loader_notes"][0].as_str().unwrap();
+        assert_eq!(note, notes[0]);
+        assert!(note.contains("not enumerated"));
+        assert!(note.contains("string tables"));
+    }
+
+    #[test]
+    fn string_tables_are_limited_before_they_are_indexed() {
+        let small = elf_with_shared_strings(4096);
+        assert_eq!(elf_string_tables(&small).unwrap().len(), 3);
+        assert!(check_string_tables(&small).is_ok());
+        // Each table is under the limit. Together they are over it.
+        let large = elf_with_shared_strings(MAX_TABLE_STRINGS / 2);
+        assert!(check_string_tables(&large).is_err());
+
+        let mut pe = vec![0u8; 128 + MAX_TABLE_STRINGS + 8];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c] = 64;
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[76..80].copy_from_slice(&128u32.to_le_bytes());
+        let size = u32::try_from(MAX_TABLE_STRINGS + 8).unwrap();
+        pe[128..132].copy_from_slice(&size.to_le_bytes());
+        assert!(check_string_tables(&pe).is_err());
+        pe[128..132].copy_from_slice(&64u32.to_le_bytes());
+        assert!(check_string_tables(&pe).is_ok());
     }
 }

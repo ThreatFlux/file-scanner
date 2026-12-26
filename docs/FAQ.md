@@ -207,7 +207,7 @@ printf '%s\n' "$INIT" \
   | file-scanner mcp-stdio 2>/dev/null | jq -c '{id, tools: (.result.tools // [] | length)}'
 ```
 
-The second reply should say 17 tools. Do not pretty-print the requests: each line is parsed on its own.
+The second reply should say 19 tools. Do not pretty-print the requests: each line is parsed on its own.
 
 ### The HTTP server answers 403 or 401
 

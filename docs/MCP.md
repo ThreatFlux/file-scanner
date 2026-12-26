@@ -2,9 +2,10 @@
 
 `file-scanner` can run as an [MCP](https://modelcontextprotocol.io) server. An AI client such as Claude Code,
 Claude Desktop, Cursor or VS Code then calls its tools to look at files on your machine: executables, scripts,
-documents, archives, Java archives and npm or Python packages. The scanner reads files and never runs them.
+documents, archives, Java archives and Debian, Cargo, npm or Python packages. The scanner reads files and
+never runs them.
 
-The server has 17 tools. They are built to be used in this order: an overview first, then a targeted question,
+The server has 19 tools. They are built to be used in this order: an overview first, then a targeted question,
 then a paged drill-down. Full analysis runs are cached, so the follow-up questions are cheap.
 
 ## Contents
@@ -79,7 +80,7 @@ python3 scripts/install-mcp.py --allow-root "$PWD"
 ```
 
 The installer builds the locked release for the Rust host architecture, checks the stdio handshake, all
-17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
+19 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
 copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
 arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
 safe. Choose a different `--name` for a parallel installation. A matching entry keeps its settings by default.
@@ -308,7 +309,7 @@ Notes:
    `other_lists` when the section has more than one list, and the `disassembly` step (of `sections: ["disassembly"]`
    and of `all: true`) carries a nested `then` step. The tools that return `next_steps` are `analyze_file`,
    `disassemble`, `compare_files`, `search_strings`, `cache_status`, `analyze_document` and `analyze_script` (inside
-   `summary`), `inspect_archive`, `analyze_java_file` and the two package tools. `query_analysis`, `read_hex`,
+   `summary`), `inspect_archive`, `analyze_java_file` and the four package tools. `query_analysis`, `read_hex`,
    `string_details`, `llm_analyze_file`, `yara_scan_file` and `cache_clear` have none. Advice that is not a call is
    not a step: `cache_status` and `search_strings` put it in `hint`, and `inspect_archive` puts it in
    `summary.notes`. The overview offers a specialist step only when the call would work as written. For a script
@@ -326,7 +327,8 @@ Notes:
 4. **Compare and search.** `compare_files` for two files; `search_strings` and `string_details` to hunt a string
    across files.
 5. **Specialist tools** by file kind: `analyze_document` (PDF, Office), `analyze_script`, `inspect_archive`,
-   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`. The overview names the right one.
+   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`,
+   `analyze_cargo_package`. The overview names the right one.
 6. **Detection.** `llm_analyze_file` gives a compact digest and a draft YARA rule. `yara_scan_file` tests a rule.
 7. **Housekeeping.** `cache_status` shows what is cached. `cache_clear` forgets it.
 
@@ -470,10 +472,10 @@ printf '%s\n' "$INIT" \
 
 ```text
 {"id":1,"tools":0}
-{"id":2,"tools":17}
+{"id":2,"tools":19}
 ```
 
-The `initialize` reply carries the server's instructions; the second reply lists all 17 tools. The server writes
+The `initialize` reply carries the server's instructions; the second reply lists all 19 tools. The server writes
 only JSON-RPC to stdout; the banner goes to stderr.
 
 ## Tool reference
@@ -667,7 +669,7 @@ sentences. Under `--no-cache` every call recomputes the section anyway.
 Limits: a file over 256 MiB gets an overview without the whole-file sections (the answer says what was skipped and
 the call that runs it). A directory walk stops after 200,000 entries or 10 seconds. The overview names the specialist
 tool for the file's kind (`analyze_document`, `analyze_script`, `inspect_archive`, `analyze_java_file`,
-`analyze_npm_package`, `analyze_python_package`).
+`analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`).
 
 Section cache keys: `binary_info` is stored under `binary_info[:arch=<a>]:name=<class>` and `yara_indicators` under
 `yara_indicators:min=<n>[:arch=<a>]:name=<class>`, where the class comes from the file name: `java-archive` for
@@ -684,6 +686,10 @@ Each page includes the file's `sha256`. Evidence links from a profile supply tha
 Import links also carry the filename classification used to parse the original copy. Keep both
 arguments when paging. If an alias points to identical bytes with a different parser classification,
 run `analyze_file` again to refresh the report.
+
+When the native loader list is incomplete, each page of `dependencies` includes a `note` that explains
+the limitation. The summary and Rust dependency report carry the same warnings in `loader_notes`.
+Rust callers that need just the loader list and its warnings can use `binary_parser::needed_libraries_with_notes`.
 
 | Argument | Notes |
 | --- | --- |
@@ -1224,7 +1230,8 @@ is rated by its content.
 ### inspect_archive
 
 List the entries of an archive without extracting it: `.zip` (and `.jar`, `.apk`, `.docx` and other ZIP-based files),
-`.tar`, `.tar.gz`/`.tgz`, `.rar` (4 and 5) and `.7z`.
+`.tar`, `.tar.gz`/`.tgz`, `.crate`, `.deb` (outer ar members), `.rar` (4 and 5) and `.7z`.
+To check the files inside a package, use its package tool below.
 
 | Argument | Notes |
 | --- | --- |
@@ -1311,6 +1318,99 @@ listed as "present, not verified"; `classes.dex` is not parsed, so APK code is n
 files is rated at least Medium, with the basis `<n> DEX file(s) hold Dalvik code that is not parsed`); there is no
 vulnerable-library (CVE) check.
 
+### analyze_deb_package and analyze_cargo_package
+
+Pass one local file. The scanner never installs packages, invokes Cargo, runs scripts, expands macros
+or downloads dependencies. Server grants apply to MCP calls. Standalone Rust functions accept caller-supplied
+paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the full reports.
+For `--all`, the CLI analyzes a private copy of the package and rejects a mismatch with the file's
+SHA-256. This uses the same temporary storage and snapshot size limit as the MCP server.
+
+```json
+{"name":"analyze_deb_package","arguments":{"package_path":"/samples/demo.deb"}}
+```
+
+```json
+{"name":"analyze_cargo_package","arguments":{"package_path":"/samples/demo-1.0.0.crate","section":"files","limit":10}}
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `package_path` (required) | Absolute path to a local package under the server's file grants. |
+| `section` | `summary`, `files`, `findings`, `dependencies`, `vulnerabilities`, or `locked_packages` (Cargo only). |
+| `offset`, `limit`, `max_output_bytes` | Use `next_offset` for the next page. The usual output budget applies. |
+| `report_id` | Pass the previous response's identifier to continue the same report. |
+
+When combining pages, pass `report_id` with every follow-up, including requests that use `next_offset`.
+The tool rejects a mismatched identifier. Discard earlier pages and start again at the summary if the
+package or report changed. A retry can produce a different report for the same file after a timeout.
+Treat a call without `report_id` as an independent request.
+
+The tool returns whole rows. If the first row exceeds the budget, `returned` is zero and `next_offset`
+stays at the current offset. Repeat the request with the same `report_id` and raise `max_output_bytes`
+to at least `required_output_bytes`. If that exceeds the 400,000-byte ceiling, use the full CLI report
+to inspect the row. When later rows exist, pass `skip_offset` as `offset` to skip the oversized row.
+
+Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes
+counts and follow-up calls. The files page includes hashes, entropy, built-in YARA matches, script findings
+and native executable details when recognized. The findings page lists the findings of the package and of every file
+in it as `{kind, finding}`: `package` (archive entries, permissions, Rust source), `script`, `yara`, and `yara_weak`
+for informational YARA matches, which do not raise the risk. The summary counts each kind in `finding_kinds`. The
+Debian reader keeps the first 100 package findings. The Cargo reader returns up to 500 of the highest
+ranked findings, including up to 50 unsafe archive records. Both the summary and the findings page report
+`package_findings_total` before these limits and `package_findings_truncated` when findings were omitted.
+On a findings page, `total` counts the rows available to page through. The CLI calls the two package
+fields `findings_total` and `findings_truncated`. `information` describes ordinary content without
+affecting `complete`. Script findings in comments do not raise the risk. Each call uses a private snapshot.
+The cache key combines the SHA-256 of the snapshot with the package analyzer. Results marked `retryable`
+after a timeout or engine failure are never cached.
+
+**Debian.** The scanner checks the ar member order and Debian 2.0 marker, then reads the control and
+filesystem tar streams. Plain tar, gzip, XZ and Zstandard are supported. Other codecs, including legacy
+bzip2 and LZMA payloads, return an error. Control metadata includes dependencies with alternative groups
+preserved. The scanner looks at maintainer scripts and flags sensitive paths, special files, unsafe links
+and elevated permission bits. World-writable directories are flagged except for sticky `/tmp` and `/var/tmp`.
+Links are never followed. The decompressed limits are 32 MiB for control and 1 GiB for data, with at most
+50,000 entries in each.
+
+**Cargo.** The scanner expects gzip tar with a package directory containing `Cargo.toml`. It reads the
+normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
+procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
+Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that
+a build script or procedural macro includes or declares as modules receive compile-time checks.
+The scanner resolves string literals and nested `concat!` calls made entirely of string literals.
+It checks both default and alternate locations for conditional module paths. Other expressions, including
+`concat!("helper", 1)`, can remain unresolved. The scanner does not expand macros. It follows every package
+file that a macro call or definition names in a string. The scan is incomplete when it finds an unresolved
+expression, an inner path attribute or a traversal limit. The same applies when a macro could make a module or an
+include that its text does not show. The scanner then treats all `.rs` files as potential compile-time inputs. A
+file with another suffix, or no suffix, can miss Rust-specific checks if its path could not be resolved.
+The checks use text heuristics. Lockfiles and package identities are unverified claims.
+Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
+counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and
+ordinary source scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never
+receive whole-file hashes.
+
+**Coverage.** Both formats share a payload budget of 400 files, 16 MiB per file and 64 MiB in total,
+with a cooperative 30-second scanning budget. A gzip file that holds one plain file, such as a changelog or manual
+page, is decompressed in memory and scanned within a further 64 MiB. Nested archives and other compressed files
+receive raw byte checks only and make the report incomplete. An executable whose string tables hold more than
+4,194,304 strings is not parsed. Check file notes for omissions. In standalone native dependency
+reports, `loader_notes` discloses limits that prevented a complete list of loader dependencies.
+The report may still include dependencies identified through imports and strings.
+
+**Damaged and ambiguous archives.** The tar reader, which the npm and Python tools share, refuses an archive with an
+entry that other tar readers extract under another name or with other content. Examples are sparse files, conflicting
+or empty name records and non-standard entry types. A tar without its end marker, with a name record that has no
+entry or with entries after a zero block is reported with a note and `complete: false`.
+
+A complete input scan does not imply complete advisory coverage. The small offline
+[Debian Security Tracker](https://security-tracker.debian.org/tracker/) subset covers selected versions of
+libc6, openssh-server, xz-utils and liblzma5, including exact Depends and Pre-Depends pins.
+The [RustSec](https://rustsec.org/advisories/) subset covers h2, mio and libsqlite3-sys for claimed package
+versions, exact crates.io pins and crates.io lock entries. Matches require human review of the release,
+platform and build options. An empty result cannot establish that a package is safe.
+
 ### analyze_npm_package
 
 Vet a local npm package. The tool is offline: it never downloads anything.
@@ -1377,7 +1477,7 @@ file. Known gaps: on a file system whose times move in steps of
 one or two seconds (HFS+, FAT, some network mounts) a source file rewritten with the same size in the same step can
 be answered from the cache; a manifest reached through a symbolic link into a file outside the directory is keyed by
 the link, so an edit of the target can still be answered from the cache. Use `--no-cache` or a fresh `--cache-dir`
-in those cases. The keys are `package:npm:v5` and `package:python:v5`.
+in those cases. The keys are `package:npm:v6` and `package:python:v6`.
 
 When a tarball, sdist or zip has entries that leave the package directory or link outside it, the note begins
 `UNSAFE ARCHIVE ENTRIES: {total} entries leave the package directory or link outside it: ...`, lists up to 5
@@ -1469,7 +1569,7 @@ What raises the rating, in both package tools:
 All of this is heuristic. The tie between a run and a write is a name and literal match, so a dropper that builds its
 command far from the write and shares no name with it can be missed. A file that a hook runs, or `setup.py`, is judged
 High only for obfuscation findings; other Medium findings there add nothing. The cached answers of both package tools
-use the keys `package:npm:v5` and `package:python:v5`, so results that an earlier build stored are recomputed.
+use the keys `package:npm:v6` and `package:python:v6`, so results that an earlier build stored are recomputed.
 
 Known limits of the package ratings (both tools, from the same scanner):
 
@@ -1865,7 +1965,7 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
 ```
 
 ```text
-17
+19
 ```
 
 Call a tool (the name goes in the body and in `Mcp-Name`):
@@ -2002,7 +2102,7 @@ The server keeps two kinds of results, so drill-down calls do not repeat work.
   and the package sections) carry a revision in their key: a result stored by an earlier build with older rules is
   recomputed, not served. Some keys carry more: `binary_info` and `yara_indicators` add a name class (`java-archive`,
   `java-class` or `content`), `taint` the file path, and the package
-  sections `package:npm:v5` and `package:python:v5` (see [analyze_file](#analyze_file) and
+  sections `package:npm:v6` and `package:python:v6` (see [analyze_file](#analyze_file) and
   [analyze_npm_package](#analyze_npm_package)). A call after an upgrade can therefore report `cache: miss` once. A
   package directory is cached only when the whole tree was keyed. A signature result stays in memory only
   and is never cached when a `.sig` or `.asc` file sits beside the file. The first overview after restart
@@ -2098,7 +2198,7 @@ What this server does and does not do.
 bare name often is not on a GUI client's `PATH`.
 
 **No tools appear.** Restart the client after editing its config. In Claude Code run `claude mcp list`. Check that
-`tools/list` returns 17 tools with the one-line session in [Testing by hand](#testing-by-hand).
+`tools/list` returns 19 tools with the one-line session in [Testing by hand](#testing-by-hand).
 
 **`403` from the HTTP server.** The `Host` or `Origin` header is not allowed. If clients reach the server through a
 name, add `--allowed-host name`; for a browser app add `--allowed-origin`.

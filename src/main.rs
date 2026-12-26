@@ -50,8 +50,10 @@ mod behavioral_analysis;
 mod binary_parser;
 mod cache;
 mod call_graph;
+mod cargo_analysis;
 mod code_metrics;
 mod control_flow;
+mod deb_analysis;
 mod dependency_analysis;
 mod disassembly;
 mod entropy_analysis;
@@ -66,6 +68,7 @@ mod metadata;
 mod npm_analysis;
 mod npm_vuln_db;
 mod ole_vba_analysis;
+mod package_payload;
 mod package_scan;
 mod pdf_analysis;
 mod python_analysis;
@@ -487,6 +490,10 @@ enum Commands {
         )]
         timeout: Option<u64>,
     },
+    /// Inspect a Debian binary package, including scripts and installed files
+    AnalyzeDeb { package_path: PathBuf },
+    /// Inspect a Rust Cargo package, including build scripts and dependencies
+    AnalyzeCrate { package_path: PathBuf },
     /// Analyze NPM package for security issues
     AnalyzeNpm {
         #[arg(help = "Path to NPM package or package.json")]
@@ -584,6 +591,16 @@ async fn run(args: Args) -> Result<()> {
                 (max_files, timeout),
             )
             .await;
+        }
+        Some(Commands::AnalyzeDeb { package_path }) => {
+            let report = deb_analysis::analyze_deb_package(&package_path)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Some(Commands::AnalyzeCrate { package_path }) => {
+            let report = cargo_analysis::analyze_cargo_package(&package_path)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
         }
         Some(Commands::AnalyzeNpm { package_path }) => {
             return handle_npm_analysis(package_path).await;
@@ -808,6 +825,29 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // Keep the ordinary metadata shape, adding a report only for package scans.
+    let (package, package_error) = if args.all {
+        match package_report(&metadata) {
+            Ok(report) => (report, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+    #[derive(serde::Serialize)]
+    struct ScanOutput {
+        #[serde(flatten)]
+        metadata: FileMetadata,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_analysis: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_analysis_error: Option<String>,
+    }
+    let metadata = ScanOutput {
+        metadata,
+        package_analysis: package,
+        package_analysis_error: package_error,
+    };
     match args.format.as_deref() {
         Some("json") => {
             println!("{}", serde_json::to_string(&metadata)?);
@@ -821,6 +861,31 @@ async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn package_report(metadata: &FileMetadata) -> Result<Option<serde_json::Value>> {
+    let path = &metadata.file_path;
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let deb = extension.eq_ignore_ascii_case("deb")
+        || metadata.mime_type.as_deref() == Some("application/vnd.debian.binary-package");
+    if !deb && !extension.eq_ignore_ascii_case("crate") {
+        return Ok(None);
+    }
+    let hashes = metadata
+        .hashes
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Missing package digest"))?;
+    mcp_server::snapshot::with_cli_package(path, &hashes.sha256, |copy| {
+        let report = if deb {
+            serde_json::to_value(deb_analysis::analyze_deb_package(copy)?)?
+        } else {
+            serde_json::to_value(cargo_analysis::analyze_cargo_package(copy)?)?
+        };
+        Ok(Some(report))
+    })
 }
 
 async fn handle_llm_analyze(
@@ -906,6 +971,22 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_rejects_a_package_replaced_after_hashing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["example.deb", "example.crate"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"original")?;
+            let mut metadata = FileMetadata::new(&path)?;
+            metadata.extract_basic_info()?;
+            metadata.calculate_hashes().await?;
+            std::fs::write(&path, b"modified")?;
+            let error = package_report(&metadata).unwrap_err();
+            assert!(error.to_string().contains("changed after hashing"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn snapshot_preflight_leaves_abandoned_samples_alone() {

@@ -315,7 +315,7 @@ printf '%s\n' "$INIT" \
   | ./target/release/file-scanner mcp-stdio 2>/dev/null | jq -c '{id, tools: (.result.tools // [] | length)}'
 ```
 
-The second line of output should report 17 tools. To connect a client, see [MCP.md](MCP.md#client-setup); the binary
+The second line of output should report 19 tools. To connect a client, see [MCP.md](MCP.md#client-setup); the binary
 is at `target/release/file-scanner` after a source build and at `~/.cargo/bin/file-scanner` after `cargo install`. Use
 the absolute path in client configuration.
 

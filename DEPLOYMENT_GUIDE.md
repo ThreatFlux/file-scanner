@@ -112,7 +112,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3000/tools/lis
 curl -s -X POST http://127.0.0.1:3000/tools/list \
   -H "Authorization: Bearer $FILE_SCANNER_AUTH_TOKEN" |
   python3 -c 'import sys,json; print(len(json.load(sys.stdin)["result"]["tools"]))'
-# 17
+# 19
 ```
 
 `/tools/list` is one of the REST helper routes. The MCP endpoint itself, `/mcp`, is for MCP clients: it
@@ -423,7 +423,7 @@ notification, `tools/list`, an overview call and a cached drill-down.
 
 ```bash
 python3 scripts/mcp-smoke.py target/release/file-scanner
-# MCP handshake, tools/list (17 tools), analyze_file overview and cached query_analysis passed
+# MCP handshake, tools/list (19 tools), analyze_file overview and cached query_analysis passed
 ```
 
 It starts the binary itself over stdio, so it does not test a container or the HTTP server. For those,

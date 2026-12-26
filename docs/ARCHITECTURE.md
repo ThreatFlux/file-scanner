@@ -19,6 +19,7 @@ The binary runs in one of these modes, chosen by the first argument:
 |------------|------|
 | `file-scanner <file> [flags]` | `main.rs` builds a `FileMetadata` and runs the analyses the flags ask for. |
 | `llm-analyze`, `yara-scan`, `analyze-npm`, `analyze-python`, `analyze-java` | Handlers in `main.rs`. |
+| `analyze-deb`, `analyze-crate` | Offline package scanners in `deb_analysis.rs` and `cargo_analysis.rs`. |
 | `mcp-stdio`, `mcp-http`, `mcp-sse` | `McpTransportServer` in `src/mcp_transport.rs`. |
 
 ## Source layout
@@ -86,11 +87,12 @@ once per process, which owns:
 | `tools_documents.rs` | `analyze_document`, `analyze_script` |
 | `tools_formats.rs` | `inspect_archive`, and the file-kind detection `analyze_file` uses |
 | `tools_java.rs` | `analyze_java_file` |
+| `tools_package_archives.rs` | `analyze_deb_package`, `analyze_cargo_package` |
 | `tools_packages.rs` | `analyze_npm_package`, `analyze_python_package` |
 | `tools_services.rs` | `search_strings`, `string_details`, `cache_status`, `cache_clear` |
 | `tools_yara.rs` | `yara_scan_file` |
 
-That is 17 tools. `tools_analyze/` splits the analysis tools: `triage.rs` (the overview),
+That is 19 tools. `tools_analyze/` splits the analysis tools: `triage.rs` (the overview),
 `sections.rs` (section summaries), `query.rs` (paged lists), `compare.rs`, `inspect.rs`, `llm.rs`.
 
 Two shared modules shape every result:
