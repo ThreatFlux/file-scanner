@@ -1231,6 +1231,25 @@ fn pax_size(value: &[u8]) -> Result<u64, ()> {
         .ok_or(())
 }
 
+/// The key and value of a PAX record, and the data after it.
+type PaxRecord<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+
+/// Split the first `len key=value\n` record off the data of a PAX header.
+fn next_pax_record(data: &[u8]) -> Result<PaxRecord<'_>, ()> {
+    let space = data.iter().position(|&b| b == b' ').ok_or(())?;
+    let len = std::str::from_utf8(&data[..space])
+        .ok()
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or(())?;
+    if len <= space + 1 || len > data.len() {
+        return Err(());
+    }
+    let record = data[space + 1..len].strip_suffix(b"\n").ok_or(())?;
+    let equals = record.iter().position(|&b| b == b'=').ok_or(())?;
+    Ok((&record[..equals], &record[equals + 1..], &data[len..]))
+}
+
 /// Pull the path, link target and size from a PAX extended header. `Err` when
 /// the data is not made only of well-formed `len key=value\n` records, or a
 /// `size` is not plain decimal digits: other tar readers parse such data
@@ -1238,39 +1257,24 @@ fn pax_size(value: &[u8]) -> Result<u64, ()> {
 fn pax_records(data: &[u8]) -> Result<PaxRecords, PaxFault> {
     let mut fields = PaxRecords::default();
     let mut rest = data;
-    while !rest.is_empty() {
-        // Padding after the last record.
-        if rest.iter().all(|&b| b == 0) {
-            break;
-        }
-        let space = rest.iter().position(|&b| b == b' ').ok_or(())?;
-        let len = std::str::from_utf8(&rest[..space])
-            .ok()
-            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse::<usize>().ok())
-            .ok_or(())?;
-        if len <= space + 1 || len > rest.len() {
-            return Err(PaxFault::Malformed);
-        }
-        let record = rest[space + 1..len].strip_suffix(b"\n").ok_or(())?;
-        let equals = record.iter().position(|&b| b == b'=').ok_or(())?;
-        let (key, value) = (&record[..equals], &record[equals + 1..]);
+    // Zero bytes are padding after the last record.
+    while rest.iter().any(|&b| b != 0) {
+        let (key, value, next) = next_pax_record(rest)?;
+        rest = next;
         if key.starts_with(b"GNU.sparse.") || key == b"SCHILY.realsize" {
             return Err(PaxFault::Sparse);
         }
-        if matches!(key, b"path" | b"linkpath" | b"size")
-            && (value.is_empty() || value.contains(&0))
-        {
+        if !matches!(key, b"path" | b"linkpath" | b"size") {
+            continue;
+        }
+        if value.is_empty() || value.contains(&0) {
             return Err(PaxFault::Ambiguous);
         }
-        if let Some(value) = record.strip_prefix(b"path=") {
-            fields.path = Some(value.to_vec());
-        } else if let Some(value) = record.strip_prefix(b"linkpath=") {
-            fields.link = Some(value.to_vec());
-        } else if let Some(value) = record.strip_prefix(b"size=") {
-            fields.size = Some(pax_size(value)?);
+        match key {
+            b"path" => fields.path = Some(value.to_vec()),
+            b"linkpath" => fields.link = Some(value.to_vec()),
+            _ => fields.size = Some(pax_size(value)?),
         }
-        rest = &rest[len..];
     }
     Ok(fields)
 }
@@ -1315,6 +1319,38 @@ fn walk_tar_budget(
 
 const TAR_BLOCK: u64 = 512;
 
+/// Finds the zero blocks between entries, which the tar library skips.
+#[derive(Default)]
+struct TarPosition {
+    /// Where the next header stands when no zero block precedes it.
+    expected: u64,
+    /// Zero blocks were followed by an entry.
+    resumed: bool,
+    /// Two or more of them: the archive had ended.
+    after_end: bool,
+}
+
+impl TarPosition {
+    fn advance<R: Read>(&mut self, entry: &tar::Entry<'_, R>) {
+        let zeros = entry.raw_header_position().saturating_sub(self.expected) / TAR_BLOCK;
+        self.resumed |= zeros > 0;
+        self.after_end |= zeros > 1;
+        self.expected = entry
+            .raw_file_position()
+            .saturating_add(entry.size().div_ceil(TAR_BLOCK).saturating_mul(TAR_BLOCK));
+    }
+}
+
+const fn is_extension(kind: tar::EntryType) -> bool {
+    matches!(
+        kind,
+        tar::EntryType::GNULongName
+            | tar::EntryType::GNULongLink
+            | tar::EntryType::XHeader
+            | tar::EntryType::XGlobalHeader
+    )
+}
+
 /// Visit an already bounded stream, including compressed tar members of a Debian
 /// package. Sharing this raw walk keeps extension headers under the same limits.
 pub(crate) fn walk_tar_entries<R: Read>(
@@ -1337,9 +1373,9 @@ pub(crate) fn walk_tar_entries<R: Read>(
     let mut walk = TarWalk::default();
     let mut headers = TarHeaders::default();
     let mut ordinal = 0usize;
-    // Where the next header stands when no zero block precedes it.
-    let mut expected = 0u64;
-    let mut after_end = false;
+    let mut position = TarPosition::default();
+    // Set when the caller has what it wanted: the end is not looked at.
+    let mut stopped = false;
     for entry in entries {
         let mut entry = match entry {
             Ok(entry) => entry,
@@ -1351,19 +1387,8 @@ pub(crate) fn walk_tar_entries<R: Read>(
         };
         let kind = entry.header().entry_type();
         let size = entry.size();
-        let zeros = entry.raw_header_position().saturating_sub(expected) / TAR_BLOCK;
-        walk.resumed |= zeros > 0;
-        after_end |= zeros > 1;
-        expected = entry
-            .raw_file_position()
-            .saturating_add(size.div_ceil(TAR_BLOCK).saturating_mul(TAR_BLOCK));
-        if matches!(
-            kind,
-            tar::EntryType::GNULongName
-                | tar::EntryType::GNULongLink
-                | tar::EntryType::XHeader
-                | tar::EntryType::XGlobalHeader
-        ) {
+        position.advance(&entry);
+        if is_extension(kind) {
             if !headers.read_extension(kind, size, &mut entry)? {
                 walk.cut = true;
                 break;
@@ -1371,30 +1396,21 @@ pub(crate) fn walk_tar_entries<R: Read>(
             continue;
         }
         check_header(entry.header())?;
-        let raw_name = headers.resolve_name(kind, size, &entry)?;
-        let link = headers.resolve_link(&entry)?;
-        let item = TarItem {
-            ordinal,
-            path: String::from_utf8_lossy(&raw_name).into_owned(),
-            kind,
-            size,
-            mode: entry.header().mode().ok(),
-            link,
-            after_end,
-            reader: &mut entry,
-        };
+        let item = headers.item(ordinal, position.after_end, &mut entry)?;
         ordinal += 1;
         if !visit(item)? {
-            // The caller has what it wanted; the end was not looked at.
-            walk.pax_headers = headers.pax_headers;
-            walk.cut |= was_cut();
-            return Ok(walk);
+            stopped = true;
+            break;
         }
     }
     walk.pax_headers = headers.pax_headers;
     walk.cut |= was_cut();
-    walk.dangling = headers.pending();
-    walk.unterminated = !after_end && count.get().saturating_sub(expected) < 2 * TAR_BLOCK;
+    walk.resumed = position.resumed;
+    if !stopped {
+        walk.dangling = headers.pending();
+        walk.unterminated =
+            !position.after_end && count.get().saturating_sub(position.expected) < 2 * TAR_BLOCK;
+    }
     Ok(walk)
 }
 
@@ -1439,6 +1455,30 @@ struct TarHeaders {
 }
 
 impl TarHeaders {
+    /// The entry as other tar readers extract it, with the names from the
+    /// headers before it.
+    fn item<'a, R: Read>(
+        &mut self,
+        ordinal: usize,
+        after_end: bool,
+        entry: &'a mut tar::Entry<'_, R>,
+    ) -> Result<TarItem<'a>> {
+        let kind = entry.header().entry_type();
+        let size = entry.size();
+        let raw_name = self.resolve_name(kind, size, entry)?;
+        let link = self.resolve_link(entry)?;
+        Ok(TarItem {
+            ordinal,
+            path: String::from_utf8_lossy(&raw_name).into_owned(),
+            kind,
+            size,
+            mode: entry.header().mode().ok(),
+            link,
+            after_end,
+            reader: entry,
+        })
+    }
+
     /// A header was read whose entry has not come.
     fn pending(&self) -> bool {
         self.long_name.is_some() || self.long_link.is_some() || self.pax_open

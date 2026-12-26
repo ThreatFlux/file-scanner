@@ -1341,9 +1341,9 @@ in it as `{kind, finding}`: `package` (archive entries, permissions, Rust source
 for informational YARA matches, which do not raise the risk. The summary counts each kind in `finding_kinds`. The
 Debian and Cargo readers keep the first 100 and the 500 worst package findings: `package_findings_total` counts all of
 them and `package_findings_truncated` says whether some are not listed (`findings_total` and `findings_truncated` in the
-CLI report). `information` describes how ordinary content was handled
-and does not affect `complete`. A script finding in a comment is listed and does not raise the risk. Each call uses a private snapshot. Cached reports are keyed by
-its SHA-256 and the package analyzer. Results marked `retryable` after a timeout or engine failure are not cached.
+CLI report). `information` describes how ordinary content was handled and does not affect `complete`. A script finding
+in a comment is listed and does not raise the risk. Each call uses a private snapshot. Cached reports are keyed by its
+SHA-256 and the package analyzer. Results marked `retryable` after a timeout or engine failure are not cached.
 
 **Debian.** The scanner checks the ar member order and Debian 2.0 marker, then reads the control and
 filesystem tar streams. Plain tar, gzip, XZ and Zstandard are supported. Other codecs, including legacy
@@ -1356,11 +1356,11 @@ Links are never followed. The decompressed limits are 32 MiB for control and 1 G
 **Cargo.** The scanner expects gzip tar with a package directory containing `Cargo.toml`. It reads the
 normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
-Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. They use text
-heuristics. Lockfiles and package identities are unverified claims.
+Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that a build
+script includes or declares as modules are rated like the script. The checks use text heuristics. Lockfiles and package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
-counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and ordinary source scans to 1 MiB per file with a
-16 MiB selection budget. Partially read files never receive whole-file hashes.
+counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and ordinary source
+scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never receive whole-file hashes.
 
 **Coverage.** Both formats share a payload budget of 400 files, 16 MiB per file and 64 MiB in total,
 with a cooperative 30-second scanning budget. A gzip file that holds one plain file, such as a changelog or manual

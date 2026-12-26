@@ -422,19 +422,7 @@ impl Scan {
         let manifest = control::parse(&self.control.context("Missing Debian control file")?)?;
         let vulnerabilities = manifest.advisories(&mut self.notes);
         let payload = self.scanner.finish();
-        let mut information = Vec::new();
-        if self.links > 0 {
-            information.push(format!(
-                "{} links were inspected as metadata only and never followed",
-                self.links
-            ));
-        }
-        if payload.decompressed_files > 0 {
-            information.push(format!(
-                "{} gzip files were decompressed in memory and their content was scanned",
-                payload.decompressed_files
-            ));
-        }
+        let information = information(self.links, &payload);
         let complete = self.notes.is_empty() && payload.complete;
         if !payload.complete {
             self.notes
@@ -470,6 +458,22 @@ impl Scan {
             information,
         })
     }
+}
+
+fn information(links: usize, payload: &PayloadReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if links > 0 {
+        lines.push(format!(
+            "{links} links were inspected as metadata only and never followed"
+        ));
+    }
+    if payload.decompressed_files > 0 {
+        lines.push(format!(
+            "{} gzip files were decompressed in memory and their content was scanned",
+            payload.decompressed_files
+        ));
+    }
+    lines
 }
 
 fn sensitive_path(path: &str) -> bool {

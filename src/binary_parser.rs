@@ -1098,6 +1098,24 @@ fn check_string_tables(buf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn byte_range(start: u64, size: u64) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(start).ok()?;
+    Some(start..start.checked_add(usize::try_from(size).ok()?)?)
+}
+
+fn elf_section_range(
+    sections: &[goblin::elf::SectionHeader],
+    index: usize,
+) -> Option<std::ops::Range<usize>> {
+    let index = if index == goblin::elf::section_header::SHN_XINDEX as usize {
+        sections.first()?.sh_link as usize
+    } else {
+        index
+    };
+    let section = sections.get(index)?;
+    byte_range(section.sh_offset, section.sh_size)
+}
+
 /// The section-name, symbol-name and dynamic string tables, as goblin picks them.
 fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
     use goblin::container::{Container, Ctx};
@@ -1111,10 +1129,6 @@ fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
         Container::Little
     };
     let ctx = Ctx::new(container, head.endianness().ok()?);
-    let range = |start: u64, size: u64| -> Option<std::ops::Range<usize>> {
-        let start = usize::try_from(start).ok()?;
-        Some(start..start.checked_add(usize::try_from(size).ok()?)?)
-    };
     let sections = SectionHeader::parse(
         buf,
         usize::try_from(head.e_shoff).ok()?,
@@ -1122,27 +1136,15 @@ fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
         ctx,
     )
     .unwrap_or_default();
-    let mut tables = Vec::new();
-    let mut section_table = |index: usize| {
-        let index = if index == section_header::SHN_XINDEX as usize {
-            sections.first().map_or(0, |s| s.sh_link as usize)
-        } else {
-            index
-        };
-        if let Some(found) = sections
-            .get(index)
-            .and_then(|s| range(s.sh_offset, s.sh_size))
-        {
-            tables.push(found);
-        }
-    };
-    section_table(usize::from(head.e_shstrndx));
-    if let Some(symbols) = sections
+    let symbols = sections
         .iter()
         .rfind(|s| s.sh_type == section_header::SHT_SYMTAB)
-    {
-        section_table(symbols.sh_link as usize);
-    }
+        .map(|s| s.sh_link as usize);
+    let mut tables: Vec<_> = [Some(usize::from(head.e_shstrndx)), symbols]
+        .into_iter()
+        .flatten()
+        .filter_map(|index| elf_section_range(&sections, index))
+        .collect();
     let segments = ProgramHeader::parse(
         buf,
         usize::try_from(head.e_phoff).ok()?,
@@ -1151,7 +1153,10 @@ fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
     )
     .unwrap_or_default();
     if let Ok(Some(dynamic)) = Dynamic::parse(buf, &segments, ctx) {
-        tables.extend(range(dynamic.info.strtab as u64, dynamic.info.strsz as u64));
+        tables.extend(byte_range(
+            dynamic.info.strtab as u64,
+            dynamic.info.strsz as u64,
+        ));
     }
     Some(tables)
 }

@@ -247,8 +247,8 @@ fn build_reply(
     Ok(respond(value, budget))
 }
 
-fn summary(full: &Value, request: &Request, package: Package) -> Value {
-    let payload = &full["payload"];
+/// Row counts, findings by kind and the follow-up calls that list the rows.
+fn overview(full: &Value, request: &Request, package: Package) -> (Value, Value, Vec<Value>) {
     let findings = all_findings(full, package);
     let mut kinds = json!({});
     for kind in FINDING_KINDS {
@@ -258,7 +258,7 @@ fn summary(full: &Value, request: &Request, package: Package) -> Value {
     let mut counts = json!({});
     let mut steps = Vec::new();
     for (key, rows) in [
-        ("files", &payload["files"]),
+        ("files", &full["payload"]["files"]),
         ("findings", &listed),
         ("dependencies", &full["dependencies"]),
         ("locked_packages", &full["locked_packages"]),
@@ -274,6 +274,12 @@ fn summary(full: &Value, request: &Request, package: Package) -> Value {
             }
         }
     }
+    (counts, kinds, steps)
+}
+
+fn summary(full: &Value, request: &Request, package: Package) -> Value {
+    let payload = &full["payload"];
+    let (counts, kinds, steps) = overview(full, request, package);
     json!({
         "section": Section::Summary,
         "package": full.get("package").or_else(|| full.get("name")),
