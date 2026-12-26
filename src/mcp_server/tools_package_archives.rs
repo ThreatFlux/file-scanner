@@ -3,8 +3,8 @@
 
 use super::{
     output::{
-        fit_rows, input_schema_with_budget, page, parse_request, respond, tool_error,
-        DEFAULT_LIMIT, MAX_OUTPUT_BYTES, MIN_OUTPUT_BYTES,
+        fit_rows, input_schema_with_budget, page, parse_request, respond, respond_text,
+        strip_nulls, tool_error, DEFAULT_LIMIT, MAX_OUTPUT_BYTES, MIN_OUTPUT_BYTES,
     },
     snapshot::{Admission, Snapshot},
     FileScannerMcp,
@@ -40,6 +40,7 @@ struct Request {
     /// If it changes, discard earlier pages and restart from the summary.
     report_id: Option<String>,
     /// Zero-based position in the requested list. Pair next_offset with report_id.
+    /// If next_offset equals offset, see required_output_bytes and hint before retrying.
     offset: Option<usize>,
     /// Maximum rows to return.
     limit: Option<usize>,
@@ -62,7 +63,7 @@ impl Package {
     fn key(self) -> &'static str {
         match self {
             Self::Deb => "package:deb:v3",
-            Self::Cargo => "package:cargo:v4",
+            Self::Cargo => "package:cargo:v5",
         }
     }
 
@@ -272,16 +273,56 @@ fn build_reply(
     let mut value = report_view(&full, request, package)?;
     value["sha256"] = input.sha256.clone().into();
     value["cache"] = status.into();
-    if let Some(total) = value["total"].as_u64() {
-        fit_rows(
-            &mut value,
-            "items",
-            budget.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES),
-            request.offset.unwrap_or_default(),
-            total as usize,
-        );
+    Ok(render_view(value, budget))
+}
+
+/// Send exactly the bytes we sized. A generic cut inside a row would leave
+/// `next_offset` pointing past evidence that was never delivered.
+fn render_view(mut value: Value, budget: usize) -> CallToolResult {
+    let Some(total) = value["total"].as_u64() else {
+        return respond(value, budget);
+    };
+    let budget = budget.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
+    let offset = value["offset"].as_u64().unwrap_or_default() as usize;
+    strip_nulls(&mut value);
+    fit_rows(&mut value, "items", budget, offset, total as usize);
+    let mut text = value.to_string();
+    // fit_rows always keeps the first row. Give it the hint's space too
+    // before asking for a larger budget, even when more rows were requested.
+    if text.len() > budget
+        && value
+            .as_object_mut()
+            .and_then(|map| map.remove("hint"))
+            .is_some()
+    {
+        text = value.to_string();
     }
-    Ok(respond(value, budget))
+    if text.len() <= budget {
+        return respond_text(text);
+    }
+
+    let required = text.len();
+    value["items"] = json!([]);
+    value["returned"] = 0.into();
+    value["required_output_bytes"] = required.into();
+    value["hint"] = if required <= MAX_OUTPUT_BYTES {
+        format!(
+            "Retry offset {offset} with the same report_id and max_output_bytes of at least {required}."
+        )
+    } else {
+        let mut hint = format!(
+            "The row at offset {offset} exceeds the {MAX_OUTPUT_BYTES} byte ceiling. \
+             Use the full CLI report to inspect it."
+        );
+        if let Some(next) = value["next_offset"].as_u64() {
+            value["skip_offset"] = next.into();
+            hint.push_str(" To skip this row explicitly, pass skip_offset as offset with report_id.");
+        }
+        hint
+    }
+    .into();
+    value["next_offset"] = offset.into();
+    respond(value, budget)
 }
 
 /// Row counts, findings by kind and the follow-up calls that list the rows.
@@ -359,6 +400,73 @@ fn summary(full: &Value, request: &Request, package: Package) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn files_page(full: &Value, offset: usize, budget: usize) -> Value {
+        let request: Request = serde_json::from_value(json!({
+            "package_path": "fixture", "section": "files", "offset": offset,
+            "report_id": full["report_id"],
+        }))
+        .unwrap();
+        let mut view = report_view(full, &request, Package::Deb).unwrap();
+        view["sha256"] = "0".repeat(64).into();
+        view["cache"] = "hit".into();
+        let reply = render_view(view, budget);
+        let text = &reply.content[0].as_text().unwrap().text;
+        assert!(text.len() <= budget);
+        let page: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(page["report_id"], full["report_id"]);
+        assert_eq!(page["offset"], offset);
+        assert!(page.get("truncated").is_none());
+        page
+    }
+
+    #[test]
+    fn oversized_native_row_advances_only_after_all_libraries_fit() {
+        let libraries: Vec<_> = (0..32).map(|i| format!("lib{i:0122}.so")).collect();
+        let row = json!({"path": "demo", "binary": {"needed_libraries": libraries}});
+        let full = json!({
+            "report_id": "1".repeat(64),
+            "payload": {"files": [{"path": "first"}, row, {"path": "last"}]},
+        });
+        let first = files_page(&full, 0, MIN_OUTPUT_BYTES);
+        assert_eq!(first["returned"], 1);
+        assert_eq!(first["next_offset"], 1);
+        let retry = files_page(&full, 1, MIN_OUTPUT_BYTES);
+        assert_eq!(retry["items"], json!([]));
+        assert_eq!(retry["returned"], 0);
+        assert_eq!(retry["next_offset"], 1);
+        assert!(retry.get("skip_offset").is_none());
+        let required = retry["required_output_bytes"].as_u64().unwrap() as usize;
+        assert!(required > MIN_OUTPUT_BYTES);
+        let delivered = files_page(&full, 1, required);
+        assert_eq!(delivered["returned"], 1);
+        assert_eq!(delivered["items"][0], row);
+        assert_eq!(delivered["next_offset"], 2);
+        let last = files_page(&full, 2, MIN_OUTPUT_BYTES);
+        assert_eq!(last["items"][0]["path"], "last");
+        assert!(last.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn rows_above_the_ceiling_require_an_explicit_skip() {
+        let giant = json!({"path": "giant", "notes": ["x".repeat(MAX_OUTPUT_BYTES)]});
+        let full = json!({
+            "report_id": "2".repeat(64),
+            "payload": {"files": [giant, {"path": "middle"}, giant]},
+        });
+        let blocked = files_page(&full, 0, MAX_OUTPUT_BYTES);
+        assert_eq!(blocked["returned"], 0);
+        assert_eq!(blocked["next_offset"], 0);
+        assert!(blocked["required_output_bytes"].as_u64().unwrap() > MAX_OUTPUT_BYTES as u64);
+        assert_eq!(blocked["skip_offset"], 1);
+        let middle = files_page(&full, 1, MAX_OUTPUT_BYTES);
+        assert_eq!(middle["items"][0]["path"], "middle");
+        assert_eq!(middle["next_offset"], 2);
+        let last = files_page(&full, 2, MAX_OUTPUT_BYTES);
+        assert_eq!(last["items"], json!([]));
+        assert_eq!(last["next_offset"], 2);
+        assert!(last.get("skip_offset").is_none());
+    }
 
     #[test]
     fn findings_page_counts_only_retained_rows() {

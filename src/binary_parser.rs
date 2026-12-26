@@ -486,13 +486,21 @@ fn complete_from_goblin(info: &mut BinaryInfo, buffer: &[u8]) {
 /// Shared libraries a native binary needs at load time (ELF `DT_NEEDED`, PE
 /// imported DLLs, Mach-O load commands; for a universal Mach-O, the analyzed
 /// slice). Empty for other formats, unreadable files or resource-limit refusals.
+/// Use [`needed_libraries_with_notes`] to distinguish a limit from an empty list.
 #[must_use]
 pub fn needed_libraries(path: &Path) -> Vec<String> {
     needed_libraries_with_notes(path, &mut Vec::new())
 }
 
-pub(crate) fn needed_libraries_with_notes(path: &Path, notes: &mut Vec<String>) -> Vec<String> {
+/// Enumerate the same libraries as [`needed_libraries`], appending coverage
+/// notes to `notes`. A read failure, an unparseable native image or a parser
+/// refusal returns an empty list with a note. A library count limit returns
+/// the retained names with a note. Other file formats return an empty list
+/// without a note, as does a native image with no loader dependencies.
+#[must_use]
+pub fn needed_libraries_with_notes(path: &Path, notes: &mut Vec<String>) -> Vec<String> {
     let Ok(buffer) = fs::read(path) else {
+        notes.push("The file could not be read to enumerate loader dependencies.".into());
         return Vec::new();
     };
     let data = select_fat_slice(&buffer, None).map_or(&buffer[..], |s| s.data);
@@ -507,7 +515,17 @@ pub(crate) fn needed_libraries_with_notes(path: &Path, notes: &mut Vec<String>) 
         Ok(Object::Elf(elf)) => unique_names(elf.libraries.iter().copied(), notes),
         Ok(Object::PE(pe)) => unique_names(pe.libraries.iter().copied(), notes),
         Ok(Object::Mach(goblin::mach::Mach::Binary(m))) => mach_needed_libraries(&m, notes),
-        _ => Vec::new(),
+        _ => {
+            if matches!(
+                crate::metadata::mime_type_of(&buffer),
+                "application/x-elf" | "application/x-dosexec" | "application/x-mach-binary"
+            ) {
+                notes.push(
+                    "The native image could not be parsed to enumerate loader dependencies.".into(),
+                );
+            }
+            Vec::new()
+        }
     }
 }
 
@@ -2246,6 +2264,22 @@ mod tests {
     }
 
     #[test]
+    fn loader_notes_distinguish_read_and_parse_failures_from_other_formats() {
+        let (dir, path) = create_test_file(b"plain text").unwrap();
+        let mut notes = Vec::new();
+        assert!(needed_libraries_with_notes(&path, &mut notes).is_empty());
+        assert!(notes.is_empty());
+
+        let missing = dir.path().join("missing");
+        assert!(needed_libraries_with_notes(&missing, &mut notes).is_empty());
+        assert!(notes[0].contains("could not be read"));
+
+        fs::write(&path, b"\x7fELF").unwrap();
+        assert!(needed_libraries_with_notes(&path, &mut notes).is_empty());
+        assert!(notes[1].contains("could not be parsed"));
+    }
+
+    #[test]
     fn dependency_report_distinguishes_absent_loader_dependencies_from_refusal() {
         use crate::dependency_analysis::analyze_dependencies;
         use crate::function_analysis::{analyze_symbols, ImportInfo};
@@ -2262,6 +2296,9 @@ mod tests {
         let large = elf_with_shared_strings(MAX_TABLE_STRINGS / 2);
         let (_large_dir, large_path) = create_test_file(&large).unwrap();
         assert!(needed_libraries(&large_path).is_empty());
+        let mut notes = Vec::new();
+        assert!(needed_libraries_with_notes(&large_path, &mut notes).is_empty());
+        assert!(notes[0].contains("string tables"));
         symbols.imports.push(ImportInfo {
             name: "printf".into(),
             library: Some("libc.so.6".into()),
@@ -2273,6 +2310,7 @@ mod tests {
         assert_eq!(partial.dependencies[0].name, "libc.so.6");
         let json = serde_json::to_value(partial).unwrap();
         let note = json["loader_notes"][0].as_str().unwrap();
+        assert_eq!(note, notes[0]);
         assert!(note.contains("not enumerated"));
         assert!(note.contains("string tables"));
     }

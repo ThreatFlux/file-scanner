@@ -246,9 +246,9 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
         ),
-        // Reports before r2 did not disclose loader enumeration limits.
+        // The loader reports limits and native-image parse failures.
         "dependencies" => format!(
-            "dependencies:r2:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+            "dependencies:r3:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
             options.min
         ),
         "behavioral" => {
@@ -1422,6 +1422,7 @@ pub(super) fn limit_notes(name: &str, section: &Value) -> Vec<String> {
             .filter(|n| n.starts_with("Limit"))
             .collect(),
         "call_graph" | "code_quality" => lines("/notes"),
+        "dependencies" => lines("/loader_notes"),
         "disassembly" => {
             // The instruction cap has its own note beside the page.
             let mut notes: Vec<String> = lines("/notes")
@@ -1584,7 +1585,10 @@ fn digest(value: &Value, depth: usize) -> Value {
 
 /// Keys that hold what an analyzer said about its own limits and failures.
 pub(super) fn is_note_key(key: &str) -> bool {
-    matches!(key, "note" | "notes" | "errors" | "warnings")
+    matches!(
+        key,
+        "note" | "notes" | "loader_notes" | "errors" | "warnings"
+    )
 }
 
 /// Longest note kept whole, in bytes.
@@ -3024,6 +3028,19 @@ mod tests {
             notes.contains("not stored") && notes.contains("decodes"),
             "{notes}"
         );
+    }
+
+    #[test]
+    fn dependency_pages_and_summaries_keep_loader_limits() {
+        for note in [
+            "Loader dependencies were not enumerated because the image exceeded a limit.",
+            "Only the first 4096 distinct needed libraries are listed.",
+        ] {
+            let section = json!({"dependencies": [], "loader_notes": [note]});
+            assert_eq!(limit_notes("dependencies", &section), [note]);
+            assert_eq!(digest(&section, 0)["loader_notes"][0], note);
+        }
+        assert!(limit_notes("dependencies", &json!({"dependencies": []})).is_empty());
     }
 
     /// A note about a limit is kept whole up to a few hundred bytes and is cut

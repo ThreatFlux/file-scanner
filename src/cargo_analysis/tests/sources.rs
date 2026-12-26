@@ -102,6 +102,28 @@ fn inline_override_is_relative_to_the_containing_source() -> Result<()> {
 }
 
 #[test]
+fn path_attributes_do_not_leak_past_unrelated_items() -> Result<()> {
+    for item in [
+        "fn unrelated() {}",
+        "struct Unrelated;",
+        "const UNRELATED: bool = false;",
+        "use std::fs;",
+    ] {
+        let build = format!(r#"#[path = "decoy.rs"] {item} mod actual; fn main() {{}}"#);
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", &build),
+            ("actual.rs", NETWORK),
+            ("decoy.rs", NETWORK),
+        ])?;
+        assert!(report.complete, "{item}: {:?}", report.notes);
+        assert_network(&report, "actual.rs", "High");
+        assert_network(&report, "decoy.rs", "Low");
+    }
+    Ok(())
+}
+
+#[test]
 fn conditional_inline_path_follows_both_directories_until_the_module_ends() -> Result<()> {
     let build = r#"
         #[cfg_attr(all(), path = "other")]

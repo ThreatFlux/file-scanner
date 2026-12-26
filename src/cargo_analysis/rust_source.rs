@@ -222,10 +222,40 @@ static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"\bmod\s+(?:r#)?(?P<module>\w+)\s*(?P<ending>[;{])|",
         r"#\s*\[\s*(?P<conditional>(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?",
         r"(?:r#)?path\s*=|",
-        r"\binclude\s*!\s*(?P<open>[(\[{])|[{}]",
+        r"\binclude\s*!\s*(?P<open>[(\[{])|#\s*\[|[{};]",
     ))
     .expect("static Rust pattern")
 });
+
+// Ignore item boundaries inside attributes, including macros in doc strings.
+// module_code has already hidden brackets in strings and comments.
+fn attribute_end(code: &str) -> usize {
+    let mut depth = 0usize;
+    for (at, byte) in code.bytes().enumerate() {
+        match byte {
+            b'[' => depth += 1,
+            b']' if depth == 1 => return at + 1,
+            b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+fn declarations(code: &str) -> impl Iterator<Item = regex::Captures<'_>> {
+    let mut end = 0;
+    DECLARATION.captures_iter(code).filter(move |token| {
+        let span = token.get(0).expect("whole declaration match");
+        if span.start() < end {
+            return false;
+        }
+        if span.as_str().starts_with('#') {
+            end = span.start() + attribute_end(&code[span.start()..]);
+            return span.as_str().ends_with('=');
+        }
+        true
+    })
+}
 
 /// The entry point and mod.rs look for modules in their own directory.
 /// A foo.rs module instead looks for its children in foo/.
@@ -257,7 +287,10 @@ struct Scope {
 }
 
 impl Scope {
-    fn brace(&mut self, token: &str) {
+    fn boundary(&mut self, token: &str) {
+        // A non-module item consumes its own path attributes.
+        self.paths.clear();
+        self.unconditional = false;
         if token == "{" {
             self.depth += 1;
         } else if token == "}" {
@@ -305,7 +338,7 @@ impl Scope {
         // include! is relative to its file. Count the opening brace that the
         // declaration match consumed so its closing brace cannot exit a module.
         if let Some(open) = token.name("open") {
-            self.brace(open.as_str());
+            self.boundary(open.as_str());
             let file = literals::argument(argument)?;
             next.push(Source::at(resolved_path(parent(source), &file)?));
         } else {
@@ -351,12 +384,10 @@ fn references(
         directories: vec![source.children],
         ..Scope::default()
     };
-    for token in DECLARATION.captures_iter(&code) {
+    for token in declarations(&code) {
         let span = token.get(0)?;
         if span.len() == 1 {
-            // A brace can belong to a macro in an intervening attribute.
-            // Only a module declaration consumes a pending path override.
-            scope.brace(span.as_str());
+            scope.boundary(span.as_str());
             continue;
         }
         // Charge each possible directory to bound nested conditional paths.

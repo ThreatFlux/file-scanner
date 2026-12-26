@@ -687,6 +687,10 @@ Import links also carry the filename classification used to parse the original c
 arguments when paging. If an alias points to identical bytes with a different parser classification,
 run `analyze_file` again to refresh the report.
 
+When the native loader list is incomplete, each page of `dependencies` includes a `note` that explains
+the limitation. The summary and Rust dependency report carry the same warnings in `loader_notes`.
+Rust callers that need just the loader list and its warnings can use `binary_parser::needed_libraries_with_notes`.
+
 | Argument | Notes |
 | --- | --- |
 | `file_path`*, `section`* | One of the sections above except `hashes`, `metadata`, `hex_dump`, `signatures`. |
@@ -1342,6 +1346,11 @@ The tool rejects a mismatched identifier. Discard earlier pages and start again 
 package or report changed. A retry can produce a different report for the same file after a timeout.
 Treat a call without `report_id` as an independent request.
 
+The tool returns whole rows. If the first row exceeds the budget, `returned` is zero and `next_offset`
+stays at the current offset. Repeat the request with the same `report_id` and raise `max_output_bytes`
+to at least `required_output_bytes`. If that exceeds the 400,000-byte ceiling, use the full CLI report
+to inspect the row. When later rows exist, pass `skip_offset` as `offset` to skip the oversized row.
+
 Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes
 counts and follow-up calls. The files page includes hashes, entropy, built-in YARA matches, script findings
 and native executable details when recognized. The findings page lists the findings of the package and of every file
@@ -1369,9 +1378,11 @@ normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It check
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
 Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that
 a build script or procedural macro includes or declares as modules receive compile-time checks.
-Literal paths and static `concat!` expressions are resolved without executing macros. For conditional
-module paths, the scanner checks both the default and alternate locations. Dynamic paths or traversal
-limits make the scan incomplete and trigger conservative scoring for Rust sources.
+The scanner resolves string literals and nested `concat!` calls made entirely of string literals.
+It checks both default and alternate locations for conditional module paths. Other expressions, including
+`concat!("helper", 1)`, can remain unresolved. An unresolved expression or a traversal limit makes the
+scan incomplete. The scanner then treats all `.rs` files as potential compile-time inputs. A file with
+another suffix, or no suffix, can miss Rust-specific checks if its path could not be resolved.
 The checks use text heuristics. Lockfiles and package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
 counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and
