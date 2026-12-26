@@ -13,9 +13,6 @@ multi-ecosystem-groups:
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
-    # Dependabot reads the workspace root a second time under this name and then fails
-    # with "No Cargo.toml!" (dependabot/dependabot-core#17352). Remove once that is fixed.
-    exclude-paths: ["../Cargo.toml"]
     patterns: ["*"]
     multi-ecosystem-group: "nightly-dependencies"
     # crate-chain.yml moves these once their releases settle. Security updates still open here.
