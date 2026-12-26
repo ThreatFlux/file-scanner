@@ -291,7 +291,12 @@ impl Scope {
         }
     }
 
-    fn file(&mut self, source: &str, token: &regex::Captures<'_>, file: &str) -> String {
+    fn file(
+        &mut self,
+        source: &str,
+        token: &regex::Captures<'_>,
+        argument: &str,
+    ) -> Option<String> {
         // include! is relative to its file. Count the opening brace that the
         // declaration match consumed so its closing brace cannot exit a module.
         let base = if let Some(open) = token.name("open") {
@@ -302,7 +307,9 @@ impl Scope {
         } else {
             &self.directory
         };
-        super::target_path(&format!("{base}/{file}"))
+        let file = literals::argument(argument)?;
+        let path = super::target_path(&format!("{base}/{file}"));
+        (path.len() <= MAX_BUILD_PATH).then_some(path)
     }
 
     fn external(&self, name: &str, next: &mut Vec<Source>) {
@@ -323,7 +330,8 @@ fn references(
     text: &str,
     next: &mut Vec<Source>,
     remaining: &mut usize,
-) -> Option<()> {
+) -> Option<bool> {
+    let mut complete = true;
     let code = module_code(text);
     let mut scope = Scope {
         directory: source.children,
@@ -333,8 +341,9 @@ fn references(
     for token in DECLARATION.captures_iter(&code) {
         let span = token.get(0)?;
         if span.len() == 1 {
+            // A brace can belong to a macro in an intervening attribute.
+            // Only a module declaration consumes a pending path override.
             scope.brace(span.as_str());
-            renamed = None;
             continue;
         }
         *remaining = remaining.checked_sub(1)?;
@@ -344,20 +353,18 @@ fn references(
         if let Some(name) = token.name("module") {
             let inline = token.name("ending")?.as_str() == "{";
             scope.declare(name.as_str(), inline, renamed.take(), next);
-        } else {
-            let file = literals::argument(&text[span.end()..])?;
-            let resolved = scope.file(&source.path, &token, &file);
-            if resolved.len() > MAX_BUILD_PATH {
-                return None;
-            }
+        } else if let Some(resolved) = scope.file(&source.path, &token, &text[span.end()..]) {
             if token.name("open").is_some() || token.name("conditional").is_some() {
                 next.push(Source::at(resolved));
             } else {
                 renamed = Some(resolved);
             }
+        } else {
+            // An unresolved expression must not hide later literal includes.
+            complete = false;
         }
     }
-    Some(())
+    Some(complete)
 }
 
 /// A dynamic include or a traversal limit leaves the exact source set
@@ -370,6 +377,7 @@ pub(super) fn build_files<'a>(
     // One file can be compiled as two modules with different directories.
     let mut seen = HashSet::new();
     let mut remaining = MAX_BUILD_NAMES;
+    let mut complete = true;
     let mut next: Vec<_> = roots
         .into_iter()
         .map(|s| Source::at(s.to_owned()))
@@ -385,20 +393,27 @@ pub(super) fn build_files<'a>(
             continue;
         }
         files.insert(source.path.clone());
+        // Keep queued roots and known files, even when extensionless.
+        if remaining == 0 {
+            complete = false;
+            continue;
+        }
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
-        if references(source, &text, &mut next, &mut remaining).is_none() {
-            files.extend(
-                loaded
-                    .files
-                    .iter()
-                    .filter(|file| file.path.ends_with(".rs"))
-                    .map(|file| file.path.clone()),
-            );
-            return (files, false);
+        if references(source, &text, &mut next, &mut remaining) != Some(true) {
+            complete = false;
         }
     }
-    (files, true)
+    if !complete {
+        files.extend(
+            loaded
+                .files
+                .iter()
+                .filter(|file| file.path.ends_with(".rs"))
+                .map(|file| file.path.clone()),
+        );
+    }
+    (files, complete)
 }
 
 #[cfg(test)]

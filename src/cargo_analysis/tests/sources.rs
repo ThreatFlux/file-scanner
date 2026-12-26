@@ -28,6 +28,7 @@ fn resolves_static_macro_paths_without_promoting_examples() -> Result<()> {
         "include!(\"hel\\x70er.rs\");",
         "#[path = \"hel\\u{70}er.rs\"] mod entry;",
         "include!(r#\"helper.rs\"#);",
+        r#"#[path = "helper.rs"] #[doc = concat!{"helper"}] mod renamed;"#,
     ] {
         let report = analyze(&[
             ("Cargo.toml", &manifest),
@@ -55,6 +56,28 @@ fn unresolved_include_discloses_incomplete_coverage() -> Result<()> {
         .iter()
         .any(|note| note.contains("module resolution")));
     assert_network(&report, "generated.rs", "High");
+    Ok(())
+}
+
+#[test]
+fn unresolved_paths_keep_static_inputs_from_both_roots() -> Result<()> {
+    let manifest = format!("{MAIN}build='setup'\n[lib]\nproc-macro=true\n");
+    let source = r#"
+        include!("before.in");
+        include!{env!("GENERATED")}
+        include!("after.in");
+    "#;
+    let report = analyze(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", source),
+        ("src/before.in", NETWORK),
+        ("src/after.in", NETWORK),
+        ("setup", NETWORK),
+    ])?;
+    assert!(!report.complete);
+    for path in ["src/before.in", "src/after.in", "setup"] {
+        assert_network(&report, path, "High");
+    }
     Ok(())
 }
 
