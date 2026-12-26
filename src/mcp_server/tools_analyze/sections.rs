@@ -228,7 +228,7 @@ impl Planned {
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
-const THREATS_REVISION: u32 = 4;
+const THREATS_REVISION: u32 = 5;
 
 /// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.

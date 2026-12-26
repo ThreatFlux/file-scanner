@@ -1290,7 +1290,9 @@ rule hardcoded_xor_key : obfuscation {
         // A key literal: the name in its constant spellings with a run of
         // digits right after it. Identifiers such as xorKeyStream123 and
         // the standard library's XORKeyStream do not have that shape.
-        $key = /XOR_?(Key|KEY)[0-9]{6,}/ ascii
+        // The run has a fixed length: with an open end the engine reads a long
+        // run of digits again from every digit in it.
+        $key = /XOR_?(Key|KEY)[0-9]{6}/ ascii
     condition:
         $key
 }"#,
@@ -3567,5 +3569,48 @@ mod tests {
             reserve_detail(&held, MAX_FILE_DETAIL_BYTES),
             MAX_FILE_DETAIL_BYTES
         );
+    }
+
+    /// The fixed-length pattern fires on the same data as the open-ended one
+    /// it replaced.
+    #[test]
+    fn the_xor_key_rule_matches_what_the_open_ended_pattern_matched() {
+        let reference = regex::bytes::Regex::new(r"(?-u)XOR_?(Key|KEY)[0-9]{6,}").unwrap();
+        let source = get_builtin_rules()
+            .into_iter()
+            .find(|rule| rule.contains("rule hardcoded_xor_key"))
+            .unwrap();
+        let rules = compile_rule_sources(&[("r".into(), source.into())]).unwrap();
+        let parts = [
+            "XOR", "xor", "_", "__", "Key", "KEY", "key", "1", "23", "456", "7890", "123456", " ",
+            "a", "\0",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).unwrap()
+        };
+        let mut matched = 0;
+        for round in 0..20_000 {
+            let mut text = String::new();
+            if round % 2 == 0 {
+                text.push_str(["XORKey", "XOR_KEY", "XOR_Key", "XORKEY"][next(4)]);
+            }
+            for _ in 0..next(8) {
+                text.push_str(parts[next(parts.len())]);
+            }
+            let expected = reference.is_match(text.as_bytes());
+            let found = yara_x::Scanner::new(&rules)
+                .scan(text.as_bytes())
+                .unwrap()
+                .matching_rules()
+                .count()
+                == 1;
+            assert_eq!(found, expected, "{text:?}");
+            matched += usize::from(expected);
+        }
+        assert!(matched > 1000 && matched < 19_000, "{matched}");
     }
 }
