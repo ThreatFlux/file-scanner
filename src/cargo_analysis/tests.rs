@@ -1,3 +1,5 @@
+mod sources;
+
 use super::*;
 use flate2::{write::GzEncoder, Compression};
 

@@ -227,6 +227,7 @@ static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The entry point and mod.rs look for modules in their own directory.
 /// A foo.rs module instead looks for its children in foo/.
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct Source {
     path: String,
     children: String,
@@ -350,6 +351,8 @@ fn references(
 /// rate all Rust files as possible compile-time inputs.
 pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashSet<String> {
     let mut files = HashSet::new();
+    // One file can be compiled as two modules with different directories.
+    let mut seen = HashSet::new();
     let mut remaining = MAX_BUILD_NAMES;
     let mut next: Vec<_> = script
         .map(|s| Source::at(s.to_owned()))
@@ -362,9 +365,10 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
         else {
             continue;
         };
-        if !files.insert(source.path.clone()) {
+        if !seen.insert(source.clone()) {
             continue;
         }
+        files.insert(source.path.clone());
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
         if references(source, &text, &mut next, &mut remaining).is_none() {
