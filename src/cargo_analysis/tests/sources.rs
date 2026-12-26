@@ -1,4 +1,4 @@
-//! Which files a build compiles.
+//! Which files a build compiles, and what their source shows.
 use super::*;
 
 #[test]
@@ -225,5 +225,64 @@ fn unresolvable_module_declarations_make_the_report_incomplete() -> Result<()> {
         assert!(!report.complete, "{build}");
         assert_network(&report, "hidden.rs", "High");
     }
+    Ok(())
+}
+
+#[test]
+fn a_condition_cannot_hide_the_path_after_it() -> Result<()> {
+    for (condition, decoy) in [
+        (r#"path = "decoy.rs""#, "Low"),
+        (r#"any(a, path = "decoy.rs")"#, "Low"),
+        (r##"feature = r#"(", "#, path = "decoy.rs""##, "High"),
+        (r#"all(a, b = "(\"") /* ( */"#, "Low"),
+        // Not a plain condition: everything is followed.
+        (r#"a!(path = "decoy.rs")"#, "High"),
+    ] {
+        let build = format!("#[cfg_attr({condition}, path = \"other.rs\")] mod actual;");
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", &build),
+            ("other.rs", NETWORK),
+            ("actual.rs", NETWORK),
+            ("decoy.rs", NETWORK),
+        ])?;
+        assert_network(&report, "other.rs", "High");
+        assert_network(&report, "actual.rs", "High");
+        assert_network(&report, "decoy.rs", decoy);
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_comments_are_listed_without_raising_the_risk() -> Result<()> {
+    let build = "fn main() {} /* reqwest::get(url); */\nlet a = 1; // GITHUB_TOKEN\n";
+    let lock = "version=4\n[[package]]\nname='demo'\nversion='1.0.0'\n";
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("Cargo.lock", lock),
+        ("build.rs", build),
+    ])?;
+    assert_eq!(report.source_findings.len(), 2);
+    assert!(report.source_findings.iter().all(|f| f.in_comment));
+    assert!(report
+        .source_findings
+        .iter()
+        .all(|f| f.severity == "Medium"));
+    assert_eq!(report.risk_level, "low");
+    // One step below Medium, and nothing is below Low.
+    let source = "// GITHUB_TOKEN\n// Command::new(a)\n";
+    let report = analyze(&[("Cargo.toml", MAIN), ("src/lib.rs", source)])?;
+    assert_eq!(report.source_findings.len(), 2);
+    assert!(report.source_findings.iter().all(|f| f.severity == "Low"));
+    // The text in a string is not a comment, and code behind one counts.
+    let build = "fn main() { let a = \"/*\"; reqwest::get(url); } // reqwest::get(url)\n";
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("Cargo.lock", lock),
+        ("build.rs", build),
+    ])?;
+    assert!(!report.source_findings[0].in_comment);
+    assert_eq!(report.source_findings[0].severity, "High");
+    assert_eq!(report.risk_level, "high");
     Ok(())
 }

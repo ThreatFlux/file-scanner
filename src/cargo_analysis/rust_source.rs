@@ -27,7 +27,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 });
 
 /// Lists one location per rule and file: the first in code, or else the first
-/// in a comment, marked so that it does not raise the risk.
+/// in a comment, marked and one severity step lower.
 pub(super) fn findings(
     path: &str,
     bytes: &[u8],
@@ -48,8 +48,12 @@ pub(super) fn findings(
         let Some(hit) = code.or(commented) else {
             continue;
         };
+        let in_comment = code.is_none();
         let severity = match (rule.category, compile_time) {
+            ("credential-access" | "network", true) if in_comment => "Medium",
             ("credential-access" | "network", true) => "High",
+            // The step below Medium for a comment.
+            _ if in_comment => "Low",
             ("credential-access", _) | (_, true) => "Medium",
             _ => "Low",
         };
@@ -60,7 +64,7 @@ pub(super) fn findings(
             file: capped_text(path, package_scan::MAX_REPORTED_PATH),
             line: text[..hit.start()].bytes().filter(|&b| b == b'\n').count() + 1,
             evidence: hit.as_str().chars().take(160).collect(),
-            in_comment: code.is_none(),
+            in_comment,
         });
     }
 }

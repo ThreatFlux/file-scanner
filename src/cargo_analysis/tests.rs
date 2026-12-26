@@ -341,30 +341,6 @@ fn skipped_content_is_not_counted_as_scanned() -> Result<()> {
 }
 
 #[test]
-fn rust_comments_are_listed_without_raising_the_risk() -> Result<()> {
-    let build = "fn main() {} /* reqwest::get(url); */\nlet a = 1; // GITHUB_TOKEN\n";
-    let lock = "version=4\n[[package]]\nname='demo'\nversion='1.0.0'\n";
-    let report = analyze(&[
-        ("Cargo.toml", MAIN),
-        ("Cargo.lock", lock),
-        ("build.rs", build),
-    ])?;
-    assert_eq!(report.source_findings.len(), 2);
-    assert!(report.source_findings.iter().all(|f| f.in_comment));
-    assert_eq!(report.risk_level, "low");
-    // The text in a string is not a comment, and code behind one counts.
-    let build = "fn main() { let a = \"/*\"; reqwest::get(url); } // reqwest::get(url)\n";
-    let report = analyze(&[
-        ("Cargo.toml", MAIN),
-        ("Cargo.lock", lock),
-        ("build.rs", build),
-    ])?;
-    assert!(!report.source_findings[0].in_comment);
-    assert_eq!(report.risk_level, "high");
-    Ok(())
-}
-
-#[test]
 fn modules_of_the_build_script_have_its_severity() -> Result<()> {
     for (build, helper) in [
         ("mod helper; fn main() { helper::run(); }", "helper.rs"),

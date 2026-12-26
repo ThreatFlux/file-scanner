@@ -63,7 +63,7 @@ impl Package {
     fn key(self) -> &'static str {
         match self {
             Self::Deb => "package:deb:v3",
-            Self::Cargo => "package:cargo:v5",
+            Self::Cargo => "package:cargo:v6",
         }
     }
 
@@ -276,6 +276,9 @@ fn build_reply(
     Ok(render_view(value, budget))
 }
 
+/// The hint of a page cut by the budget when the full one does not fit.
+const CUT_HINT: &str = "Cut to fit max_output_bytes. Continue at next_offset.";
+
 /// Send exactly the bytes we sized. A generic cut inside a row would leave
 /// `next_offset` pointing past evidence that was never delivered.
 fn render_view(mut value: Value, budget: usize) -> CallToolResult {
@@ -287,14 +290,10 @@ fn render_view(mut value: Value, budget: usize) -> CallToolResult {
     strip_nulls(&mut value);
     fit_rows(&mut value, "items", budget, offset, total as usize);
     let mut text = value.to_string();
-    // fit_rows always keeps the first row. Give it the hint's space too
-    // before asking for a larger budget, even when more rows were requested.
-    if text.len() > budget
-        && value
-            .as_object_mut()
-            .and_then(|map| map.remove("hint"))
-            .is_some()
-    {
+    // fit_rows always keeps the first row. Shorten the hint of a cut page
+    // before asking for a larger budget.
+    if text.len() > budget && value.get("hint").is_some() {
+        value["hint"] = CUT_HINT.into();
         text = value.to_string();
     }
     if text.len() <= budget {
@@ -445,6 +444,37 @@ mod tests {
         let last = files_page(&full, 2, MIN_OUTPUT_BYTES);
         assert_eq!(last["items"][0]["path"], "last");
         assert!(last.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn a_page_cut_by_the_budget_always_says_so() {
+        let mut hints = std::collections::HashSet::new();
+        for length in 1..MIN_OUTPUT_BYTES {
+            let full = json!({
+                "report_id": "3".repeat(64),
+                "payload": {"files": [{"path": "x".repeat(length)}, {"path": "y".repeat(900)}]},
+            });
+            let page = files_page(&full, 0, MIN_OUTPUT_BYTES);
+            let hint = page["hint"].as_str();
+            if page["returned"] == 2 {
+                assert!(hint.is_none() && page.get("next_offset").is_none());
+                continue;
+            }
+            assert_eq!(page["next_offset"], page["returned"], "{length}");
+            let kind = if page["returned"] == 0 {
+                let required = page["required_output_bytes"].as_u64().unwrap() as usize;
+                let retry = files_page(&full, 0, required);
+                assert!(retry["returned"].as_u64() > Some(0), "{length}");
+                "retry"
+            } else if hint == Some(CUT_HINT) {
+                "short"
+            } else {
+                assert!(hint.unwrap().contains("offset 1"), "{length}");
+                "long"
+            };
+            hints.insert(kind);
+        }
+        assert_eq!(hints.len(), 3, "{hints:?}");
     }
 
     #[test]
