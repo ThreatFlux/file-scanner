@@ -172,10 +172,10 @@ docker run --rm -v /path/to/files:/data:ro ghcr.io/threatflux/file-scanner /data
 
 ## Maintenance
 
-At 06:00 UTC every day, Dependabot checks Cargo, GitHub Actions and the
-Dockerfile for routine
-version updates in one `nightly-dependencies` pull request. Dependabot security
-updates follow the repository's security settings. When updating an action by
+At 06:00 UTC on Fridays, Dependabot checks Cargo, GitHub Actions and the
+Dockerfile for routine version updates in one `nightly-dependencies` pull
+request. `crate-chain.yml` moves the ThreatFlux crates instead. Dependabot
+security updates follow the repository's security settings. When updating an action by
 hand, pin the commit SHA that its release tag resolves to and keep the tag in
 the trailing comment. Refresh the Wolfi runtime digest with:
 
