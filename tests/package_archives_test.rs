@@ -63,6 +63,22 @@ fn packages() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn trailing_bytes_prevent_a_complete_cargo_report() {
+    use file_scanner::cargo_analysis::analyze_cargo_package;
+    let (_dir, _, path) = packages();
+    assert!(analyze_cargo_package(&path).unwrap().complete);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"trailing data").unwrap();
+    drop(file);
+    let report = analyze_cargo_package(&path).unwrap();
+    assert!(!report.complete);
+    assert_ne!(report.risk_level, "low");
+}
+
+#[test]
 fn package_commands_and_all_inspect_the_payload() {
     let (_dir, deb, cargo) = packages();
     for (command, path, wrong, key) in [

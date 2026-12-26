@@ -209,3 +209,67 @@ fn normalizes_build_paths_without_hiding_escapes() -> Result<()> {
         .any(|n| n.contains("outside the package")));
     Ok(())
 }
+
+#[test]
+fn inspects_extensionless_library_paths_with_the_target_severity() -> Result<()> {
+    for (macros, severity) in [(true, "High"), (false, "Low")] {
+        let manifest = format!("{MAIN}[lib]\nproc-macro={macros}\npath='./src/../entry'\n");
+        let report = analyze(&[
+            ("Cargo.toml", &manifest),
+            ("entry", "fn request(){ reqwest::get(url); }"),
+        ])?;
+        assert!(report
+            .source_findings
+            .iter()
+            .any(|finding| finding.file == "demo-1.0.0/entry"
+                && finding.category == "network"
+                && finding.severity == severity));
+    }
+    Ok(())
+}
+
+#[test]
+fn compares_normalized_proc_macro_targets_across_manifests() -> Result<()> {
+    let manifest = format!("{MAIN}[lib]\nproc-macro=true\npath='entry'\n");
+    for (target, mismatch) in [("./entry", false), ("other", true)] {
+        let original = manifest.replace("'entry'", &format!("'{target}'"));
+        let report = analyze(&[
+            ("Cargo.toml", &manifest),
+            ("Cargo.toml.orig", &original),
+            ("entry", "fn expand() {}"),
+            ("other", "fn expand() {}"),
+        ])?;
+        assert_eq!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("compile-time targets")),
+            mismatch
+        );
+        if mismatch {
+            assert!(!report.complete);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_or_unreadable_library_targets_leave_coverage_incomplete() -> Result<()> {
+    for declaration in [
+        "",
+        "path='missing'",
+        "path=''",
+        "path=42",
+        "path='../outside'",
+    ] {
+        let manifest = format!("{MAIN}[lib]\nproc-macro=true\n{declaration}\n");
+        let report = analyze(&[("Cargo.toml", &manifest)])?;
+        assert!(!report.complete);
+        assert_ne!(report.risk_level, "low");
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("library") || n.contains("[lib].path")));
+    }
+    Ok(())
+}

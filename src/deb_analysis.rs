@@ -280,7 +280,7 @@ impl Scan {
             self.flag("Duplicate entry", &path);
         }
         if item.kind.is_dir() {
-            return Ok(());
+            return self.inspect_directory(item.mode, &path);
         }
         if !control && sensitive_path(&normalized) {
             self.flag("Sensitive system path", &path);
@@ -292,6 +292,17 @@ impl Scan {
         } else {
             self.flag("Special file", &path);
             self.scanner.skip(&path, "Special entry was not read");
+        }
+        Ok(())
+    }
+
+    fn inspect_directory(&mut self, mode: Option<u32>, path: &str) -> Result<()> {
+        let mode = mode.context("Invalid directory mode in Debian tar")?;
+        // Sticky scratch directories are expected. A sticky bit alone
+        // still lets any user create new files in e.g. /usr/bin.
+        let scratch = matches!(path, "data/tmp" | "data/var/tmp");
+        if mode & 0o002 != 0 && !(scratch && mode & 0o1000 != 0) {
+            self.flag("World-writable directory", path);
         }
         Ok(())
     }

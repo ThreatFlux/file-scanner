@@ -594,12 +594,13 @@ struct Listed {
 
 /// Read a package.
 pub fn load(path: &Path, container: ContainerKind, select: &Selector) -> Result<LoadedPackage> {
-    load_selected(path, container, select, false)
+    load_selected(path, container, select, false).map(|(package, _)| package)
 }
 
 /// Cargo code may include any file by path, including empty files and files
 /// that look like macOS metadata. Keep all regular members within the budget.
-pub(crate) fn load_crate(path: &Path, select: &Selector) -> Result<LoadedPackage> {
+/// The second result records non-gzip bytes after the last member.
+pub(crate) fn load_crate(path: &Path, select: &Selector) -> Result<(LoadedPackage, bool)> {
     load_selected(path, ContainerKind::TarGz, select, true)
 }
 
@@ -608,23 +609,25 @@ fn load_selected(
     container: ContainerKind,
     select: &Selector,
     all_regular: bool,
-) -> Result<LoadedPackage> {
+) -> Result<(LoadedPackage, bool)> {
     let mut notes = Vec::new();
     let mut unsafe_entries: Vec<UnsafeEntry> = Vec::new();
     let mut unsafe_counts = UnsafeCounts::default();
-    let (listed, listing_truncated, ignored) = match container {
-        ContainerKind::Directory => list_dir(path, &mut notes)?,
+    let ((listed, listing_truncated, ignored), trailing_data) = match container {
+        ContainerKind::Directory => (list_dir(path, &mut notes)?, false),
         ContainerKind::TarGz | ContainerKind::Tar => list_tar(
             path,
             container,
-            &mut notes,
             &mut unsafe_entries,
             &mut unsafe_counts,
             all_regular,
         )?,
-        ContainerKind::Zip => list_zip(path, &mut unsafe_entries, &mut unsafe_counts)?,
+        ContainerKind::Zip => (
+            list_zip(path, &mut unsafe_entries, &mut unsafe_counts)?,
+            false,
+        ),
     };
-    listing_notes(&mut notes, ignored, listing_truncated);
+    listing_notes(&mut notes, ignored, listing_truncated, trailing_data);
     let mut plan = ReadPlan::select(&listed, select, all_regular, &mut notes);
     let contents = match container {
         ContainerKind::Directory => read_dir_files(path, &listed, &plan.want)?,
@@ -634,7 +637,7 @@ fn load_selected(
 
     plan.account_for_unread(&listed, select, &contents, &mut notes);
     let files = assemble_files(listed, select, contents, &unsafe_entries);
-    Ok(LoadedPackage {
+    let package = LoadedPackage {
         container,
         files,
         notes,
@@ -646,10 +649,19 @@ fn load_selected(
         unsafe_entries,
         unsafe_entries_total: unsafe_counts.entries,
         unsafe_findings_total: unsafe_counts.findings,
-    })
+    };
+    Ok((package, trailing_data))
 }
 
-fn listing_notes(notes: &mut Vec<String>, ignored: usize, listing_truncated: bool) {
+fn listing_notes(
+    notes: &mut Vec<String>,
+    ignored: usize,
+    listing_truncated: bool,
+    trailing_data: bool,
+) {
+    if trailing_data {
+        notes.push("the file has bytes after its last gzip member that are not gzip data; they were ignored, as gzip does".to_string());
+    }
     if ignored > 0 {
         notes.push(format!(
             "ignored {ignored} macOS AppleDouble / PAX metadata entries"
@@ -1415,54 +1427,59 @@ impl TarHeaders {
     }
 }
 
+fn regular_tar_path(
+    item: &mut TarItem<'_>,
+    all_regular: bool,
+    ignored: &mut usize,
+) -> Result<Option<String>> {
+    if !item.kind.is_file() {
+        // Cargo never produces devices or FIFOs. Do not silently
+        // certify an archive with unsupported member types.
+        if all_regular
+            && !(item.kind.is_dir() || item.kind.is_hard_link() || item.kind.is_symlink())
+        {
+            anyhow::bail!("Unsupported special entry in a Cargo package");
+        }
+        return Ok(None);
+    }
+    let normalised = normalise_entry_path(&item.path);
+    if !all_regular && is_metadata_entry(&normalised) {
+        let head = read_head(item.reader);
+        if is_appledouble(&normalised, &head) {
+            *ignored += 1;
+            return Ok(None);
+        }
+    }
+    Ok(Some(normalised))
+}
+
 fn list_tar(
     path: &Path,
     container: ContainerKind,
-    notes: &mut Vec<String>,
     unsafe_entries: &mut Vec<UnsafeEntry>,
     unsafe_counts: &mut UnsafeCounts,
     all_regular: bool,
-) -> Result<Listing> {
+) -> Result<(Listing, bool)> {
     let mut listed = Vec::new();
     let mut truncated = false;
     let mut ignored = 0usize;
     let mut declared = 0u64;
     let mut visited = 0usize;
     let (pax_ignored, stopped, trailing) =
-        walk_tar_noted(path, container, MAX_TAR_STREAM_BYTES, &mut |item| {
+        walk_tar_noted(path, container, MAX_TAR_STREAM_BYTES, &mut |mut item| {
             visited += 1;
-            if visited > MAX_VISITED_ENTRIES {
-                truncated = true;
-                return Ok(false);
-            }
-            // Every entry's data is skipped through (and decompressed), so every
-            // declared size counts toward the work limit, not only regular files.
+            // Skipping a non-regular member still spends the decompression budget.
             declared = declared.saturating_add(item.size);
-            if declared > MAX_DECLARED_BYTES {
+            if visited > MAX_VISITED_ENTRIES || declared > MAX_DECLARED_BYTES {
                 truncated = true;
                 return Ok(false);
             }
             // Every unsafe entry is counted; only the first findings are kept.
             let found = classify_unsafe(&item.path, item.kind, item.link.clone());
             record_unsafe(found, unsafe_entries, unsafe_counts);
-            if !item.kind.is_file() {
-                // Cargo never produces devices or FIFOs. Do not silently
-                // certify an archive with unsupported member types.
-                if all_regular
-                    && !(item.kind.is_dir() || item.kind.is_hard_link() || item.kind.is_symlink())
-                {
-                    anyhow::bail!("Unsupported special entry in a Cargo package");
-                }
+            let Some(normalised) = regular_tar_path(&mut item, all_regular, &mut ignored)? else {
                 return Ok(true);
-            }
-            let normalised = normalise_entry_path(&item.path);
-            if !all_regular && is_metadata_entry(&normalised) {
-                let head = read_head(item.reader);
-                if is_appledouble(&normalised, &head) {
-                    ignored += 1;
-                    return Ok(true);
-                }
-            }
+            };
             if listed.len() >= MAX_LISTED_ENTRIES {
                 truncated = true;
                 return Ok(false);
@@ -1476,13 +1493,10 @@ fn list_tar(
             });
             Ok(true)
         })?;
-    if trailing {
-        notes.push("the file has bytes after its last gzip member that are not gzip data; they were ignored, as gzip does".to_string());
-    }
-    ignored += pax_ignored;
-    // The long-name and PAX header budget ran out: the rest was not listed.
-    truncated |= stopped;
-    Ok((listed, truncated, ignored))
+    Ok((
+        (listed, truncated || stopped, ignored + pax_ignored),
+        trailing,
+    ))
 }
 
 fn read_tar_files(

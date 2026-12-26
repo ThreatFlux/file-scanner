@@ -76,7 +76,7 @@ fn proc_macro(value: &Value) -> bool {
 // Resolve only against the crate's logical root, independent of the host OS.
 // Preserve the original spelling on an escape so it cannot be mistaken for
 // a file within the package after a later ".." or normal component.
-fn script_path(raw: &str) -> String {
+fn target_path(raw: &str) -> String {
     let path = raw.replace('\\', "/");
     if path.starts_with('/') {
         return path;
@@ -96,10 +96,35 @@ fn script_path(raw: &str) -> String {
     parts.join("/")
 }
 
+// Cargo can compile a library from a file without a .rs suffix. An explicit
+// [lib] table without a path uses src/lib.rs. A binary-only crate needs no lib.
+fn library_target(
+    manifest: &Value,
+    root: &str,
+    loaded: &LoadedPackage,
+) -> Result<Option<String>, &'static str> {
+    let Some(lib) = manifest.get("lib") else {
+        return Ok(None);
+    };
+    let raw = match lib.get("path") {
+        Some(path) => path.as_str().ok_or("Invalid [lib].path in Cargo.toml.")?,
+        None => "src/lib.rs",
+    };
+    let relative = target_path(raw);
+    if relative.is_empty() || package_scan::unsafe_path_kind(&relative).is_some() {
+        return Err("Declared library path is empty or outside the package.");
+    }
+    let path = format!("{root}/{relative}");
+    if loaded.file(&path).is_none_or(|file| file.content.is_none()) {
+        return Err("Declared library is missing or unreadable.");
+    }
+    Ok(Some(path))
+}
+
 fn script(package: &Value, default_exists: bool) -> Option<String> {
     match package.get("build") {
         Some(Value::Boolean(false)) => None,
-        Some(Value::String(path)) => Some(script_path(path)),
+        Some(Value::String(path)) => Some(target_path(path)),
         Some(Value::Boolean(true)) => Some("build.rs".into()),
         _ if default_exists => Some("build.rs".into()),
         _ => None,
@@ -164,11 +189,11 @@ fn rust_findings(path: &str, bytes: &[u8], compile_time: bool, findings: &mut Ve
 
 fn inspect_files(
     loaded: &LoadedPackage,
-    build: Option<&str>,
-    macros: bool,
+    main: &CrateManifest<'_>,
     findings: &mut Vec<SourceFinding>,
 ) -> PayloadReport {
     let mut scanner = PayloadScanner::new();
+    let library = main.library.as_ref().ok().and_then(Option::as_deref);
     for file in &loaded.files {
         let path = file.display_path();
         let Some(content) = file.content.as_deref() else {
@@ -180,12 +205,12 @@ fn inspect_files(
         } else {
             scanner.scan(path, content);
         }
-        let build_script = build == Some(file.path.as_str());
-        if build_script || file.path.ends_with(".rs") {
+        let build_script = main.build_path.as_deref() == Some(file.path.as_str());
+        if build_script || library == Some(file.path.as_str()) || file.path.ends_with(".rs") {
             rust_findings(
                 path,
                 &content[..content.len().min(package_scan::MAX_FILE_BYTES)],
-                build_script || macros,
+                build_script || main.proc_macro,
                 findings,
             );
         }
@@ -199,6 +224,7 @@ struct CrateManifest<'a> {
     version: String,
     build_script: Option<String>,
     build_path: Option<String>,
+    library: Result<Option<String>, &'static str>,
     default_exists: bool,
     proc_macro: bool,
     input: InputInfo,
@@ -242,10 +268,21 @@ impl<'a> CrateManifest<'a> {
             version: version.into(),
             build_script,
             build_path,
+            library: library_target(&value, root, loaded),
             default_exists,
             proc_macro: proc_macro(&value),
             input,
         })
+    }
+
+    fn missing_build(&self, loaded: &LoadedPackage) -> bool {
+        self.build_script
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || package_scan::unsafe_path_kind(s).is_some())
+            || self
+                .build_path
+                .as_ref()
+                .is_some_and(|p| loaded.file(p).is_none_or(|file| file.content.is_none()))
     }
 
     fn check_layout(&self, loaded: &LoadedPackage, notes: &mut Vec<String>) -> bool {
@@ -258,21 +295,17 @@ impl<'a> CrateManifest<'a> {
         if unusual {
             notes.push("Unexpected crate directory, duplicate path, overlong path or file outside the package root. The last root manifest wins.".into());
         }
-        let missing_build = self
-            .build_script
-            .as_deref()
-            .is_some_and(|s| s.is_empty() || package_scan::unsafe_path_kind(s).is_some())
-            || self
-                .build_path
-                .as_ref()
-                .is_some_and(|p| loaded.file(p).is_none_or(|file| file.content.is_none()));
+        let missing_build = self.missing_build(loaded);
         if missing_build {
             notes.push(
                 "Declared build script is outside the package, missing or unreadable.".into(),
             );
         }
 
-        !unusual && !missing_build
+        if let Err(message) = &self.library {
+            notes.push((*message).into());
+        }
+        !unusual && !missing_build && self.library.is_ok()
     }
 
     fn original(
@@ -306,6 +339,7 @@ impl<'a> CrateManifest<'a> {
                 .as_deref()
                 .is_some_and(|v| v != self.version)
             || original.proc_macro != self.proc_macro
+            || (self.proc_macro && library_target(&orig, self.root, loaded) != self.library)
             || original.build_script != self.build_script
         {
             notes.push(
@@ -369,17 +403,15 @@ fn risk_level(
     }
 }
 
-fn scan_complete(loaded: &LoadedPackage, input: &InputInfo) -> bool {
+fn scan_complete(loaded: &LoadedPackage, trailing_data: bool) -> bool {
     !loaded.listing_truncated
-        && input.incomplete_reason().is_none()
+        && loaded.files_partial == 0
+        && loaded.files_skipped == 0
         && loaded.unsafe_entries_total == 0
-        && !loaded
-            .notes
-            .iter()
-            .any(|n| n.contains("after its last gzip member"))
+        && !trailing_data
 }
 
-fn load(path: &Path) -> Result<LoadedPackage> {
+fn load(path: &Path) -> Result<(LoadedPackage, bool)> {
     ensure!(
         package_scan::sniff(path)? == Some(ContainerKind::TarGz),
         "Expected a gzip-compressed .crate archive"
@@ -396,7 +428,7 @@ fn load(path: &Path) -> Result<LoadedPackage> {
 /// Inspect a local gzip tarball with a Cargo package root, regardless of its
 /// filename. Inputs without a readable package manifest are rejected.
 pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
-    let loaded = load(path)?;
+    let (loaded, trailing_data) = load(path)?;
     let mut inventory = dependencies::Inventory::default();
     let main = CrateManifest::read(&loaded, &mut inventory)?;
     let mut notes = loaded.notes.clone();
@@ -408,17 +440,12 @@ pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
     if inventory.incomplete {
         notes.push("Some package metadata was inconsistent, unreadable or over a limit.".into());
     }
-    let payload = inspect_files(
-        &loaded,
-        main.build_path.as_deref(),
-        main.proc_macro,
-        &mut findings,
-    );
+    let payload = inspect_files(&loaded, &main, &mut findings);
     package_scan::sort_findings(&mut findings);
     let complete = payload.complete
         && layout_ok
         && !inventory.incomplete
-        && scan_complete(&loaded, &main.input);
+        && scan_complete(&loaded, trailing_data);
     let risk_level = risk_level(&findings, &inventory, &payload, complete);
     Ok(CargoAnalysis {
         name: main.name,

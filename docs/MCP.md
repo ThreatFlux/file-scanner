@@ -2,7 +2,8 @@
 
 `file-scanner` can run as an [MCP](https://modelcontextprotocol.io) server. An AI client such as Claude Code,
 Claude Desktop, Cursor or VS Code then calls its tools to look at files on your machine: executables, scripts,
-documents, archives, Java archives and npm or Python packages. The scanner reads files and never runs them.
+documents, archives, Java archives and Debian, Cargo, npm or Python packages. The scanner reads files and
+never runs them.
 
 The server has 19 tools. They are built to be used in this order: an overview first, then a targeted question,
 then a paged drill-down. Full analysis runs are cached, so the follow-up questions are cheap.
@@ -308,7 +309,7 @@ Notes:
    `other_lists` when the section has more than one list, and the `disassembly` step (of `sections: ["disassembly"]`
    and of `all: true`) carries a nested `then` step. The tools that return `next_steps` are `analyze_file`,
    `disassemble`, `compare_files`, `search_strings`, `cache_status`, `analyze_document` and `analyze_script` (inside
-   `summary`), `inspect_archive`, `analyze_java_file` and the two package tools. `query_analysis`, `read_hex`,
+   `summary`), `inspect_archive`, `analyze_java_file` and the four package tools. `query_analysis`, `read_hex`,
    `string_details`, `llm_analyze_file`, `yara_scan_file` and `cache_clear` have none. Advice that is not a call is
    not a step: `cache_status` and `search_strings` put it in `hint`, and `inspect_archive` puts it in
    `summary.notes`. The overview offers a specialist step only when the call would work as written. For a script
@@ -1342,13 +1343,15 @@ its SHA-256 and the package analyzer. Results marked `retryable` after a timeout
 filesystem tar streams. Plain tar, gzip, XZ and Zstandard are supported. Other codecs, including legacy
 bzip2 and LZMA payloads, return an error. Control metadata includes dependencies with alternative groups
 preserved. The scanner looks at maintainer scripts and flags sensitive paths, special files, unsafe links
-and elevated permission bits. Links are never followed. The decompressed limits are 32 MiB for control
-and 1 GiB for data, with at most 50,000 entries in each.
+and elevated permission bits. World-writable directories are flagged except for sticky `/tmp` and `/var/tmp`.
+Links are never followed. The decompressed limits are 32 MiB for control and 1 GiB for data, with at most
+50,000 entries in each.
 
 **Cargo.** The scanner expects gzip tar with a package directory containing `Cargo.toml`. It reads the
 normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
-Rust source checks are text heuristics. Lockfiles and package identities are unverified claims.
+Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. They use text
+heuristics. Lockfiles and package identities are unverified claims.
 The reader limits individual manifests to 2 MiB and ordinary source scans to 1 MiB per file with a
 16 MiB selection budget. Partially read files never receive whole-file hashes.
 

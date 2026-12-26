@@ -146,6 +146,36 @@ fn extra_members_skip_padding_and_prevent_complete_results() {
 }
 
 #[test]
+fn world_writable_directories_are_flagged_except_sticky_scratch_paths() {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, mode) in [
+        ("usr/bin", 0o777),
+        ("./tmp", 0o1777),
+        ("var/tmp", 0o1777),
+        ("usr/local/bin", 0o1777),
+        ("usr/lib", 0o755),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_path(name).unwrap();
+        header.set_mode(mode);
+        header.set_size(0);
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+    }
+    let bytes = builder.into_inner().unwrap();
+    let mut scan = Scan::new();
+    scan.walk(&bytes[..], "", false).unwrap();
+    assert_eq!(
+        scan.findings,
+        [
+            "World-writable directory: data/usr/bin",
+            "World-writable directory: data/usr/local/bin",
+        ]
+    );
+}
+
+#[test]
 fn escaping_links_unsafe_names_and_oversized_entries_are_not_silent() {
     assert!(!escapes_root("usr/bin/alias", "../lib/target", false));
     assert!(escapes_root("usr/bin/alias", "../../../outside", false));
