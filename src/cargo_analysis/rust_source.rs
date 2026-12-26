@@ -70,8 +70,18 @@ fn is_inside(ranges: &[Range<usize>], at: usize) -> bool {
 /// The comments of a Rust file, in order. Comment signs inside string and
 /// character literals do not start one.
 fn comments(text: &str) -> Vec<Range<usize>> {
-    let bytes = text.as_bytes();
     let mut found = Vec::new();
+    visit_spans(text, |range, comment| {
+        if comment {
+            found.push(range);
+        }
+    });
+    found
+}
+
+/// Both findings and module discovery need the same literal boundaries.
+fn visit_spans(text: &str, mut visit: impl FnMut(Range<usize>, bool)) {
+    let bytes = text.as_bytes();
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         let end = match (byte, bytes.get(at + 1)) {
@@ -82,12 +92,11 @@ fn comments(text: &str) -> Vec<Range<usize>> {
             (b'r', Some(b'"' | b'#')) => raw_string_end(bytes, at),
             _ => at + 1,
         };
-        if byte == b'/' && end > at + 1 {
-            found.push(at..end);
+        if end > at + 1 {
+            visit(at..end, byte == b'/');
         }
         at = end;
     }
-    found
 }
 
 fn line_end(bytes: &[u8], at: usize) -> usize {
@@ -188,18 +197,56 @@ fn raw_string_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// Hide examples in comments and literals before matching declarations.
+/// Keep byte offsets and mark string bounds to recover path arguments later.
+fn module_code(text: &str) -> String {
+    let mut code = text.as_bytes().to_vec();
+    visit_spans(text, |range, comment| {
+        code[range.clone()].fill(b' ');
+        if !comment && matches!(text.as_bytes()[range.start], b'"' | b'r') {
+            code[range.start] = b'"';
+            code[range.end - 1] = b'"';
+        }
+    });
+    String::from_utf8(code).expect("entire UTF-8 comments and literals were masked")
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum BuildName<'a> {
+    Module(&'a str),
+    File(&'a str),
+}
+
+impl<'a> BuildName<'a> {
+    fn read(text: &'a str, named: &regex::Captures<'_>) -> Option<Self> {
+        if let Some(module) = named.get(1) {
+            return Some(Self::Module(&text[module.range()]));
+        }
+        let literal = &text[named.get(2)?.range()];
+        let (_, rest) = literal.split_once('"')?;
+        let (file, _) = rest.rsplit_once('"')?;
+        (!file.is_empty()).then_some(Self::File(file))
+    }
+
+    fn name_len(self) -> usize {
+        match self {
+            Self::Module(name) | Self::File(name) => name.len(),
+        }
+    }
+}
+
 /// Where a module or file named in `path` may be.
-fn places(path: &str, named: &regex::Captures<'_>) -> Vec<String> {
+fn places(path: &str, named: BuildName<'_>) -> Vec<String> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = name.strip_suffix(".rs").unwrap_or(name);
     let mut places = Vec::new();
     for parent in [dir.to_owned(), format!("{dir}/{stem}")] {
-        if let Some(module) = named.get(1) {
-            let module = module.as_str();
-            places.push(format!("{parent}/{module}.rs"));
-            places.push(format!("{parent}/{module}/mod.rs"));
-        } else if let Some(file) = named.get(2).or_else(|| named.get(3)) {
-            places.push(super::target_path(&format!("{parent}/{}", file.as_str())));
+        match named {
+            BuildName::Module(module) => {
+                places.push(format!("{parent}/{module}.rs"));
+                places.push(format!("{parent}/{module}/mod.rs"));
+            }
+            BuildName::File(file) => places.push(super::target_path(&format!("{parent}/{file}"))),
         }
     }
     places
@@ -211,14 +258,15 @@ const MAX_BUILD_NAMES: usize = 2000;
 const MAX_BUILD_PATH: usize = 4096;
 
 /// Files compiled into the build script: the script and, transitively, the
-/// modules and files it names. Every place a module may be in is accepted, and
-/// names in comments and disabled code count too. Past the limits every Rust
-/// file counts as part of the script.
+/// modules and files it names. Conditional code remains possible. Past the
+/// limits every Rust file counts as part of the script.
 pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashSet<String> {
     static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"\bmod\s+(?:r#)?(\w+)\s*;|\bpath\s*=\s*"([^"]+)"|\binclude\s*!\s*[(\[{]\s*"([^"]+)""#,
-        )
+        Regex::new(concat!(
+            r"\bmod\s+(?:r#)?(\w+)\s*;|",
+            r"(?:#\s*\[\s*(?:(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?(?:r#)?path\s*=\s*|",
+            r#"\binclude\s*!\s*[(\[{]\s*)(" *")"#,
+        ))
         .expect("static Rust pattern")
     });
     let mut files = HashSet::new();
@@ -233,14 +281,17 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
         }
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
+        let code = module_code(&text);
         let mut seen = HashSet::new();
-        for named in NAMED.captures_iter(&text) {
-            let whole = named.get(0).map_or("", |m| m.as_str());
-            if !seen.insert(whole.to_owned()) {
+        for named in NAMED
+            .captures_iter(&code)
+            .filter_map(|m| BuildName::read(&text, &m))
+        {
+            if !seen.insert(named) {
                 continue;
             }
             names += 1;
-            if names > MAX_BUILD_NAMES || path.len() + whole.len() > MAX_BUILD_PATH {
+            if names > MAX_BUILD_NAMES || path.len() + named.name_len() > MAX_BUILD_PATH {
                 files.extend(
                     loaded
                         .files
@@ -250,7 +301,7 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
                 );
                 return files;
             }
-            next.extend(places(&path, &named));
+            next.extend(places(&path, named));
         }
     }
     files
@@ -259,6 +310,52 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_build_declarations_elevate_runtime_modules() -> anyhow::Result<()> {
+        let script = r##"
+            /* outer /* mod nested; */ #[path = "outside.rs"] mod fake; */
+            fn main() {} // include!("trailing.rs");
+            const DOC: &str = "https://site/ mod example;";
+            const RAW: &str = r#"#[path = "literal.rs"] mod nothing;"#;
+            mod /* local helper */ helper;
+            #[path = r#"other.rs"#] mod renamed;
+            include! /* source */ ("extra.in");
+        "##;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("demo");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("build.rs"), script)?;
+        for file in [
+            "nested.rs",
+            "outside.rs",
+            "trailing.rs",
+            "example.rs",
+            "literal.rs",
+            "helper.rs",
+            "other.rs",
+            "extra.in",
+        ] {
+            std::fs::write(root.join(file), "fn run(){ reqwest::get(url); }")?;
+        }
+        let loaded = package_scan::load(
+            dir.path(),
+            package_scan::ContainerKind::Directory,
+            &package_scan::Selector {
+                is_manifest: |_| false,
+                is_source: |_| true,
+            },
+        )?;
+        let files = build_files(&loaded, Some("demo/build.rs"));
+        let expected = [
+            "demo/build.rs",
+            "demo/helper.rs",
+            "demo/other.rs",
+            "demo/extra.in",
+        ];
+        assert_eq!(files, HashSet::from(expected.map(str::to_owned)));
+        Ok(())
+    }
 
     #[test]
     fn comments_end_where_the_compiler_ends_them() {

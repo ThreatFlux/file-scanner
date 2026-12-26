@@ -36,7 +36,10 @@ struct Request {
     package_path: String,
     /// Summary by default. Use locked_packages only for Cargo.lock.
     section: Option<Section>,
-    /// Zero-based position in the requested list.
+    /// Pass the previous report_id on follow-ups. Without it this is an independent call.
+    /// If it changes, discard earlier pages and restart from the summary.
+    report_id: Option<String>,
+    /// Zero-based position in the requested list. Pair next_offset with report_id.
     offset: Option<usize>,
     /// Maximum rows to return.
     limit: Option<usize>,
@@ -58,8 +61,8 @@ impl Package {
 
     fn key(self) -> &'static str {
         match self {
-            Self::Deb => "package:deb:v2",
-            Self::Cargo => "package:cargo:v2",
+            Self::Deb => "package:deb:v3",
+            Self::Cargo => "package:cargo:v3",
         }
     }
 
@@ -181,7 +184,7 @@ fn all_findings(full: &Value, package: Package) -> Vec<(&'static str, Value)> {
     findings
 }
 
-fn view(full: &Value, request: &Request, package: Package) -> Value {
+fn section_view(full: &Value, request: &Request, package: Package) -> Value {
     let section = request.section.unwrap_or_default();
     let payload = &full["payload"];
     let findings;
@@ -205,14 +208,43 @@ fn view(full: &Value, request: &Request, package: Package) -> Value {
         request.limit.unwrap_or(DEFAULT_LIMIT),
     );
     value["section"] = json!(section);
-    if matches!(section, Section::Findings) {
+    value
+}
+
+// The same file can produce different rows after a retry. Hash the whole
+// report once before caching, independently of page size, path and budget.
+fn report_id(package: Package, sha256: &str, report: &Value) -> Result<String, String> {
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, &(package.key(), sha256, report))
+        .map_err(|error| format!("Cannot identify the package report: {error}"))?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn report_view(full: &Value, request: &Request, package: Package) -> Result<Value, String> {
+    if request
+        .report_id
+        .as_deref()
+        .is_some_and(|id| full["report_id"] != id)
+    {
+        return Err(
+            "The package report no longer matches report_id. Discard earlier pages and \
+                    restart from the summary without report_id."
+                .into(),
+        );
+    }
+    let mut value = section_view(full, request, package);
+    value["report_id"] = full["report_id"].clone();
+    value["complete"] = full["complete"].clone();
+    value["risk_level"] = full["risk_level"].clone();
+    value["retryable"] = full["payload"]["retryable"].clone();
+    if matches!(
+        request.section.unwrap_or_default(),
+        Section::Summary | Section::Findings
+    ) {
         value["package_findings_total"] = full["findings_total"].clone();
         value["package_findings_truncated"] = full["findings_truncated"].clone();
     }
-    value["complete"] = full["complete"].clone();
-    value["risk_level"] = full["risk_level"].clone();
-    value["retryable"] = payload["retryable"].clone();
-    value
+    Ok(value)
 }
 
 fn build_reply(
@@ -227,16 +259,17 @@ fn build_reply(
     let (full, status) = if let Some(hit) = cache.get(&input.sha256, package.key()) {
         (hit, "hit")
     } else {
-        let report = package
+        let mut report = package
             .scan(&input.data)
             .map_err(|e| format!("Package analysis failed: {e:#}"))?;
+        report["report_id"] = report_id(package, &input.sha256, &report)?.into();
         if report["payload"]["retryable"] == false {
             cache.put(&input.sha256, package.key(), &report);
         }
         (Arc::new(report), "miss")
     };
     input.verify_source()?;
-    let mut value = view(&full, request, package);
+    let mut value = report_view(&full, request, package)?;
     value["sha256"] = input.sha256.clone().into();
     value["cache"] = status.into();
     if let Some(total) = value["total"].as_u64() {
@@ -258,45 +291,38 @@ fn overview(full: &Value, request: &Request, package: Package) -> (Value, Value,
     for kind in FINDING_KINDS {
         kinds[kind] = findings.iter().filter(|(k, _)| *k == kind).count().into();
     }
-    let listed = Value::Array(findings.into_iter().map(|(_, finding)| finding).collect());
     let mut counts = json!({});
     let mut steps = Vec::new();
-    for (key, rows, gives) in [
+    for (key, gives) in [
         (
             "files",
-            &full["payload"]["files"],
-            "Hashes, YARA matches, script findings and binary details of each file",
+            "File hashes, entropy, YARA matches and executable details",
         ),
         (
             "findings",
-            &listed,
-            "Findings of the package, its scripts and YARA, by kind",
+            "Package, script and YARA findings grouped by kind",
         ),
-        (
-            "dependencies",
-            &full["dependencies"],
-            "Declared dependencies and concerns about them",
-        ),
-        (
-            "locked_packages",
-            &full["locked_packages"],
-            "Packages in Cargo.lock",
-        ),
-        (
-            "vulnerabilities",
-            &full["vulnerabilities"],
-            "Matches in the offline advisory subset",
-        ),
+        ("dependencies", "Declared dependency relationships"),
+        ("locked_packages", "Package versions recorded in Cargo.lock"),
+        ("vulnerabilities", "Matches from the offline advisory index"),
     ] {
-        if let Some(items) = rows.as_array() {
-            counts[key] = items.len().into();
-            if !items.is_empty() {
-                steps.push(json!({
-                    "tool": package.tool(),
-                    "arguments": {"package_path": request.package_path, "section": key},
-                    "gives": gives,
-                }));
-            }
+        let count = match key {
+            "files" => full["payload"]["files"].as_array().map(Vec::len),
+            "findings" => Some(findings.len()),
+            _ => full[key].as_array().map(Vec::len),
+        };
+        let Some(count) = count else { continue };
+        counts[key] = count.into();
+        if count > 0 {
+            steps.push(json!({
+                "tool": package.tool(),
+                "arguments": {
+                    "package_path": request.package_path,
+                    "section": key,
+                    "report_id": full["report_id"],
+                },
+                "gives": gives,
+            }));
         }
     }
     (counts, kinds, steps)
@@ -317,11 +343,8 @@ fn summary(full: &Value, request: &Request, package: Package) -> Value {
         "proc_macro": full["proc_macro"],
         "original_manifest": full["original_manifest"],
         "maintainer_scripts": full["maintainer_scripts"],
-        "risk_level": full["risk_level"],
-        "complete": full["complete"],
         "notes": full["notes"],
         "information": full["information"],
-        "retryable": payload["retryable"],
         "payload_notes": payload["notes"],
         "payload_risk": payload["risk_level"],
         "skipped_files": payload["skipped_files"],
@@ -329,8 +352,58 @@ fn summary(full: &Value, request: &Request, package: Package) -> Value {
         "advisory_data": full["advisory_data"],
         "counts": counts,
         "finding_kinds": kinds,
-        "package_findings_total": full["findings_total"],
-        "package_findings_truncated": full["findings_truncated"],
         "next_steps": steps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn findings_page_counts_only_retained_rows() {
+        let request: Request = serde_json::from_value(json!({
+            "package_path": "fixture", "section": "findings", "limit": 1
+        }))
+        .unwrap();
+        for (package, key) in [
+            (Package::Deb, "findings"),
+            (Package::Cargo, "source_findings"),
+        ] {
+            let full = json!({
+                (key): ["first", "second"],
+                "findings_total": 10,
+                "findings_truncated": true,
+                "payload": {"files": [{"script_findings": ["third"]}]},
+            });
+            let page = report_view(&full, &request, package).unwrap();
+            assert_eq!(page["package_findings_total"], 10);
+            assert_eq!(page["package_findings_truncated"], true);
+            assert_eq!(page["total"], 3);
+            assert_eq!(page["returned"], 1);
+            assert_eq!(page["next_offset"], 1);
+        }
+    }
+
+    #[test]
+    fn recovered_rows_invalidate_offsets_even_for_the_same_bytes() {
+        let partial = json!({
+            "source_findings": ["a", "b"],
+            "payload": {"retryable": true},
+        });
+        let request: Request = serde_json::from_value(json!({
+            "package_path": "fixture", "section": "findings", "offset": 1,
+            "report_id": report_id(Package::Cargo, "same", &partial).unwrap(),
+        }))
+        .unwrap();
+        let mut recovered = json!({
+            "source_findings": ["new", "a", "b"],
+            "payload": {"retryable": false},
+        });
+        recovered["report_id"] = report_id(Package::Cargo, "same", &recovered)
+            .unwrap()
+            .into();
+        let error = report_view(&recovered, &request, Package::Cargo).unwrap_err();
+        assert!(error.contains("restart from the summary"));
+    }
 }

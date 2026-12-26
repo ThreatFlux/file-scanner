@@ -1,5 +1,10 @@
 //! Exercise both package formats through the CLI and the real MCP router.
-use std::{io::Write, path::PathBuf, process::Command, sync::Arc};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 
 use file_scanner::mcp_server::{FileScannerMcp, ServerState, StateConfig};
 use flate2::{write::GzEncoder, Compression};
@@ -85,7 +90,7 @@ fn package_commands_and_all_inspect_the_payload() {
         ("analyze-deb", &deb, &cargo, "package"),
         ("analyze-crate", &cargo, &deb, "name"),
     ] {
-        let run = |arg: &str, file: &std::path::Path| {
+        let run = |arg: &str, file: &Path| {
             Command::new(env!("CARGO_BIN_EXE_file-scanner"))
                 .arg(arg)
                 .arg(file)
@@ -129,15 +134,13 @@ async fn call(
     let text = &response.content[0].as_text().unwrap().text;
     assert_eq!(response.is_error == Some(true), error, "{tool}: {text}");
     if error {
-        Value::Null
+        json!(text)
     } else {
         serde_json::from_str(text).unwrap()
     }
 }
 
-#[tokio::test]
-async fn package_overviews_route_to_cached_paged_reports() {
-    let (dir, deb, cargo) = packages();
+async fn package_client(dir: &tempfile::TempDir) -> RunningService<RoleClient, ()> {
     let state = Arc::new(ServerState::new(StateConfig {
         cache_dir: dir.path().join("cache"),
         ..StateConfig::default()
@@ -150,7 +153,92 @@ async fn package_overviews_route_to_cached_paged_reports() {
             .unwrap();
         let _ = service.waiting().await;
     });
-    let client = ().serve(client_io).await.unwrap();
+    ().serve(client_io).await.unwrap()
+}
+
+fn check_steps(summary: &Value, tool: &str, path: &Path) {
+    let steps = summary["next_steps"].as_array().unwrap();
+    let mut descriptions = std::collections::HashSet::new();
+    assert!(steps.len() >= 2);
+    assert!(summary["report_id"].is_string());
+    for step in steps {
+        assert_eq!(step["tool"], tool);
+        assert_eq!(step["arguments"]["package_path"], json!(path));
+        assert_eq!(step["arguments"]["report_id"], summary["report_id"]);
+        let section = step["arguments"]["section"].as_str().unwrap();
+        assert!(summary["counts"][section].as_u64().unwrap() > 0);
+        let gives = step["gives"].as_str().unwrap().trim();
+        assert!(!gives.is_empty());
+        assert!(descriptions.insert(gives), "{step}");
+    }
+}
+
+async fn check_findings(
+    client: &RunningService<RoleClient, ()>,
+    tool: &str,
+    path: &Path,
+    summary: &Value,
+) {
+    let listed = call(
+        client,
+        tool,
+        json!({"package_path":path,"section":"findings"}),
+        false,
+    )
+    .await;
+    assert_eq!(listed["total"], summary["counts"]["findings"]);
+    assert_eq!(listed["report_id"], summary["report_id"]);
+    assert_eq!(listed["package_findings_truncated"], false);
+    assert_eq!(
+        listed["package_findings_total"],
+        summary["finding_kinds"]["package"]
+    );
+    if tool == "analyze_deb_package" {
+        assert_eq!(summary["maintainer_scripts"], json!(["postinst"]));
+        let kinds = &summary["finding_kinds"];
+        assert!(kinds["script"].as_u64().unwrap() > 0, "{summary}");
+        assert!(kinds["yara_weak"].as_u64().unwrap() > 0, "{summary}");
+        let rows = listed["items"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row["kind"] == "script" && row["finding"]["category"] == "download-exec"));
+        assert!(rows.iter().any(|row| row["kind"] == "yara_weak"
+            && row["finding"]["rule_identifier"] == "anti_analysis"
+            && row["finding"]["file"] == "data/usr/share/demo/file"));
+    } else {
+        assert_eq!(summary["build_script"], "build.rs");
+    }
+}
+
+async fn check_file_pages(client: &RunningService<RoleClient, ()>, tool: &str, summary: &Value) {
+    let mut args = summary["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["arguments"]["section"] == "files")
+        .unwrap()["arguments"]
+        .clone();
+    args["limit"] = 1.into();
+    let mut seen = Vec::new();
+    for offset in 0..2 {
+        let page = call(client, tool, args.clone(), false).await;
+        assert_eq!(page["cache"], "hit");
+        assert_eq!(page["sha256"], summary["sha256"]);
+        assert_eq!(page["report_id"], summary["report_id"]);
+        assert_eq!(page["returned"], 1);
+        assert_eq!(page["next_offset"], offset + 1);
+        let row = &page["items"][0];
+        assert_eq!(row["hashes"]["sha256"].as_str().unwrap().len(), 64);
+        seen.push(row["path"].clone());
+        args["offset"] = page["next_offset"].clone();
+    }
+    assert_ne!(seen[0], seen[1]);
+}
+
+#[tokio::test]
+async fn package_overviews_route_to_cached_paged_reports() {
+    let (dir, deb, cargo) = packages();
+    let client = package_client(&dir).await;
     let ar = call(&client, "inspect_archive", json!({"file_path":deb}), false).await;
     assert_eq!(ar["entries"]["total"], 3);
     let names: Vec<_> = ar["entries"]["items"]
@@ -181,57 +269,35 @@ async fn package_overviews_route_to_cached_paged_reports() {
             .unwrap_or_else(|| panic!("no {tool} step in {overview}"));
         let summary = call(&client, tool, step["arguments"].clone(), false).await;
         assert_eq!(summary["cache"], "miss");
-        for step in summary["next_steps"].as_array().unwrap() {
-            assert!(step["gives"].is_string(), "{step}");
-        }
         assert_eq!(summary["package"], "demo");
         assert_eq!(summary["counts"]["dependencies"], 2);
         assert_eq!(summary["counts"]["files"], 3);
-        if tool == "analyze_deb_package" {
-            assert_eq!(summary["maintainer_scripts"], json!(["postinst"]));
-            // Script findings and YARA matches count, by kind.
-            let kinds = &summary["finding_kinds"];
-            assert!(kinds["script"].as_u64().unwrap() > 0, "{summary}");
-            assert!(kinds["yara_weak"].as_u64().unwrap() > 0, "{summary}");
-            let listed = call(
-                &client,
-                tool,
-                json!({"package_path":path,"section":"findings"}),
-                false,
-            )
-            .await;
-            assert_eq!(listed["total"], summary["counts"]["findings"]);
-            assert_eq!(listed["package_findings_total"], 0);
-            assert_eq!(listed["package_findings_truncated"], false);
-            let rows = listed["items"].as_array().unwrap();
-            assert!(rows.iter().any(
-                |row| row["kind"] == "script" && row["finding"]["category"] == "download-exec"
-            ));
-            assert!(rows.iter().any(|row| row["kind"] == "yara_weak"
-                && row["finding"]["rule_identifier"] == "anti_analysis"
-                && row["finding"]["file"] == "data/usr/share/demo/file"));
-        } else {
-            assert_eq!(summary["build_script"], "build.rs");
-        }
-        let mut seen = Vec::new();
-        for offset in 0..2 {
-            let page = call(
-                &client,
-                tool,
-                json!({"package_path":path,"section":"files","limit":1,"offset":offset}),
-                false,
-            )
-            .await;
-            assert_eq!(page["cache"], "hit");
-            assert_eq!(page["sha256"], summary["sha256"]);
-            assert_eq!(page["returned"], 1);
-            assert_eq!(page["next_offset"], offset + 1);
-            let row = &page["items"][0];
-            assert_eq!(row["hashes"]["sha256"].as_str().unwrap().len(), 64);
-            seen.push(row["path"].clone());
-        }
-        assert_ne!(seen[0], seen[1]);
+        check_steps(&summary, tool, path);
+        check_findings(&client, tool, path, &summary).await;
+        check_file_pages(&client, tool, &summary).await;
         call(&client, tool, json!({"package_path":wrong}), true).await;
     }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_archive_bytes_invalidate_page_offsets() {
+    let (dir, _, path) = packages();
+    let client = package_client(&dir).await;
+    let tool = "analyze_cargo_package";
+    let mut args = json!({"package_path":path,"section":"files","limit":1});
+    let first = call(&client, tool, args.clone(), false).await;
+    args["report_id"] = first["report_id"].clone();
+    args["offset"] = first["next_offset"].clone();
+
+    // Change only the gzip timestamp, leaving the uncompressed report identical.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let error = call(&client, tool, args, true).await;
+    assert!(error.as_str().unwrap().contains("restart from the summary"));
+    let fresh = call(&client, tool, json!({"package_path":path}), false).await;
+    assert_ne!(fresh["sha256"], first["sha256"]);
+    assert_ne!(fresh["report_id"], first["report_id"]);
     client.cancel().await.unwrap();
 }

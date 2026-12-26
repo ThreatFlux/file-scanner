@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub mod output;
 pub mod paths;
 pub mod provenance;
-mod snapshot;
+pub(crate) mod snapshot;
 pub(crate) use snapshot::cleanup_before_exit;
 pub mod state;
 mod string_filters;

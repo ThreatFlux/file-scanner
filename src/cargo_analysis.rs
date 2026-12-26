@@ -214,7 +214,7 @@ struct CrateManifest<'a> {
     version: String,
     build_script: Option<String>,
     build_path: Option<String>,
-    /// The build script and the modules compiled into it.
+    /// Sources reached from the build script or procedural macro library.
     build_files: HashSet<String>,
     library: Result<Option<String>, &'static str>,
     default_exists: bool,
@@ -253,17 +253,23 @@ impl<'a> CrateManifest<'a> {
         let default_exists = loaded.file(&format!("{root}/build.rs")).is_some();
         let build_script = script(package, default_exists);
         let build_path = build_script.as_ref().map(|p| format!("{root}/{p}"));
+        let library = library_target(&value, root, loaded);
+        let proc_macro = proc_macro(&value);
+        let mut build_files = rust_source::build_files(loaded, build_path.as_deref());
+        if let (true, Ok(Some(entry))) = (proc_macro, &library) {
+            build_files.extend(rust_source::build_files(loaded, Some(entry)));
+        }
 
         Ok(Self {
             root,
             name: name.into(),
             version: version.into(),
             build_script,
-            build_files: rust_source::build_files(loaded, build_path.as_deref()),
+            build_files,
             build_path,
-            library: library_target(&value, root, loaded),
+            library,
             default_exists,
-            proc_macro: proc_macro(&value),
+            proc_macro,
             input,
         })
     }

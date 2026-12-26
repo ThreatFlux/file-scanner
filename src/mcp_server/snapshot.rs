@@ -227,6 +227,31 @@ impl Snapshot {
     }
 }
 
+/// The CLI already hashed its input. Only attach a package report if a
+/// private copy matches that digest, even when the reader reopens it.
+pub(crate) fn with_cli_package<T>(
+    path: &Path,
+    expected_sha256: &str,
+    analyze: impl FnOnce(&Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    // CLI paths are native OS paths. Never expand a tilde or use a lossy
+    // display name to open the source.
+    let admission = Admission {
+        source: path.to_owned(),
+        display: path.display().to_string(),
+        approved: identity(&std::fs::metadata(path)?).map_err(anyhow::Error::msg)?,
+        restricted: false,
+    };
+    let snapshot = Snapshot::capture(admission).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        snapshot.sha256 == expected_sha256,
+        "Package changed after hashing. Retry with a stable copy."
+    );
+    let result = analyze(&snapshot.data)?;
+    snapshot.verify_source().map_err(anyhow::Error::msg)?;
+    Ok(result)
+}
+
 fn identity(stat: &Metadata) -> Result<FileIdentity, String> {
     FileIdentity::from_metadata(stat)
         .ok_or_else(|| "Cannot identify the file. Retry with a stable copy.".into())

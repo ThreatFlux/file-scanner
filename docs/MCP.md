@@ -1319,6 +1319,8 @@ vulnerable-library (CVE) check.
 Pass one local file. The scanner never installs packages, invokes Cargo, runs scripts, expands macros
 or downloads dependencies. Server grants apply to MCP calls. Standalone Rust functions accept caller-supplied
 paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the full reports.
+For `--all`, the CLI analyzes a private copy of the package and rejects a mismatch with the file's
+SHA-256. This uses the same temporary storage and snapshot size limit as the MCP server.
 
 ```json
 {"name":"analyze_deb_package","arguments":{"package_path":"/samples/demo.deb"}}
@@ -1333,17 +1335,26 @@ paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the fu
 | `package_path` (required) | Absolute path to a local package under the server's file grants. |
 | `section` | `summary`, `files`, `findings`, `dependencies`, `vulnerabilities`, or `locked_packages` (Cargo only). |
 | `offset`, `limit`, `max_output_bytes` | Use `next_offset` for the next page. The usual output budget applies. |
+| `report_id` | Pass the previous response's identifier to continue the same report. |
+
+When combining pages, pass `report_id` with every follow-up, including requests that use `next_offset`.
+The tool rejects a mismatched identifier. Discard earlier pages and start again at the summary if the
+package or report changed. A retry can produce a different report for the same file after a timeout.
+Treat a call without `report_id` as an independent request.
 
 Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes
 counts and follow-up calls. The files page includes hashes, entropy, built-in YARA matches, script findings
 and native executable details when recognized. The findings page lists the findings of the package and of every file
 in it as `{kind, finding}`: `package` (archive entries, permissions, Rust source), `script`, `yara`, and `yara_weak`
 for informational YARA matches, which do not raise the risk. The summary counts each kind in `finding_kinds`. The
-Debian and Cargo readers keep the first 100 and the 500 worst package findings: `package_findings_total` counts all of
-them and `package_findings_truncated` says whether some are not listed (`findings_total` and `findings_truncated` in the
-CLI report). `information` describes how ordinary content was handled and does not affect `complete`. A script finding
-in a comment is listed and does not raise the risk. Each call uses a private snapshot. Cached reports are keyed by its
-SHA-256 and the package analyzer. Results marked `retryable` after a timeout or engine failure are not cached.
+Debian reader keeps the first 100 package findings. The Cargo reader returns up to 500 of the highest
+ranked findings, including up to 50 unsafe archive records. Both the summary and the findings page report
+`package_findings_total` before these limits and `package_findings_truncated` when findings were omitted.
+On a findings page, `total` counts the rows available to page through. The CLI calls the two package
+fields `findings_total` and `findings_truncated`. `information` describes ordinary content without
+affecting `complete`. Script findings in comments do not raise the risk. Each call uses a private snapshot.
+The cache key combines the SHA-256 of the snapshot with the package analyzer. Results marked `retryable`
+after a timeout or engine failure are never cached.
 
 **Debian.** The scanner checks the ar member order and Debian 2.0 marker, then reads the control and
 filesystem tar streams. Plain tar, gzip, XZ and Zstandard are supported. Other codecs, including legacy
@@ -1356,12 +1367,14 @@ Links are never followed. The decompressed limits are 32 MiB for control and 1 G
 **Cargo.** The scanner expects gzip tar with a package directory containing `Cargo.toml`. It reads the
 normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
-Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that a build
-script includes or declares as modules are rated like the script. The checks use text heuristics. Lockfiles and
-package identities are unverified claims.
+Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that
+a build script or procedural macro includes or declares as modules receive compile-time checks.
+The checks use text heuristics.
+Lockfiles and package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
-counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and ordinary source
-scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never receive whole-file hashes.
+counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and
+ordinary source scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never
+receive whole-file hashes.
 
 **Coverage.** Both formats share a payload budget of 400 files, 16 MiB per file and 64 MiB in total,
 with a cooperative 30-second scanning budget. A gzip file that holds one plain file, such as a changelog or manual
@@ -1373,7 +1386,8 @@ receive raw byte checks only and make the report incomplete. An executable whose
 entry that other tar readers extract under another name or with other content. Examples are sparse files, conflicting
 or empty name records and non-standard entry types. A tar without its end marker, with a name record that has no
 entry or with entries after a zero block is reported with a note and `complete: false`.
- A complete input scan does not imply complete advisory coverage. The small offline
+
+A complete input scan does not imply complete advisory coverage. The small offline
 [Debian Security Tracker](https://security-tracker.debian.org/tracker/) subset covers selected versions of
 libc6, openssh-server, xz-utils and liblzma5, including exact Depends and Pre-Depends pins.
 The [RustSec](https://rustsec.org/advisories/) subset covers h2, mio and libsqlite3-sys for claimed package

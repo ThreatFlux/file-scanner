@@ -65,22 +65,36 @@ fn similar(name: &str) -> Option<&'static str> {
         .find(|other| other.len().abs_diff(name.len()) <= 1 && edit_distance(name, other) == 1)
 }
 
+// Cargo.lock prefixes the Git index with registry+, while a manifest
+// registry-index uses the URL itself. The sparse identifier is shared.
+fn crates_io_index(index: &str, git_prefix: &str) -> bool {
+    index == "sparse+https://index.crates.io/"
+        || index.strip_prefix(git_prefix) == Some("https://github.com/rust-lang/crates.io-index")
+}
+
 // Never return registry URLs, which can embed credentials.
 fn lock_source(source: Option<&str>) -> &'static str {
     match source {
-        Some(
-            "registry+https://github.com/rust-lang/crates.io-index"
-            | "sparse+https://index.crates.io/",
-        ) => "crates.io",
+        Some(s) if crates_io_index(s, "registry+") => "crates.io",
         Some(s) if s.starts_with("git+") => "git",
         Some(_) => "other",
         None => "local",
     }
 }
 
+fn crates_io(spec: &Value) -> bool {
+    match (spec.get("registry"), spec.get("registry-index")) {
+        (None, None) => true,
+        (Some(name), None) => name.as_str() == Some("crates-io"),
+        (None, Some(index)) => index.as_str().is_some_and(|s| crates_io_index(s, "")),
+        (Some(_), Some(_)) => false,
+    }
+}
+
 fn malformed_spec(alias: &str, name: &str, requirement: Option<&str>, spec: &Value) -> bool {
     !valid_name(alias)
         || !valid_name(name)
+        || (spec.get("registry").is_some() && spec.get("registry-index").is_some())
         || requirement.is_some_and(|s| VersionReq::parse(s).is_err())
         || [
             "git",
@@ -101,21 +115,6 @@ fn malformed_spec(alias: &str, name: &str, requirement: Option<&str>, spec: &Val
             .is_some_and(|v| v.as_bool() != Some(true))
 }
 
-/// crates.io may be named explicitly, by its reserved name or an exact index.
-fn names_other_registry(spec: &Value) -> bool {
-    spec.get("registry")
-        .is_some_and(|name| name.as_str() != Some("crates-io"))
-        || spec.get("registry-index").is_some_and(|index| {
-            !matches!(
-                index.as_str(),
-                Some(
-                    "https://github.com/rust-lang/crates.io-index"
-                        | "sparse+https://index.crates.io/"
-                )
-            )
-        })
-}
-
 fn dependency_source(spec: &Value, concerns: &mut Vec<&'static str>) -> &'static str {
     if spec.get("git").is_some() {
         if spec.get("rev").is_none() {
@@ -126,11 +125,11 @@ fn dependency_source(spec: &Value, concerns: &mut Vec<&'static str>) -> &'static
         "path"
     } else if spec.get("workspace").is_some() {
         "workspace"
-    } else if names_other_registry(spec) {
+    } else if crates_io(spec) {
+        "crates.io"
+    } else {
         concerns.push("alternative registry");
         "other"
-    } else {
-        "crates.io"
     }
 }
 

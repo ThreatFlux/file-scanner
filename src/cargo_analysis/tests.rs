@@ -399,6 +399,52 @@ fn modules_of_the_build_script_have_its_severity() -> Result<()> {
 }
 
 #[test]
+fn module_examples_do_not_promote_runtime_findings() -> Result<()> {
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        (
+            "build.rs",
+            "/* mod helper; */\nfn main(){ let _ = \"mod helper;\"; } // mod helper;",
+        ),
+        ("helper.rs", "fn request() { reqwest::get(url); }"),
+    ])?;
+    let finding = report
+        .source_findings
+        .iter()
+        .find(|f| f.category == "network")
+        .unwrap();
+    assert_eq!(finding.severity, "Low");
+    Ok(())
+}
+
+#[test]
+fn follows_non_rs_files_in_proc_macro_libraries() -> Result<()> {
+    let manifest = format!("{MAIN}[lib]\nproc-macro=true\n");
+    for source in [
+        "include!(\"macro.in\");",
+        "#[path = \"macro.in\"] mod helper;",
+        "#[r#path = \"macro.in\"] mod helper;",
+    ] {
+        let report = analyze(&[
+            ("Cargo.toml", &manifest),
+            ("src/lib.rs", source),
+            (
+                "src/macro.in",
+                "fn fetch(){ std::net::TcpStream::connect(addr); }",
+            ),
+        ])?;
+        assert!(report
+            .source_findings
+            .iter()
+            .any(|f| f.file.ends_with("src/macro.in")
+                && f.category == "network"
+                && f.severity == "High"));
+        assert_eq!(report.risk_level, "high");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_build_script_with_too_many_modules_covers_every_rust_file() -> Result<()> {
     let build: String = (0..3000).map(|n| format!("mod m{n};\n")).collect();
     let report = analyze(&[
@@ -437,7 +483,17 @@ fn unsafe_entries_the_loader_does_not_keep_are_counted() -> Result<()> {
 #[test]
 fn an_explicit_crates_io_registry_is_not_an_alternative_one() -> Result<()> {
     for (registry, hits) in [
+        ("", 1),
         ("registry='crates-io'", 1),
+        ("registry='private'", 0),
+        (
+            "registry-index='sparse+https://index.crates.io.invalid/'",
+            0,
+        ),
+        (
+            "registry='crates-io', registry-index='sparse+https://index.crates.io/'",
+            0,
+        ),
         (
             "registry-index='https://github.com/rust-lang/crates.io-index'",
             1,
@@ -449,9 +505,14 @@ fn an_explicit_crates_io_registry_is_not_an_alternative_one() -> Result<()> {
             0,
         ),
     ] {
-        let manifest = format!("{MAIN}[dependencies]\nh2={{ version='=0.4.1', {registry} }}\n");
+        let separator = if registry.is_empty() { "" } else { ", " };
+        let manifest =
+            format!("{MAIN}[dependencies]\nh2={{ version='=0.4.1'{separator}{registry} }}\n");
         let report = analyze(&[("Cargo.toml", &manifest)])?;
         assert_eq!(report.vulnerabilities.len(), hits, "{registry}");
+        if hits != 0 {
+            assert_eq!(report.vulnerabilities[0].id, "RUSTSEC-2024-0003");
+        }
         let other = report.dependencies[0]
             .concerns
             .contains(&"alternative registry");
