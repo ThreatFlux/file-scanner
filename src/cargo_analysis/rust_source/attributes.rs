@@ -176,19 +176,43 @@ mod tests {
         values.into_iter().map(value).collect()
     }
 
+    const PLAIN: &[&str] = &[
+        r#"path = "no""#,
+        r#"all(a, path = "no", any(path = "no"))"#,
+        r#"any(a, not(b), path = "no",)"#,
+        r#" /* , */ all( /* ) */ ) "#,
+        r#"feature = "a, ) path = \"no\"""#,
+        r##"feature = r#"a", path = "no"#"##,
+        r#"version("1.2")"#,
+        "a::b",
+        "r#true",
+    ];
+
+    /// Not a name, a name with a string or a list of these.
+    const UNCLEAR: &[&str] = &[
+        "",
+        "a b",
+        "a(",
+        "a((b)",
+        "a)",
+        "any(a, b",
+        r#"feature = "a" b"#,
+        r#"feature = b"a""#,
+        r#""a""#,
+        "a[b, c]",
+        "any(a, b]",
+        "a{b, c}",
+        "a!(b, c)",
+        "$a",
+        "$($a),*",
+        "'a'",
+        "a = 1",
+        "a == \"b\"",
+    ];
+
     #[test]
     fn a_plain_condition_holds_no_module_path() {
-        for condition in [
-            r#"path = "no""#,
-            r#"all(a, path = "no", any(path = "no"))"#,
-            r#"any(a, not(b), path = "no",)"#,
-            r#" /* , */ all( /* ) */ ) "#,
-            r#"feature = "a, ) path = \"no\"""#,
-            r##"feature = r#"a", path = "no"#"##,
-            r#"version("1.2")"#,
-            "a::b",
-            "r#true",
-        ] {
+        for condition in PLAIN {
             let attribute = format!(r#"[cfg_attr({condition}, path = "yes")]"#);
             assert_eq!(followed(&attribute), ["yes"], "{attribute}");
             let nested = format!(
@@ -196,32 +220,17 @@ mod tests {
             );
             assert_eq!(followed(&nested), ["one", "two", "three"], "{nested}");
         }
+    }
+
+    #[test]
+    fn a_condition_alone_names_no_module() {
         assert!(followed(r#"[cfg_attr(path = "no", doc = "a")]"#).is_empty());
         assert!(followed(r#"[cfg_attr(path = "no")]"#).is_empty());
     }
 
     #[test]
     fn an_unclear_condition_hides_nothing() {
-        for condition in [
-            "",
-            "a b",
-            "a(",
-            "a((b)",
-            "a)",
-            "any(a, b",
-            r#"feature = "a" b"#,
-            r#"feature = b"a""#,
-            r#""a""#,
-            "a[b, c]",
-            "any(a, b]",
-            "a{b, c}",
-            "a!(b, c)",
-            "$a",
-            "$($a),*",
-            "'a'",
-            "a = 1",
-            "a == \"b\"",
-        ] {
+        for condition in UNCLEAR {
             for attribute in [
                 format!(r#"[cfg_attr({condition}, path = "yes")]"#),
                 format!(r#"[cfg_attr(a, cfg_attr({condition}, path = "yes"))]"#),
