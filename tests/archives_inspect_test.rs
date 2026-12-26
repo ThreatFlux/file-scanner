@@ -429,6 +429,31 @@ fn gz(bytes: &[u8]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
+/// Appends a regular file whose name only a GNU long-name record can hold,
+/// writing that record by hand. tar 0.4.47 refuses `..` in names it writes,
+/// but a hostile archive can still carry one.
+fn append_raw_long_name(builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]) {
+    let mut long_name = name.as_bytes().to_vec();
+    long_name.push(0);
+    let mut record = tar::Header::new_gnu();
+    record.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+    record.set_entry_type(tar::EntryType::GNULongName);
+    record.set_mode(0o644);
+    record.set_size(long_name.len() as u64);
+    record.set_cksum();
+    builder.append(&record, long_name.as_slice()).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header
+        .as_old_mut()
+        .name
+        .copy_from_slice(&name.as_bytes()[..100]);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(data.len() as u64);
+    header.set_cksum();
+    builder.append(&header, data).unwrap();
+}
+
 /// A tar.gz of symlinks with 200-character names and 4,000-character targets
 /// uses a bounded amount of text once the archive-wide name budget is spent,
 /// paging and filtering still work from the cache, and the long traversal
@@ -445,11 +470,7 @@ async fn long_names_share_an_archive_wide_budget_and_examples_stay_short() {
         let target = format!("{}{}", "../".repeat(1300), i);
         builder.append_link(&mut header, name, target).unwrap();
     }
-    let mut header = tar::Header::new_gnu();
-    header.set_size(1);
-    builder
-        .append_data(&mut header, "x".repeat(4000) + "/../../etc/evil", &b"x"[..])
-        .unwrap();
+    append_raw_long_name(&mut builder, &("x".repeat(4000) + "/../../etc/evil"), b"x");
     let path = dir.path().join("names.tar.gz");
     std::fs::write(&path, gz(&builder.into_inner().unwrap())).unwrap();
     let p = path.to_str().unwrap();

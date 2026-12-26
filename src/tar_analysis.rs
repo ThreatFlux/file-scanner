@@ -1233,12 +1233,27 @@ mod tests {
     #[test]
     fn long_names_are_cut_in_the_listing_but_checked_whole() {
         let long = format!("{}/../../etc/passwd", "d".repeat(100_000));
+        // tar 0.4.47 refuses `..` in names it writes, so write the GNU
+        // long-name record by hand, as a hostile archive would carry it.
         let mut b = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(1);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        b.append_data(&mut header, &long, &b"x"[..]).unwrap();
+        let mut name = long.clone().into_bytes();
+        name.push(0);
+        raw_entry(
+            &mut b,
+            "././@LongLink",
+            tar::EntryType::GNULongName,
+            0o644,
+            None,
+            &name,
+        );
+        raw_entry(
+            &mut b,
+            &long[..100],
+            tar::EntryType::Regular,
+            0o644,
+            None,
+            b"x",
+        );
         let dir = tempfile::tempdir().unwrap();
         let analysis = analyze_named(&dir, "long.tar", &b.into_inner().unwrap());
         let entry = &analysis.entries[0];
