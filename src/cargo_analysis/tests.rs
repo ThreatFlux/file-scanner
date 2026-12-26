@@ -2,7 +2,17 @@ use super::*;
 use flate2::{write::GzEncoder, Compression};
 
 const MAIN: &str = "[package]\nname='demo'\nversion='1.0.0'\n";
-const INDEX: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+const MIXED_SOURCES_LOCK: &str = concat!(
+    "version=4\n",
+    "[[package]]\nname='demo'\nversion='1.0.0'\n",
+    "[[package]]\nname='mio'\nversion='0.8.10'\n",
+    "source='registry+https://github.com/rust-lang/crates.io-index'\n",
+    "[[package]]\nname='mio'\nversion='0.8.8'\n",
+    "source='registry+https://github.com/rust-lang/crates.io-index.invalid'\n",
+    "[[package]]\nname='h2'\nversion='0.4.1'\n",
+    "source='git+https://example.invalid/h2'\n",
+);
 
 fn analyze(entries: &[(&str, &str)]) -> Result<CargoAnalysis> {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
@@ -62,36 +72,16 @@ fn reports_compile_time_targets_pins_and_typos() -> Result<()> {
 
 #[test]
 fn separates_forged_registry_and_source_entries() -> Result<()> {
-    let lock = format!(
-        r#"
-version=4
-[[package]]
-name="demo"
-version="1.0.0"
-[[package]]
-name="mio"
-version="0.8.10"
-source="{INDEX}"
-[[package]]
-name="mio"
-version="0.8.8"
-source="{INDEX}.invalid"
-[[package]]
-name="h2"
-version="0.4.1"
-source="git+https://example.invalid/h2"
-"#
-    );
     let report = analyze(&[
         ("Cargo.toml", MAIN),
-        ("Cargo.lock", &lock),
+        ("Cargo.lock", MIXED_SOURCES_LOCK),
         ("build.rs", "fn main(){}"),
     ])?;
     assert_eq!(report.build_script.as_deref(), Some("build.rs"));
     assert_eq!(report.locked_packages.len(), 4);
     assert_eq!(report.vulnerabilities.len(), 1);
     assert_eq!(report.vulnerabilities[0].id, "RUSTSEC-2024-0019");
-    let forged = lock.replace("demo", "unrelated");
+    let forged = MIXED_SOURCES_LOCK.replace("demo", "unrelated");
     let report = analyze(&[("Cargo.toml", MAIN), ("Cargo.lock", &forged)])?;
     assert!(!report.complete);
     assert!(report
