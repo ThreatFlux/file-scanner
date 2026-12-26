@@ -1,6 +1,7 @@
 //! Text rules for Rust source, and the files compiled into a build script.
 mod attributes;
 mod literals;
+mod macros;
 
 use super::LoadedPackage;
 use crate::archive_analysis::capped_text;
@@ -389,11 +390,12 @@ fn resolved_path(base: &str, file: &str) -> Option<String> {
 fn references(
     source: Source,
     text: &str,
+    files: &mut macros::Files,
     next: &mut Vec<Source>,
     remaining: &mut usize,
 ) -> Option<bool> {
-    let mut complete = true;
     let code = module_code(text);
+    let mut complete = files.follow(text, &code, next, remaining);
     let mut scope = Scope {
         directories: vec![source.children],
         ..Scope::default()
@@ -442,6 +444,7 @@ pub(super) fn build_files<'a>(
     roots: impl IntoIterator<Item = &'a str>,
 ) -> (HashSet<String>, bool) {
     let mut files = HashSet::new();
+    let mut named = macros::Files::new(loaded);
     // One file can be compiled as two modules with different directories.
     let mut seen = HashSet::new();
     let mut remaining = MAX_BUILD_NAMES;
@@ -468,7 +471,7 @@ pub(super) fn build_files<'a>(
         }
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
-        if references(source, &text, &mut next, &mut remaining) != Some(true) {
+        if references(source, &text, &mut named, &mut next, &mut remaining) != Some(true) {
             complete = false;
         }
     }

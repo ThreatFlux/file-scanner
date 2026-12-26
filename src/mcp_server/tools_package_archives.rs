@@ -63,7 +63,7 @@ impl Package {
     fn key(self) -> &'static str {
         match self {
             Self::Deb => "package:deb:v3",
-            Self::Cargo => "package:cargo:v6",
+            Self::Cargo => "package:cargo:v7",
         }
     }
 

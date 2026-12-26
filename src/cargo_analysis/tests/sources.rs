@@ -286,3 +286,118 @@ fn rust_comments_are_listed_without_raising_the_risk() -> Result<()> {
     assert_eq!(report.risk_level, "high");
     Ok(())
 }
+
+#[test]
+fn a_macro_cannot_hide_the_file_it_loads() -> Result<()> {
+    for (rule, call) in [
+        // Paths that the macro turns into an attribute of the module.
+        (
+            "#[cfg_attr($a:meta, $b:meta)] $i:item) => { #[$a] $i",
+            r#"#[cfg_attr(path = "code.rs", path = "other.rs")] mod actual;"#,
+        ),
+        (
+            "#[cfg_attr($l:literal $a:meta, $b:meta)] $i:item) => { #[$a] $i",
+            r#"#[cfg_attr('x' path = "code.rs", path = "other.rs")] mod actual;"#,
+        ),
+        (
+            "$a:meta, $i:item) => { #[$a] $i",
+            r#"path = "code.rs", mod actual;"#,
+        ),
+        (
+            "$a:tt $i:item) => { # $a $i",
+            r##"[path = r#"./code.rs"#] mod actual;"##,
+        ),
+        (
+            "$a:meta, $i:item) => { #[$a] $i",
+            r#"path = concat!("co", "de.rs"), mod actual;"#,
+        ),
+        ("$i:item) => { #[path = \"code.rs\"] $i", "mod actual;"),
+        (
+            "$k:ident $v:literal) => { #[$k = $v] mod actual;",
+            r#"path "code.rs""#,
+        ),
+        // Declarations made from parts, or placed in another module.
+        ("$k:ident) => { $k code;", "mod"),
+        ("$k:ident $n:ident) => { $k $n;", "mod code"),
+        ("$i:item) => { mod deep { $i }", "mod code;"),
+        ("$k:ident $v:literal) => { $k!($v);", r#"include "code.rs""#),
+    ] {
+        let build = format!("macro_rules! m {{ ({rule} }}; }}\nm! {{ {call} }}\nfn main() {{}}");
+        let file = if rule.contains("deep") {
+            "deep/code.rs"
+        } else {
+            "code.rs"
+        };
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", &build),
+            ("actual.rs", ""),
+            (file, NETWORK),
+        ])?;
+        assert_network(&report, file, "High");
+        assert_eq!(report.risk_level, "high", "{build}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_macros_leave_the_report_complete() -> Result<()> {
+    let build = r#"
+        macro_rules! data { ($a:tt $v:vis $n:ident) => { #[doc = $a] $v struct $n; } }
+        data! { "other.txt" pub Data }
+        cfg_if! { if #[cfg(unix)] { mod unix; } }
+        fn main() { println!("cargo:rerun-if-changed=runtime.rs"); “é!(“”) }
+    "#;
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("build.rs", build),
+        ("unix.rs", NETWORK),
+        ("runtime.rs", NETWORK),
+    ])?;
+    assert!(report.complete, "{:?}", report.notes);
+    assert_network(&report, "unix.rs", "High");
+    assert_network(&report, "runtime.rs", "Low");
+    Ok(())
+}
+
+#[test]
+fn macros_from_other_places_do_not_hide_a_file() -> Result<()> {
+    let define = "macro_rules! m { ($i:item) => { #[path = \"code.rs\"] $i } }";
+    let nested = "macro_rules! m { ($a:tt $n:ident) => {
+        macro_rules! inner { () => { # $a mod $n; } } inner! {} } }
+        m! { [path = \"code.rs\"] actual }";
+    let renamed = "use std::include as load; load! { concat!(\"code\", \".rs\") }";
+    let fragment = "macro_rules! m { ($p:expr) => { include! { $p } } }
+        m! { concat!(stringify!(code), \".rs\") }";
+    let outer = "#[macro_use] mod shared; mod user;";
+    for (build, shared, file) in [
+        (nested, "", "code.rs"),
+        (renamed, "", "code.rs"),
+        (fragment, "", "code.rs"),
+        // Defined in one module and used in another directory.
+        (outer, define, "user/code.rs"),
+    ] {
+        let build = format!("{build}\nfn main() {{}}");
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", &build),
+            ("shared.rs", shared),
+            ("user/mod.rs", "m! { mod actual; }"),
+            ("actual.rs", ""),
+            (file, NETWORK),
+        ])?;
+        assert_network(&report, file, "High");
+        assert_eq!(report.risk_level, "high", "{build}");
+    }
+    // The compiler reads this text for a procedural macro.
+    let manifest = format!("{MAIN}[lib]\nproc-macro=true\n");
+    let source = "#[proc_macro] pub fn m(_: TokenStream) -> TokenStream {
+        include_str!(\"code.txt.rs\").parse().unwrap() }";
+    let report = analyze(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", source),
+        ("src/code.txt.rs", NETWORK),
+    ])?;
+    assert_network(&report, "src/code.txt.rs", "High");
+    Ok(())
+}

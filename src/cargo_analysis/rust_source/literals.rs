@@ -22,6 +22,14 @@ pub(super) fn argument(text: &str) -> Option<String> {
     (complete && !path.is_empty()).then_some(path)
 }
 
+/// The string or `concat!` at the start of `text`, whatever follows it.
+pub(super) fn leading(text: &str) -> Option<String> {
+    let end = text.floor_char_boundary(MAX_SOURCE_BYTES);
+    let mut path = String::new();
+    value(&mut text[..end].chars(), &mut path, 0)?;
+    Some(path)
+}
+
 fn skip(input: &mut Chars<'_>) -> Option<()> {
     loop {
         let rest = input.as_str().trim_start();
