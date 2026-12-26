@@ -1380,7 +1380,8 @@ Rust source checks include files declared through `[lib].path` even without a `.
 a build script or procedural macro includes or declares as modules receive compile-time checks.
 The scanner resolves string literals and nested `concat!` calls made entirely of string literals.
 It checks both default and alternate locations for conditional module paths. Other expressions, including
-`concat!("helper", 1)`, can remain unresolved. An unresolved expression or a traversal limit makes the
+`concat!("helper", 1)`, can remain unresolved. An unresolved expression, a module name made up by a macro, an
+inner path attribute or a traversal limit makes the
 scan incomplete. The scanner then treats all `.rs` files as potential compile-time inputs. A file with
 another suffix, or no suffix, can miss Rust-specific checks if its path could not be resolved.
 The checks use text heuristics. Lockfiles and package identities are unverified claims.

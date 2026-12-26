@@ -1,4 +1,5 @@
 //! Text rules for Rust source, and the files compiled into a build script.
+mod attributes;
 mod literals;
 
 use super::LoadedPackage;
@@ -220,42 +221,12 @@ const MAX_BUILD_PATH: usize = 4096;
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\bmod\s+(?:r#)?(?P<module>\w+)\s*(?P<ending>[;{])|",
-        r"#\s*\[\s*(?P<conditional>(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?",
-        r"(?:r#)?path\s*=|",
-        r"\binclude\s*!\s*(?P<open>[(\[{])|#\s*\[|[{};]",
+        r"\bmod\s+(?P<generated>\$)|",
+        r"\binclude\s*!\s*(?P<open>[(\[{])|",
+        r"#\s*!?\s*(?P<attribute>\[)|[{};$]",
     ))
     .expect("static Rust pattern")
 });
-
-// Ignore item boundaries inside attributes, including macros in doc strings.
-// module_code has already hidden brackets in strings and comments.
-fn attribute_end(code: &str) -> usize {
-    let mut depth = 0usize;
-    for (at, byte) in code.bytes().enumerate() {
-        match byte {
-            b'[' => depth += 1,
-            b']' if depth == 1 => return at + 1,
-            b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    code.len()
-}
-
-fn declarations(code: &str) -> impl Iterator<Item = regex::Captures<'_>> {
-    let mut end = 0;
-    DECLARATION.captures_iter(code).filter(move |token| {
-        let span = token.get(0).expect("whole declaration match");
-        if span.start() < end {
-            return false;
-        }
-        if span.as_str().starts_with('#') {
-            end = span.start() + attribute_end(&code[span.start()..]);
-            return span.as_str().ends_with('=');
-        }
-        true
-    })
-}
 
 /// The entry point and mod.rs look for modules in their own directory.
 /// A foo.rs module instead looks for its children in foo/.
@@ -288,9 +259,14 @@ struct Scope {
 
 impl Scope {
     fn boundary(&mut self, token: &str) {
+        self.unconditional = false;
+        if token == "$" {
+            // A macro puts an item or a visibility here. A path before it may
+            // be used up, so the default location is followed as well.
+            return;
+        }
         // A non-module item consumes its own path attributes.
         self.paths.clear();
-        self.unconditional = false;
         if token == "{" {
             self.depth += 1;
         } else if token == "}" {
@@ -328,31 +304,65 @@ impl Scope {
         }
     }
 
-    fn file(
+    /// include! is relative to its file. Count the opening brace that the
+    /// declaration match consumed so its closing brace cannot exit a module.
+    fn include(
         &mut self,
         source: &str,
-        token: &regex::Captures<'_>,
+        open: &str,
         argument: &str,
         next: &mut Vec<Source>,
     ) -> Option<()> {
-        // include! is relative to its file. Count the opening brace that the
-        // declaration match consumed so its closing brace cannot exit a module.
-        if let Some(open) = token.name("open") {
-            self.boundary(open.as_str());
-            let file = literals::argument(argument)?;
-            next.push(Source::at(resolved_path(parent(source), &file)?));
+        self.boundary(open);
+        let file = literals::argument(argument)?;
+        next.push(Source::at(resolved_path(parent(source), &file)?));
+        Some(())
+    }
+
+    fn rename(&mut self, source: &str, argument: &str, remaining: &mut usize) -> Option<()> {
+        // Charge each possible directory to bound nested conditional paths.
+        *remaining = remaining.checked_sub(self.directories.len())?;
+        let file = literals::argument(argument)?;
+        if self.modules.is_empty() {
+            self.paths.push(resolved_path(parent(source), &file)?);
         } else {
-            let file = literals::argument(argument)?;
-            if self.modules.is_empty() {
-                self.paths.push(resolved_path(parent(source), &file)?);
-            } else {
-                for dir in &self.directories {
-                    self.paths.push(resolved_path(dir, &file)?);
-                }
+            for dir in &self.directories {
+                self.paths.push(resolved_path(dir, &file)?);
             }
-            self.unconditional |= token.name("conditional").is_none();
         }
         Some(())
+    }
+
+    /// Read every path of the attribute at the start of `text`. False when
+    /// that leaves a module location open.
+    fn attribute(
+        &mut self,
+        source: &str,
+        text: &str,
+        paths: &attributes::Paths,
+        remaining: &mut usize,
+    ) -> bool {
+        if paths.values.is_empty() {
+            return true;
+        }
+        let mut resolved = true;
+        for &value in &paths.values {
+            // One unresolved path must not hide the others.
+            resolved &= self.rename(source, &text[value..], remaining).is_some();
+        }
+        self.unconditional |= !paths.conditional && resolved;
+        // An inner path moves the module around it, which was entered already.
+        resolved && !paths.inner
+    }
+
+    /// The directories of the scope, charged to the budget, with room for a
+    /// name of `length` bytes.
+    fn charge(&self, length: usize, remaining: &mut usize) -> Option<()> {
+        *remaining = remaining.checked_sub(self.directories.len())?;
+        self.directories
+            .iter()
+            .all(|dir| dir.len() + length <= MAX_BUILD_PATH)
+            .then_some(())
     }
 
     fn external(children: String, next: &mut Vec<Source>) {
@@ -384,30 +394,38 @@ fn references(
         directories: vec![source.children],
         ..Scope::default()
     };
-    for token in declarations(&code) {
+    let mut end = 0;
+    for token in DECLARATION.captures_iter(&code) {
         let span = token.get(0)?;
+        if span.start() < end {
+            continue; // Part of an attribute, such as a macro in a doc string.
+        }
         if span.len() == 1 {
             scope.boundary(span.as_str());
             continue;
         }
-        // Charge each possible directory to bound nested conditional paths.
-        *remaining = remaining.checked_sub(scope.directories.len())?;
-        if scope
-            .directories
-            .iter()
-            .any(|dir| dir.len() + span.len() > MAX_BUILD_PATH)
-        {
-            return None;
+        if let Some(open) = token.name("attribute") {
+            let Some(paths) = attributes::read(&code[open.start()..], span.as_str().contains('!'))
+            else {
+                complete = false;
+                break;
+            };
+            end = open.start() + paths.length;
+            complete &= scope.attribute(&source.path, &text[open.start()..], &paths, remaining);
+            continue;
         }
+        scope.charge(span.len(), remaining)?;
         if let Some(name) = token.name("module") {
             let inline = token.name("ending")?.as_str() == "{";
             scope.declare(name.as_str(), inline, next);
-        } else if scope
-            .file(&source.path, &token, &text[span.end()..], next)
-            .is_none()
-        {
+        } else if let Some(open) = token.name("open") {
+            let argument = &text[span.end()..];
             // An unresolved expression must not hide later literal includes.
-            complete = false;
+            complete &= scope
+                .include(&source.path, open.as_str(), argument, next)
+                .is_some();
+        } else {
+            complete = false; // A macro makes up the module name.
         }
     }
     Some(complete)

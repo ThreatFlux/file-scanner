@@ -108,17 +108,29 @@ fn path_attributes_do_not_leak_past_unrelated_items() -> Result<()> {
         "struct Unrelated;",
         "const UNRELATED: bool = false;",
         "use std::fs;",
+        "pub fn unrelated() { if true {} }",
+        "struct Unrelated { a: u8 }",
+        "enum Unrelated { A }",
+        "unrelated!();",
+        "unrelated!{}",
+        "mod unrelated {}",
+        "#[allow(unused)] static A: u8 = 1;",
     ] {
-        let build = format!(r#"#[path = "decoy.rs"] {item} mod actual; fn main() {{}}"#);
-        let report = analyze(&[
-            ("Cargo.toml", MAIN),
-            ("build.rs", &build),
-            ("actual.rs", NETWORK),
-            ("decoy.rs", NETWORK),
-        ])?;
-        assert!(report.complete, "{item}: {:?}", report.notes);
-        assert_network(&report, "actual.rs", "High");
-        assert_network(&report, "decoy.rs", "Low");
+        for attribute in [
+            r#"#[path = "decoy.rs"]"#,
+            r#"#[cfg_attr(all(), path = "decoy.rs")]"#,
+        ] {
+            let build = format!("{attribute} {item} mod actual; fn main() {{}}");
+            let report = analyze(&[
+                ("Cargo.toml", MAIN),
+                ("build.rs", &build),
+                ("actual.rs", NETWORK),
+                ("decoy.rs", NETWORK),
+            ])?;
+            assert!(report.complete, "{build}: {:?}", report.notes);
+            assert_network(&report, "actual.rs", "High");
+            assert_network(&report, "decoy.rs", "Low");
+        }
     }
     Ok(())
 }
@@ -156,5 +168,62 @@ fn conditional_inline_path_follows_both_directories_until_the_module_ends() -> R
     }
     assert_network(&report, "other/sibling.rs", "Low");
     assert_network(&report, "inline/sibling.rs", "Low");
+    Ok(())
+}
+
+#[test]
+fn a_path_reaches_its_module_across_attributes_and_visibility() -> Result<()> {
+    for (between, default) in [
+        ("", "Low"),
+        ("pub(crate)", "Low"),
+        ("#[doc = concat!{\"a\"}] #[allow(unused)] pub", "Low"),
+        // What a macro puts here is unknown, so both files are followed.
+        ("$visibility", "High"),
+    ] {
+        let build = format!("#[path = \"other.rs\"] {between} mod actual;");
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", &build),
+            ("other.rs", NETWORK),
+            ("actual.rs", NETWORK),
+        ])?;
+        assert_network(&report, "other.rs", "High");
+        assert_network(&report, "actual.rs", default);
+    }
+    Ok(())
+}
+
+#[test]
+fn every_conditional_path_is_followed() -> Result<()> {
+    let build = "#[cfg_attr(a, doc = concat![\"d\"], path = \"one.rs\")]
+        #[cfg_attr(b, path = \"two.rs\", cfg_attr(c, path = \"three.rs\"))]
+        mod four;";
+    let files = ["one.rs", "two.rs", "three.rs", "four.rs"];
+    let mut package = vec![("Cargo.toml", MAIN), ("build.rs", build)];
+    package.extend(files.map(|file| (file, NETWORK)));
+    let report = analyze(&package)?;
+    assert!(report.complete, "{:?}", report.notes);
+    for file in files {
+        assert_network(&report, file, "High");
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolvable_module_declarations_make_the_report_incomplete() -> Result<()> {
+    for build in [
+        "macro_rules! a { ($n:ident) => { mod $n; } } a!(hidden);",
+        "mod a { #![path = \"b\"] mod hidden; }",
+        "#[path = $file] mod a;",
+        "#[cfg_attr(a, path = \"b.rs\") mod a;",
+    ] {
+        let report = analyze(&[
+            ("Cargo.toml", MAIN),
+            ("build.rs", build),
+            ("hidden.rs", NETWORK),
+        ])?;
+        assert!(!report.complete, "{build}");
+        assert_network(&report, "hidden.rs", "High");
+    }
     Ok(())
 }
