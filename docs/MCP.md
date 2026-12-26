@@ -1336,7 +1336,13 @@ paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the fu
 
 Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes
 counts and follow-up calls. The files page includes hashes, entropy, built-in YARA matches, script findings
-and native executable details when recognized. Each call uses a private snapshot. Cached reports are keyed by
+and native executable details when recognized. The findings page lists the findings of the package and of every file
+in it as `{kind, finding}`: `package` (archive entries, permissions, Rust source), `script`, `yara`, and `yara_weak`
+for informational YARA matches, which do not raise the risk. The summary counts each kind in `finding_kinds`. The
+Debian and Cargo readers keep the first 100 and the 500 worst package findings: `package_findings_total` counts all of
+them and `package_findings_truncated` says whether some are not listed (`findings_total` and `findings_truncated` in the
+CLI report). `information` describes how ordinary content was handled
+and does not affect `complete`. A script finding in a comment is listed and does not raise the risk. Each call uses a private snapshot. Cached reports are keyed by
 its SHA-256 and the package analyzer. Results marked `retryable` after a timeout or engine failure are not cached.
 
 **Debian.** The scanner checks the ar member order and Debian 2.0 marker, then reads the control and
@@ -1352,12 +1358,21 @@ normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It check
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
 Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. They use text
 heuristics. Lockfiles and package identities are unverified claims.
-The reader limits individual manifests to 2 MiB and ordinary source scans to 1 MiB per file with a
+Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
+counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and ordinary source scans to 1 MiB per file with a
 16 MiB selection budget. Partially read files never receive whole-file hashes.
 
 **Coverage.** Both formats share a payload budget of 400 files, 16 MiB per file and 64 MiB in total,
-with a cooperative 30-second scanning budget. Nested archives receive raw byte checks only. Check file notes
-for omissions. A complete input scan does not imply complete advisory coverage. The small offline
+with a cooperative 30-second scanning budget. A gzip file that holds one plain file, such as a changelog or manual
+page, is decompressed in memory and scanned within a further 64 MiB. Nested archives and other compressed files
+receive raw byte checks only and make the report incomplete. An executable whose string tables hold more than
+4,194,304 strings is not parsed. Check file notes for omissions.
+
+**Damaged and ambiguous archives.** The tar reader, which the npm and Python tools share, refuses an archive with an
+entry that other tar readers extract under another name or with other content. Examples are sparse files, conflicting
+or empty name records and non-standard entry types. A tar without its end marker, with a name record that has no
+entry or with entries after a zero block is reported with a note and `complete: false`.
+ A complete input scan does not imply complete advisory coverage. The small offline
 [Debian Security Tracker](https://security-tracker.debian.org/tracker/) subset covers selected versions of
 libc6, openssh-server, xz-utils and liblzma5, including exact Depends and Pre-Depends pins.
 The [RustSec](https://rustsec.org/advisories/) subset covers h2, mio and libsqlite3-sys for claimed package
@@ -1430,7 +1445,7 @@ file. Known gaps: on a file system whose times move in steps of
 one or two seconds (HFS+, FAT, some network mounts) a source file rewritten with the same size in the same step can
 be answered from the cache; a manifest reached through a symbolic link into a file outside the directory is keyed by
 the link, so an edit of the target can still be answered from the cache. Use `--no-cache` or a fresh `--cache-dir`
-in those cases. The keys are `package:npm:v5` and `package:python:v5`.
+in those cases. The keys are `package:npm:v6` and `package:python:v6`.
 
 When a tarball, sdist or zip has entries that leave the package directory or link outside it, the note begins
 `UNSAFE ARCHIVE ENTRIES: {total} entries leave the package directory or link outside it: ...`, lists up to 5
@@ -1522,7 +1537,7 @@ What raises the rating, in both package tools:
 All of this is heuristic. The tie between a run and a write is a name and literal match, so a dropper that builds its
 command far from the write and shares no name with it can be missed. A file that a hook runs, or `setup.py`, is judged
 High only for obfuscation findings; other Medium findings there add nothing. The cached answers of both package tools
-use the keys `package:npm:v5` and `package:python:v5`, so results that an earlier build stored are recomputed.
+use the keys `package:npm:v6` and `package:python:v6`, so results that an earlier build stored are recomputed.
 
 Known limits of the package ratings (both tools, from the same scanner):
 
@@ -2055,7 +2070,7 @@ The server keeps two kinds of results, so drill-down calls do not repeat work.
   and the package sections) carry a revision in their key: a result stored by an earlier build with older rules is
   recomputed, not served. Some keys carry more: `binary_info` and `yara_indicators` add a name class (`java-archive`,
   `java-class` or `content`), `taint` the file path, and the package
-  sections `package:npm:v5` and `package:python:v5` (see [analyze_file](#analyze_file) and
+  sections `package:npm:v6` and `package:python:v6` (see [analyze_file](#analyze_file) and
   [analyze_npm_package](#analyze_npm_package)). A call after an upgrade can therefore report `cache: miss` once. A
   package directory is cached only when the whole tree was keyed. A signature result stays in memory only
   and is never cached when a `.sig` or `.asc` file sits beside the file. The first overview after restart

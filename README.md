@@ -83,9 +83,9 @@ Until [crates.io](https://crates.io/crates/threatflux-file-scanner) lists a
 release, install from source or GitHub Releases instead. As a library, add
 `threatflux-file-scanner` to `Cargo.toml` and import it as `file_scanner`.
 
-The crates.io build resolves the upstream YARA-X 1.22.0 release, which pins
-Wasmtime 48.0.6. Release binaries and container images build from this repository
-with the vendored YARA-X security patch (Wasmtime 49.0.5); see
+The crates.io build resolves the upstream YARA-X 1.25.0 release, which pins
+Wasmtime 48.0.10. Release binaries and container images build from this repository
+with the vendored YARA-X security patch (Wasmtime 50.0.5); see
 [vendor/README.md](vendor/README.md) for why the crates.io build is not exposed
 to the Wasmtime advisories that patch addresses.
 
