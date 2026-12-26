@@ -311,33 +311,29 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
 mod tests {
     use super::*;
 
+    const BUILD_SCRIPT: &str = r##"
+        /* outer /* mod nested; */ #[path = "outside.rs"] mod fake; */
+        fn main() {} // include!("trailing.rs");
+        const DOC: &str = "https://site/ mod example;";
+        const RAW: &str = r#"#[path = "literal.rs"] mod nothing;"#;
+        mod /* local helper */ helper;
+        #[path = r#"other.rs"#] mod renamed;
+        include! /* source */ ("extra.in");
+    "##;
+    const RUNTIME: &str = "fn run(){ reqwest::get(url); }";
+
     #[test]
     fn only_build_declarations_elevate_runtime_modules() -> anyhow::Result<()> {
-        let script = r##"
-            /* outer /* mod nested; */ #[path = "outside.rs"] mod fake; */
-            fn main() {} // include!("trailing.rs");
-            const DOC: &str = "https://site/ mod example;";
-            const RAW: &str = r#"#[path = "literal.rs"] mod nothing;"#;
-            mod /* local helper */ helper;
-            #[path = r#"other.rs"#] mod renamed;
-            include! /* source */ ("extra.in");
-        "##;
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("demo");
         std::fs::create_dir(&root)?;
-        std::fs::write(root.join("build.rs"), script)?;
-        for file in [
-            "nested.rs",
-            "outside.rs",
-            "trailing.rs",
-            "example.rs",
-            "literal.rs",
-            "helper.rs",
-            "other.rs",
-            "extra.in",
+        std::fs::write(root.join("build.rs"), BUILD_SCRIPT)?;
+        for name in [
+            "nested", "outside", "trailing", "example", "literal", "helper", "other",
         ] {
-            std::fs::write(root.join(file), "fn run(){ reqwest::get(url); }")?;
+            std::fs::write(root.join(format!("{name}.rs")), RUNTIME)?;
         }
+        std::fs::write(root.join("extra.in"), RUNTIME)?;
         let loaded = package_scan::load(
             dir.path(),
             package_scan::ContainerKind::Directory,
