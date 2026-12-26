@@ -2,10 +2,10 @@
 //! resolution, macro expansion or compilation is performed.
 mod advisories;
 mod dependencies;
+mod rust_source;
 #[cfg(test)]
 mod tests;
 
-use crate::archive_analysis::capped_text;
 use crate::package_payload::{PayloadReport, PayloadScanner};
 use crate::package_scan::{
     self, AdvisoryDataInfo, ContainerKind, InputInfo, LoadedFile, LoadedPackage, Selector,
@@ -14,10 +14,9 @@ use crate::package_scan::{
 pub use advisories::CargoAdvisory;
 use anyhow::{ensure, Context, Result};
 pub use dependencies::{CargoDependency, LockedPackage};
-use regex::Regex;
 use semver::Version;
 use serde::Serialize;
-use std::{collections::HashSet, path::Path, sync::LazyLock};
+use std::{collections::HashSet, path::Path};
 use toml::Value;
 
 #[derive(Debug, Clone, Serialize)]
@@ -180,62 +179,6 @@ fn script(package: &Value, default_exists: bool) -> Option<String> {
 /// Most findings listed. The risk level is taken from all of them.
 const MAX_FINDINGS: usize = 500;
 
-struct Rule {
-    category: &'static str,
-    pattern: Regex,
-    label: &'static str,
-}
-
-static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    [
-        ("process-exec", r"\bCommand\s*::\s*new\s*\(", "Starts an external process"),
-        ("network", r"\b(?:reqwest|ureq|TcpStream|UdpSocket)\s*::", "Network client or socket"),
-        ("credential-access", r"\b(?:CARGO_REGISTRY_TOKEN|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|SSH_AUTH_SOCK)\b|\.cargo/credentials", "References a credential source"),
-        ("code-loading", r"\b(?:Library\s*::\s*new|dlopen|LoadLibrary[AW]?)\s*\(", "Loads a dynamic library"),
-        ("linker", r"cargo::?rustc-(?:link-arg|link-search|flags)", "Changes compiler or linker inputs"),
-    ].into_iter().map(|(category, pattern, label)| Rule {
-        category, pattern: Regex::new(pattern).expect("static Rust pattern"), label,
-    }).collect()
-});
-
-fn rust_findings(path: &str, bytes: &[u8], compile_time: bool, findings: &mut Vec<SourceFinding>) {
-    let text = String::from_utf8_lossy(bytes);
-    for rule in RULES.iter() {
-        // One location per rule and file. Skip leading line comments so a
-        // documentation example cannot hide a later call.
-        let mut comment_end = 0;
-        let Some(hit) = rule.pattern.find_iter(&text).find(|hit| {
-            if hit.start() < comment_end {
-                return false;
-            }
-            let line = text[..hit.start()].rsplit('\n').next().unwrap_or("");
-            if line.trim_start().starts_with("//") {
-                comment_end = text[hit.start()..]
-                    .find('\n')
-                    .map_or(text.len(), |n| n + hit.start());
-                return false;
-            }
-            true
-        }) else {
-            continue;
-        };
-        let severity = match (rule.category, compile_time) {
-            ("credential-access" | "network", true) => "High",
-            ("credential-access", _) | (_, true) => "Medium",
-            _ => "Low",
-        };
-        findings.push(SourceFinding {
-            rule: rule.label.into(),
-            category: rule.category.into(),
-            severity: severity.into(),
-            file: capped_text(path, package_scan::MAX_REPORTED_PATH),
-            line: text[..hit.start()].bytes().filter(|&b| b == b'\n').count() + 1,
-            evidence: hit.as_str().chars().take(160).collect(),
-            in_comment: false,
-        });
-    }
-}
-
 fn inspect_files(
     loaded: &LoadedPackage,
     main: &CrateManifest<'_>,
@@ -253,12 +196,11 @@ fn inspect_files(
         } else {
             scanner.scan(path, content);
         }
-        let build_script = main.build_path.as_deref() == Some(file.path.as_str());
         if main.is_rust(file) {
-            rust_findings(
+            rust_source::findings(
                 path,
                 &content[..content.len().min(package_scan::MAX_FILE_BYTES)],
-                build_script || main.proc_macro,
+                main.build_files.contains(&file.path) || main.proc_macro,
                 findings,
             );
         }
@@ -272,6 +214,8 @@ struct CrateManifest<'a> {
     version: String,
     build_script: Option<String>,
     build_path: Option<String>,
+    /// The build script and the modules compiled into it.
+    build_files: HashSet<String>,
     library: Result<Option<String>, &'static str>,
     default_exists: bool,
     proc_macro: bool,
@@ -315,6 +259,7 @@ impl<'a> CrateManifest<'a> {
             name: name.into(),
             version: version.into(),
             build_script,
+            build_files: rust_source::build_files(loaded, build_path.as_deref()),
             build_path,
             library: library_target(&value, root, loaded),
             default_exists,
@@ -327,7 +272,7 @@ impl<'a> CrateManifest<'a> {
     fn is_rust(&self, file: &LoadedFile) -> bool {
         let path = Some(file.path.as_str());
         let library = self.library.as_ref().ok().and_then(Option::as_deref);
-        path == self.build_path.as_deref() || path == library || file.path.ends_with(".rs")
+        path == library || self.build_files.contains(&file.path) || file.path.ends_with(".rs")
     }
 
     /// Replace the loader's counts of what it selected by what was analyzed.
@@ -446,8 +391,11 @@ fn risk_level(
     complete: bool,
 ) -> &'static str {
     let mut risk = findings
-        .first()
-        .map_or(1, |f| package_scan::severity_rank(&f.severity));
+        .iter()
+        .filter(|finding| !finding.in_comment)
+        .map(|finding| package_scan::severity_rank(&finding.severity))
+        .max()
+        .unwrap_or(1);
     if !complete
         || !inventory.matches.is_empty()
         || inventory

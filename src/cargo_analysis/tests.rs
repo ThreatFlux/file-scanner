@@ -341,3 +341,71 @@ fn skipped_content_is_not_counted_as_scanned() -> Result<()> {
     assert!(!report.complete);
     Ok(())
 }
+
+#[test]
+fn rust_comments_are_listed_without_raising_the_risk() -> Result<()> {
+    let build = "fn main() {} /* reqwest::get(url); */\nlet a = 1; // GITHUB_TOKEN\n";
+    let lock = "version=4\n[[package]]\nname='demo'\nversion='1.0.0'\n";
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("Cargo.lock", lock),
+        ("build.rs", build),
+    ])?;
+    assert_eq!(report.source_findings.len(), 2);
+    assert!(report.source_findings.iter().all(|f| f.in_comment));
+    assert_eq!(report.risk_level, "low");
+    // The text in a string is not a comment, and code behind one counts.
+    let build = "fn main() { let a = \"/*\"; reqwest::get(url); } // reqwest::get(url)\n";
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("Cargo.lock", lock),
+        ("build.rs", build),
+    ])?;
+    assert!(!report.source_findings[0].in_comment);
+    assert_eq!(report.risk_level, "high");
+    Ok(())
+}
+
+#[test]
+fn modules_of_the_build_script_have_its_severity() -> Result<()> {
+    const CALL: &str = "pub fn run() { reqwest::get(url); }";
+    for (build, helper) in [
+        ("mod helper; fn main() { helper::run(); }", "helper.rs"),
+        ("mod helper; fn main() { helper::run(); }", "helper/mod.rs"),
+        ("#[path = \"build/x.rs\"] mod helper;", "build/x.rs"),
+        ("include!(\"build/gen.in\");", "build/gen.in"),
+    ] {
+        let report = analyze(&[("Cargo.toml", MAIN), ("build.rs", build), (helper, CALL)])?;
+        assert_eq!(report.source_findings[0].severity, "High", "{helper}");
+        assert_eq!(report.risk_level, "high", "{helper}");
+    }
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("build.rs", "mod helper;"),
+        ("helper.rs", "mod inner;"),
+        ("helper/inner.rs", CALL),
+        ("src/net.rs", CALL),
+    ])?;
+    let severity = |file: &str| {
+        report
+            .source_findings
+            .iter()
+            .find(|f| f.file.ends_with(file))
+            .map(|f| f.severity.as_str())
+    };
+    assert_eq!(severity("helper/inner.rs"), Some("High"));
+    assert_eq!(severity("src/net.rs"), Some("Low"));
+    Ok(())
+}
+
+#[test]
+fn a_build_script_with_too_many_modules_covers_every_rust_file() -> Result<()> {
+    let build: String = (0..3000).map(|n| format!("mod m{n};\n")).collect();
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("build.rs", &build),
+        ("src/net.rs", "fn run() { reqwest::get(url); }"),
+    ])?;
+    assert_eq!(report.source_findings[0].severity, "High");
+    Ok(())
+}
