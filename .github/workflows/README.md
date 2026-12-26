@@ -22,6 +22,10 @@ finding.
 - `validate.yml` (workflow changes): yamllint, actionlint and zizmor.
 - `auto-release.yml` (successful CI and Security Audit on `main`, manual): opens
   a release PR or publishes an approved release after it lands on `main`.
+- `crate-chain.yml` (every three hours, manual): opens a pull request that moves
+  to new versions of the ThreatFlux crates this repository uses, once they are
+  live on crates.io and none of those repositories is part-way through a release.
+  Dependabot handles every other dependency on Fridays.
 - `release.yml` (`v*.*.*` tags, manual): builds the release binaries and the SBOM,
   uploads them to the GitHub Release, and handles crates.io.
 

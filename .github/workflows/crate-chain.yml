@@ -1,0 +1,36 @@
+name: Crate Chain
+
+# Moves to new versions of the ThreatFlux crates this repository uses, once
+# they are live on crates.io. Dependabot handles every other dependency.
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      max_wait_hours:
+        description: Hours an unfinished upstream release may hold back live versions (0 for an urgent fix)
+        required: false
+        default: 72
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: crate-chain
+  cancel-in-progress: false
+
+jobs:
+  chain:
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-crate-chain.yml@b05fb9dc0d2aa67ef3bb4c8af5302f40a9f2847f # v0.8.0
+    with:
+      upstreams: |
+        threatflux-string-analysis: threatflux-string-analysis
+        threatflux-binary-analysis: threatflux-binary-analysis
+        threatflux-threat-detection: threatflux-threat-detection
+      max-wait-hours: ${{ github.event_name != 'workflow_dispatch' && 72 || inputs.max_wait_hours }}
+      github-app-id: ${{ vars.TF_AUTOMATION_APP_ID }}
+    secrets:
+      github-app-private-key: ${{ secrets.TF_AUTOMATION_APP_PRIVATE_KEY }}
