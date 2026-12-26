@@ -3,7 +3,8 @@ multi-ecosystem-groups:
   nightly-dependencies:
     schedule:
       interval: "cron"
-      cronjob: "0 6 * * *"
+      # Fridays, after the crates this repository uses update and release from Monday.
+      cronjob: "0 6 * * 5"
       timezone: "UTC"
     commit-message:
       prefix: "deps"
@@ -12,8 +13,19 @@ multi-ecosystem-groups:
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
+    # Dependabot reads the workspace root a second time under this name and then fails
+    # with "No Cargo.toml!" (dependabot/dependabot-core#17352). Remove once that is fixed.
+    exclude-paths: ["../Cargo.toml"]
     patterns: ["*"]
     multi-ecosystem-group: "nightly-dependencies"
+    # crate-chain.yml moves these once their releases settle. Security updates still open here.
+    ignore:
+      - dependency-name: "threatflux-string-analysis"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "threatflux-binary-analysis"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "threatflux-threat-detection"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     labels:
       - "dependencies"
       - "rust"

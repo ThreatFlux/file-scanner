@@ -22,6 +22,11 @@ finding.
 - `validate.yml` (workflow changes): yamllint, actionlint and zizmor.
 - `auto-release.yml` (successful CI and Security Audit on `main`, manual): opens
   a release PR or publishes an approved release after it lands on `main`.
+- `crate-chain.yml` (every three hours, manual): opens a pull request that moves
+  to new versions of the ThreatFlux crates this repository uses, once they are
+  live on crates.io and none of those repositories is part-way through a release.
+  It waits at most 72 hours for an unfinished release; a manual run can change that.
+  Dependabot handles every other dependency on Fridays.
 - `release.yml` (`v*.*.*` tags, manual): builds the release binaries and the SBOM,
   uploads them to the GitHub Release, and handles crates.io.
 
@@ -168,10 +173,10 @@ docker run --rm -v /path/to/files:/data:ro ghcr.io/threatflux/file-scanner /data
 
 ## Maintenance
 
-At 06:00 UTC every day, Dependabot checks Cargo, GitHub Actions and the
-Dockerfile for routine
-version updates in one `nightly-dependencies` pull request. Dependabot security
-updates follow the repository's security settings. When updating an action by
+At 06:00 UTC on Fridays, Dependabot checks Cargo, GitHub Actions and the
+Dockerfile for routine version updates in one `nightly-dependencies` pull
+request. `crate-chain.yml` moves the ThreatFlux crates instead. Dependabot
+security updates follow the repository's security settings. When updating an action by
 hand, pin the commit SHA that its release tag resolves to and keep the tag in
 the trailing comment. Refresh the Wolfi runtime digest with:
 
