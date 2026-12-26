@@ -413,6 +413,9 @@ fn parse_native_image(buffer: &[u8]) -> Result<BinaryInfo> {
     if let Some(why) = guard.as_ref().and_then(|g| g.reject.as_ref()) {
         anyhow::bail!("The Mach-O file was not analyzed: {why}");
     }
+    if let Err(why) = check_string_tables(buffer) {
+        anyhow::bail!("The binary was not analyzed: {why}");
+    }
     // A PE whose import thunks all name one long string makes goblin read it
     // once per thunk.
     if let Err(why) = check_pe_imports(buffer) {
@@ -489,7 +492,10 @@ pub fn needed_libraries(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let data = select_fat_slice(&buffer, None).map_or(&buffer[..], |s| s.data);
-    if check_mach_load_commands(data).is_err() || check_pe_imports(data).is_err() {
+    if check_mach_load_commands(data).is_err()
+        || check_string_tables(data).is_err()
+        || check_pe_imports(data).is_err()
+    {
         return Vec::new();
     }
     let mut notes = Vec::new();
@@ -1065,6 +1071,108 @@ fn le_u64(buf: &[u8], at: usize) -> Option<u64> {
 /// thunks. Returns `Ok` for anything that is not a PE (or whose tables are
 /// not readable: goblin fails fast on those). Every caller that hands a PE to
 /// goblin should ask first.
+/// Most strings in the string tables goblin indexes for one binary. It keeps 24
+/// bytes per string, and several tables can cover the same bytes of the file.
+const MAX_TABLE_STRINGS: usize = 1 << 22;
+
+/// Count the strings goblin would index, before it does. An unreadable table
+/// is left for goblin to report.
+fn check_string_tables(buf: &[u8]) -> Result<(), String> {
+    let ranges = if buf.starts_with(b"\x7fELF") {
+        elf_string_tables(buf).unwrap_or_default()
+    } else if buf.starts_with(b"MZ") {
+        coff_string_table(buf).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut strings = 0usize;
+    for range in ranges {
+        let table = buf.get(range).unwrap_or_default();
+        strings += table.iter().filter(|&&b| b == 0).count();
+        if strings > MAX_TABLE_STRINGS {
+            return Err(format!(
+                "its string tables hold more than {MAX_TABLE_STRINGS} strings"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The section-name, symbol-name and dynamic string tables, as goblin picks them.
+fn elf_string_tables(buf: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    use goblin::container::{Container, Ctx};
+    use goblin::elf::{
+        dynamic::Dynamic, header, section_header, Elf, ProgramHeader, SectionHeader,
+    };
+    let head = Elf::parse_header(buf).ok()?;
+    let container = if head.e_ident[header::EI_CLASS] == header::ELFCLASS64 {
+        Container::Big
+    } else {
+        Container::Little
+    };
+    let ctx = Ctx::new(container, head.endianness().ok()?);
+    let range = |start: u64, size: u64| -> Option<std::ops::Range<usize>> {
+        let start = usize::try_from(start).ok()?;
+        Some(start..start.checked_add(usize::try_from(size).ok()?)?)
+    };
+    let sections = SectionHeader::parse(
+        buf,
+        usize::try_from(head.e_shoff).ok()?,
+        usize::from(head.e_shnum),
+        ctx,
+    )
+    .unwrap_or_default();
+    let mut tables = Vec::new();
+    let mut section_table = |index: usize| {
+        let index = if index == section_header::SHN_XINDEX as usize {
+            sections.first().map_or(0, |s| s.sh_link as usize)
+        } else {
+            index
+        };
+        if let Some(found) = sections
+            .get(index)
+            .and_then(|s| range(s.sh_offset, s.sh_size))
+        {
+            tables.push(found);
+        }
+    };
+    section_table(usize::from(head.e_shstrndx));
+    if let Some(symbols) = sections
+        .iter()
+        .rfind(|s| s.sh_type == section_header::SHT_SYMTAB)
+    {
+        section_table(symbols.sh_link as usize);
+    }
+    let segments = ProgramHeader::parse(
+        buf,
+        usize::try_from(head.e_phoff).ok()?,
+        usize::from(head.e_phnum),
+        ctx,
+    )
+    .unwrap_or_default();
+    if let Ok(Some(dynamic)) = Dynamic::parse(buf, &segments, ctx) {
+        tables.extend(range(dynamic.info.strtab as u64, dynamic.info.strsz as u64));
+    }
+    Some(tables)
+}
+
+/// The COFF string table behind the symbol table of a PE file.
+fn coff_string_table(buf: &[u8]) -> Option<std::ops::Range<usize>> {
+    let u32_at = |at: usize| -> Option<usize> {
+        let bytes = buf.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let coff = u32_at(0x3c)?.checked_add(4)?;
+    let symbols = u32_at(coff.checked_add(8)?)?;
+    let count = u32_at(coff.checked_add(12)?)?;
+    if symbols == 0 {
+        return None;
+    }
+    let start = symbols.checked_add(count.checked_mul(18)?)?;
+    let end = start.checked_add(u32_at(start)?)?;
+    Some(start..end.min(buf.len()))
+}
+
 pub(crate) fn check_pe_imports(buf: &[u8]) -> Result<(), String> {
     pe_import_cost(buf).map_or(Ok(()), Err)
 }
@@ -2091,5 +2199,61 @@ mod tests {
             let _result = parse_binary(&file_path);
             // Would check compiler detection if we had a valid PE
         }
+    }
+
+    /// An ELF whose section names, symbol names and dynamic strings all use
+    /// one block of zero bytes.
+    fn elf_with_shared_strings(size: usize) -> Vec<u8> {
+        let words =
+            |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut elf = vec![0u8; 4096 + size];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 3;
+        elf[18] = 62;
+        elf[20] = 1;
+        elf[32..48].copy_from_slice(&words(&[64, 512]));
+        for (at, value) in [(52, 64u16), (54, 56), (56, 2), (58, 64), (60, 4), (62, 1)] {
+            elf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let total = elf.len() as u64;
+        for (at, kind, rest) in [
+            (64, 1u32, [0, 0, 0, total, total, 4096]),
+            (120, 2, [1024, 1024, 1024, 64, 64, 8]),
+        ] {
+            elf[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            elf[at + 4] = 4;
+            elf[at + 8..at + 56].copy_from_slice(&words(&rest));
+        }
+        for (index, kind, link) in [(1usize, 3u32, 0u32), (2, 2, 3), (3, 3, 0)] {
+            let at = 512 + index * 64;
+            elf[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+            if kind == 3 {
+                elf[at + 24..at + 40].copy_from_slice(&words(&[4096, size as u64]));
+            }
+            elf[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
+        }
+        elf[1024..1088].copy_from_slice(&words(&[5, 4096, 10, size as u64, 6, 0, 0, 0]));
+        elf
+    }
+
+    #[test]
+    fn string_tables_are_limited_before_they_are_indexed() {
+        let small = elf_with_shared_strings(4096);
+        assert_eq!(elf_string_tables(&small).unwrap().len(), 3);
+        assert!(check_string_tables(&small).is_ok());
+        // Each table is under the limit. Together they are over it.
+        let large = elf_with_shared_strings(MAX_TABLE_STRINGS / 2);
+        assert!(check_string_tables(&large).is_err());
+
+        let mut pe = vec![0u8; 128 + MAX_TABLE_STRINGS + 8];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c] = 64;
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[76..80].copy_from_slice(&128u32.to_le_bytes());
+        let size = u32::try_from(MAX_TABLE_STRINGS + 8).unwrap();
+        pe[128..132].copy_from_slice(&size.to_le_bytes());
+        assert!(check_string_tables(&pe).is_err());
+        pe[128..132].copy_from_slice(&64u32.to_le_bytes());
+        assert!(check_string_tables(&pe).is_ok());
     }
 }
