@@ -979,8 +979,13 @@ pub struct TaintReport {
 /// `MAX_TAINT_INPUT_BYTES`; longer files are cut and `notes` says so. The result
 /// is heuristic: line patterns, no real data-flow.
 pub fn taint_report_for_path(path: &Path) -> Result<TaintReport> {
+    taint_report_for_input(path, path)
+}
+
+/// Analyze the captured bytes while labeling locations with the source path.
+pub(crate) fn taint_report_for_input(input: &Path, path: &Path) -> Result<TaintReport> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(input)?;
     let mut bytes = Vec::new();
     file.take(MAX_TAINT_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;

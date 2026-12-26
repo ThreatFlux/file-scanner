@@ -275,9 +275,9 @@ kubectl create secret generic file-scanner --from-literal=token="$(openssl rand 
 To read the token back for a client, run
 `kubectl get secret file-scanner -o jsonpath='{.data.token}' | base64 -d`.
 
-The image is `:latest`, which follows the newest accepted build of the main branch, not a release. Release 0.3.13
-and older images do not have `--allow-root`, `--host`, `--allowed-host` or token support, so this manifest needs
-a newer image, such as one of release 0.4.0 or later, or one you build yourself.
+The example uses `:latest`. Choose an image whose `mcp-http --help` lists `--require-empty-snapshot-dir`,
+or build this revision. Give each scanner a dedicated snapshot volume. The example allows 4 GiB of
+live copies on a 5 GiB volume. Size the volume and node storage for your workload and filesystem overhead.
 
 ```yaml
 apiVersion: apps/v1
@@ -306,7 +306,12 @@ spec:
             - --allowed-host=file-scanner
             - --allowed-host=file-scanner.default.svc
             - --cache-dir=/tmp/file-scanner-cache
+            - --require-empty-snapshot-dir
           env:
+            - name: FILE_SCANNER_SNAPSHOT_DIR
+              value: /snapshots
+            - name: FILE_SCANNER_SNAPSHOT_MAX_BYTES
+              value: "4294967296"
             - name: FILE_SCANNER_AUTH_TOKEN
               valueFrom:
                 secretKeyRef: { name: file-scanner, key: token }
@@ -329,12 +334,21 @@ spec:
           volumeMounts:
             - { name: samples, mountPath: /data, readOnly: true }
             - { name: tmp, mountPath: /tmp }
+            - { name: snapshots, mountPath: /snapshots }
       volumes:
         - name: samples
           persistentVolumeClaim: { claimName: samples }
         - name: tmp
           emptyDir: {}
+        - name: snapshots
+          emptyDir: { sizeLimit: 5Gi }
 ```
+
+An `emptyDir` survives a container restart in the same Pod. After an interrupted scan the startup
+check refuses a nonempty snapshot directory before opening the HTTP listener. It leaves existing files
+untouched. Treat them as sensitive and replace the affected Pod to obtain fresh scratch space. Restarting
+the container alone can leave it in a restart loop. The check also writes and removes a probe file.
+Monitor available space while the server runs. The health endpoint does not measure storage capacity.
 
 `/health` is behind the Host allow-list too. A kubelet probe sends the pod IP as `Host`, which is not on
 the list and gets `403`, so the probes above set `Host: localhost`, which is always allowed. Without that

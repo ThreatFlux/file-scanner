@@ -13,6 +13,11 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Added
 
+- MCP file profiles (`quick`, `triage`, `deep`, `forensic`), ranked string highlights, rule evidence with
+  offsets and embedded Go build metadata. See [the MCP guide](docs/MCP.md#analysis-profiles).
+- The Codex installer in `scripts/install-mcp.py` verifies a native stdio server. Operators can grant a
+  single file with `--allow-file` and load reference hashes with `--release-catalog` for offline matching.
+
 - First isolated analysis (#316): the MCP subcommands take `--isolation none|bwrap` (`FILE_SCANNER_ISOLATION`).
   `none`, the default, changes nothing. `bwrap` (Linux, requires `--allow-root`) runs only the `metadata` section
   of `analyze_file`: the file is opened once with `openat2` beneath a root opened at start-up and handed as that
@@ -144,6 +149,13 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Changed
 
+- `search_strings` and `query_analysis` accept shared filter and regex forms. The default raw string list
+  stays in file order. Rust callers constructing `BinaryInfo`, `StringScan`, `RuleEvidence`,
+  `QueryAnalysisRequest` or `StateConfig` with exhaustive struct literals need to supply the new fields.
+- MCP file analysis uses a private temporary copy per input to bind cached results to the reported
+  SHA-256. Provision temporary space for concurrent scans. Evidence queries check the original digest,
+  and older section cache entries are recomputed on first use.
+
 - Public Rust timestamp fields now use `jiff::Timestamp`. Existing serialized
   UTC timestamps remain RFC 3339 strings.
 - HTTP security defaults. The server binds `127.0.0.1` instead of all interfaces. The `Host` header must be a
@@ -201,9 +213,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 - Errors. Failed tool calls are tool errors with the cause in the text (a YARA compile error carries the compiler's
   message, line and column); an unknown tool is JSON-RPC `-32602`. A panic in one analyzer fails only that section;
   the release profile no longer uses `panic = "abort"`.
-- `mcp-stdio` writes only JSON-RPC to stdout, exits 0 when stdin closes (after up to 5 seconds for calls that are
-  still running; a call that is not done by then gets no answer and one line on stderr), and expects one JSON object
-  per line.
+- `mcp-stdio` writes only JSON-RPC to stdout and expects one JSON object per line. Closing stdin allows five
+  seconds for outstanding replies. A call still running then gets no answer and a warning goes to stderr.
+  Before exiting with status 0 the server allows up to two more seconds to remove its private snapshots.
   Requests before `initialize` need the 2026-07-28 request metadata (`ping` is answered on a connection that has not
   used it). Over HTTP, a 2026-07-28 request also needs the `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
   `Mcp-Name` headers. JSON-RPC batches are not accepted.
@@ -268,6 +280,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
   deployment and evidence limits.
 
 ### Fixed
+
+- The entropy check accepts up to 64 KiB of zero padding after a structurally valid Mach-O signature.
+  Nonzero or oversized trailing data still triggers measurement of the region.
 
 - Strings: UTF-16 extraction returns printable strings only and reports the right endianness; strings carry
   offsets, encodings and categories; counts are exact even when the list is bounded.

@@ -25,13 +25,14 @@ use crate::{
     hash::{calculate_all_hashes, Hashes},
     hexdump::{generate_hex_dump, HexDumpOptions},
     mcp_server::{
+        snapshot::Snapshot,
         state::{mark_section, SectionCache},
         tools_formats::{detect_file_kind, format_overview},
     },
     metadata::FileMetadata,
-    signature::{verify_signature, verify_signature_with},
-    strings::{scan_strings, StringScan},
-    taint_tracking::taint_report_for_path,
+    signature::verify_signature_at,
+    strings::{scan_strings, StringScan, STRING_SCAN_REVISION},
+    taint_tracking::taint_report_for_input,
     threat_detection::{analyze_threats, analyze_threats_enhanced},
     vulnerability_detection::analyze_vulnerabilities_with_arch,
 };
@@ -204,23 +205,32 @@ pub(super) fn with_arch(mut arguments: Value, arch: Option<&str>) -> Value {
     arguments
 }
 
-/// One section to produce and the key it is cached under.
+/// One section to produce and the part of its key known before reading the snapshot.
 #[derive(Debug, Clone)]
 pub(super) struct Planned {
     pub name: &'static str,
     pub key: String,
-    /// False when the answer depends on something the key cannot capture (the
-    /// detached signature files next to this path, the user's keyring): the
-    /// section is then computed on every call and neither read from nor
-    /// written to the cache.
-    pub cacheable: bool,
+}
+
+impl Planned {
+    /// A UTF-8 alias used for follow-up calls can have a different extension
+    /// from the native filename seen by the parser. Both the binary report
+    /// and its derived YARA indicators must use the parser's actual input.
+    fn storage_key(&self, input: &Path) -> std::borrow::Cow<'_, str> {
+        match self.name {
+            "binary_info" | "yara_indicators" => {
+                format!("{}:name={}", self.key, name_class(input)).into()
+            }
+            _ => self.key.as_str().into(),
+        }
+    }
 }
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
-const THREATS_REVISION: u32 = 3;
+const THREATS_REVISION: u32 = 4;
 
-/// The cache key of `name` under `options`. The metadata key holds the path
+/// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.
 pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: u128) -> Planned {
     let arch = options
@@ -229,30 +239,32 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         .map(|a| format!(":arch={a}"))
         .unwrap_or_default();
     let key = match name {
-        "metadata" => format!("metadata:{path}:{mtime_ns}"),
-        "strings" => format!("strings:min={}", options.min),
+        "metadata" => format!("metadata:r2:{path}:{mtime_ns}"),
+        "strings" => format!("strings:r{STRING_SCAN_REVISION}:min={}", options.min),
+        "entropy" => "entropy:r3".to_string(),
         "hex_dump" => format!(
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
         ),
-        "dependencies" | "behavioral" => format!("{name}:min={}{arch}", options.min),
-        // Reads the imports and sections of `binary_info`, so it depends on the
-        // name's class too.
+        "dependencies" | "behavioral" => {
+            format!(
+                "{name}:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+                options.min
+            )
+        }
+        // Retire indicators that retained credentials. Future classifier
+        // revisions also invalidate indicators derived from the scan.
         "yara_indicators" => format!(
-            "yara_indicators:min={}{arch}:name={}",
-            options.min,
-            name_class(path)
+            "yara_indicators:r3:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+            options.min
         ),
+        "binary_info" => format!("binary_info:r4{arch}"),
         // Bump THREATS_REVISION whenever the built-in rules or the weak-evidence
         // logic change, so ratings stored by an earlier build are not served.
         "threats" => format!("threats:basic:r{THREATS_REVISION}"),
         "enhanced_threats" => format!("threats:enhanced:r{THREATS_REVISION}"),
-        // Revision 2: answers stored under the bare name by an earlier build did
-        // not know about detached signature files.
-        "signatures" => "signatures:r2".to_string(),
-        // The parser routes a file by the class of its name (a Java archive
-        // or class name is read as one, whatever the bytes are).
-        "binary_info" => format!("binary_info{arch}:name={}", name_class(path)),
+        // Retire failures caused by verifying a snapshot outside its app bundle.
+        "signatures" => "signatures:r4".to_string(),
         // Everything built from the symbol table or the parsed binary.
         "symbols" | "control_flow" | "vulnerabilities" | "code_quality" | "disassembly"
         | "call_graph" => format!("{name}{arch}"),
@@ -261,14 +273,11 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
         "taint" => format!("taint:{path}"),
         other => other.to_string(),
     };
-    // A detached signature next to this path is read by the check but is not
-    // part of the file's SHA-256, so the shared answer is only valid when there
-    // is none.
-    let cacheable = name != "signatures" || !has_detached_signature(Path::new(path));
     Planned {
         name,
-        key,
-        cacheable,
+        // Entries from before snapshots could describe a different version
+        // of the public path, even if their digest key matches.
+        key: format!("{key}:snapshot1"),
     }
 }
 
@@ -277,8 +286,8 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
 /// `.class` as a Java class file, any other name by its content alone. Two
 /// names of one class never differ in the answer; a cached answer is shared
 /// only inside a class.
-fn name_class(path: &str) -> &'static str {
-    let extension = Path::new(path)
+pub(super) fn name_class(path: &Path) -> &'static str {
+    let extension = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -290,16 +299,9 @@ fn name_class(path: &str) -> &'static str {
     }
 }
 
-/// Whether a detached signature file (`<file>.sig`, `<file>.asc`) exists for
-/// `path`. An entry that cannot be inspected counts as present.
-fn has_detached_signature(path: &Path) -> bool {
-    crate::signature::detached_signature_candidates(path)
-        .iter()
-        .any(|candidate| match std::fs::symlink_metadata(candidate) {
-            Ok(_) => true,
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        })
-}
+// Resolve the candidates once. Cache admission and the verifier must use
+// exactly the same decisions, including refusals under an exact-file grant.
+type SideFiles = std::collections::BTreeMap<std::path::PathBuf, crate::signature::SideFile>;
 
 /// Why a section produced nothing.
 #[derive(Debug, Clone)]
@@ -340,6 +342,7 @@ fn error(e: impl std::fmt::Display) -> Failure {
 /// What several sections of one file share while they are computed, so the
 /// symbol table or the string scan is built once per call.
 pub(super) struct Ctx<'a> {
+    input: &'a Snapshot,
     path: &'a Path,
     runtime: &'a tokio::runtime::Handle,
     options: Options,
@@ -351,24 +354,19 @@ pub(super) struct Ctx<'a> {
     entropy: Option<Result<Arc<EntropyAnalysis>, String>>,
     binary_info: Option<Result<Arc<BinaryInfo>, String>>,
     hashes: Option<Arc<Hashes>>,
-    /// The roots policy of the call this context was built in (none: the
-    /// command line or a test), for paths derived from `path`.
-    policy: Option<crate::mcp_server::paths::PathPolicy>,
+    policy: crate::mcp_server::paths::PathPolicy,
 }
 
 impl<'a> Ctx<'a> {
-    /// `policy` is the roots policy of the server call this context serves, or
-    /// `None` on purpose where there is no server (the command line, a test):
-    /// a detached signature link is then followed as the command-line scanner
-    /// does. A server path passes `Some(state.path_policy())`.
     pub(super) fn new(
-        path: &'a Path,
+        input: &'a Snapshot,
         runtime: &'a tokio::runtime::Handle,
         options: Options,
-        policy: Option<crate::mcp_server::paths::PathPolicy>,
+        policy: crate::mcp_server::paths::PathPolicy,
     ) -> Self {
         Self {
-            path,
+            input,
+            path: &input.data,
             runtime,
             options,
             scan: None,
@@ -477,111 +475,123 @@ impl<'a> Ctx<'a> {
         Ok(hashes)
     }
 
-    /// The signatures section: a detached signature file beside the path is
-    /// read only when the roots policy of the call allows where it resolves.
-    fn verify_signature(&self) -> anyhow::Result<crate::signature::SignatureInfo> {
-        match &self.policy {
-            Some(policy) => {
-                verify_signature_with(self.path, &|candidate| policy.side_file(candidate))
-            }
-            None => verify_signature(self.path),
+    fn side_files(&self, name: &str) -> SideFiles {
+        if name != "signatures" {
+            return SideFiles::new();
         }
+        crate::signature::detached_signature_candidates(&self.input.source)
+            .into_iter()
+            .filter_map(|candidate| {
+                let decision = self.policy.side_file(&candidate);
+                (decision != crate::signature::SideFile::Absent).then_some((candidate, decision))
+            })
+            .collect()
     }
 
-    /// Compute section `name` in full.
-    pub(super) fn compute(&mut self, name: &str) -> Result<Value, Failure> {
-        mark_section(match name {
-            "metadata" => "metadata",
-            "hashes" => "hashes",
-            "strings" => "strings",
-            "hex_dump" => "hex_dump",
-            "binary_info" => "binary_info",
-            "signatures" => "signatures",
-            "symbols" => "symbols",
-            "control_flow" => "control_flow",
-            "vulnerabilities" => "vulnerabilities",
-            "code_quality" => "code_quality",
-            "dependencies" => "dependencies",
-            "entropy" => "entropy",
-            "disassembly" => "disassembly",
-            "call_graph" => "call_graph",
-            "threats" => "threats",
-            "enhanced_threats" => "enhanced_threats",
-            "behavioral" => "behavioral",
-            "taint" => "taint",
-            _ => "yara_indicators",
-        });
-        let path = self.path;
+    fn verify_signature(
+        &self,
+        side_files: &SideFiles,
+    ) -> anyhow::Result<crate::signature::SignatureInfo> {
+        verify_signature_at(self.path, &self.input.source, &|candidate| {
+            side_files
+                .get(candidate)
+                .cloned()
+                .unwrap_or(crate::signature::SideFile::Absent)
+        })
+    }
+
+    /// Dispatch the names validated by the section planner.
+    fn compute(&mut self, name: &'static str, side_files: &SideFiles) -> Result<Value, Failure> {
+        mark_section(name);
         match name {
-            "metadata" => {
-                let mut metadata = FileMetadata::new(path).map_err(error)?;
-                metadata.extract_basic_info().map_err(error)?;
-                self.runtime
-                    .block_on(metadata.calculate_hashes())
-                    .map_err(error)?;
-                to_value(&metadata)
-            }
+            "metadata" => self.metadata(),
             "hashes" => to_value(&*self.hashes()?),
             "strings" => to_value(&*self.scan()?),
             "hex_dump" => self.hex_dump(),
-            "binary_info" => {
-                let info = self.binary_info().map_err(classify_binary)?;
-                to_value(&*info)
+            "binary_info" => to_value(&*self.binary_info().map_err(classify_binary)?),
+            "signatures" => self.signature_report(side_files),
+            "entropy" => to_value(&*self.entropy().map_err(classify)?),
+            "threats" | "enhanced_threats" | "behavioral" | "yara_indicators" => {
+                self.threat_report(name)
             }
-            "signatures" => match self.verify_signature() {
-                Ok(info) => {
-                    let mut value = to_value(&info)?;
-                    value["status"] = "success".into();
-                    Ok(value)
-                }
-                Err(e) => Err(classify(format!("{e:#}"))),
-            },
+            _ => self.code_report(name),
+        }
+    }
+
+    fn metadata(&self) -> Result<Value, Failure> {
+        let mut metadata = FileMetadata::new(self.path).map_err(error)?;
+        // Never populate timestamps or permissions from the temporary copy.
+        metadata.detect_mime_type().map_err(error)?;
+        self.runtime
+            .block_on(metadata.calculate_hashes())
+            .map_err(error)?;
+        metadata.apply_stat(&self.input.stat);
+        metadata.file_path = self.input.display.clone().into();
+        to_value(&metadata)
+    }
+
+    fn signature_report(&self, side_files: &SideFiles) -> Result<Value, Failure> {
+        let info = self
+            .verify_signature(side_files)
+            .map_err(|e| classify(format!("{e:#}")))?;
+        let mut value = to_value(&info)?;
+        value["status"] = "success".into();
+        Ok(value)
+    }
+
+    fn code_report(&mut self, name: &str) -> Result<Value, Failure> {
+        match name {
             "symbols" => to_value(&*self.symbols().map_err(classify)?),
             "control_flow" => {
                 let flow = self.control_flow().map_err(classify)?;
                 bounded_control_flow(&flow)
             }
-            "vulnerabilities" => {
-                let symbols = self.symbols().map_err(classify)?;
-                let flow = self.control_flow().map_err(classify)?;
-                let value = to_value(
-                    &analyze_vulnerabilities_with_arch(
-                        path,
-                        self.options.arch.as_deref(),
-                        &symbols,
-                        &flow,
-                    )
-                    .map_err(error)?,
-                )?;
-                Ok(with_notes(value, partial_flow_notes(&flow)))
-            }
-            "code_quality" => {
-                let symbols = self.symbols().map_err(classify)?;
-                let flow = self.control_flow().map_err(classify)?;
-                let value = to_value(&analyze_code_quality(path, &symbols, &flow).map_err(error)?)?;
-                Ok(with_notes(value, partial_flow_notes(&flow)))
-            }
+            "vulnerabilities" | "code_quality" => self.flow_report(name),
             "dependencies" => {
                 let symbols = self.symbols().map_err(classify)?;
                 let strings = self.scan()?.to_extracted();
-                to_value(&analyze_dependencies(path, &symbols, Some(&strings)).map_err(error)?)
+                to_value(&analyze_dependencies(self.path, &symbols, Some(&strings)).map_err(error)?)
             }
-            "entropy" => to_value(&*self.entropy().map_err(classify)?),
             "disassembly" => {
                 let result = self.disassembly().map_err(classify)?;
                 bounded_disassembly(&result, self.coverage.as_ref())
             }
             "call_graph" => self.call_graph(),
-            "taint" => match taint_report_for_path(path) {
-                Ok(report) => to_value(&report),
-                // Source text only; the analyzer's own reason is the note.
-                Err(e) => Err(Failure::NotApplicable(format!("{e:#}"))),
-            },
-            "threats" => to_value(&analyze_threats(path).map_err(error)?),
+            "taint" => {
+                let report = taint_report_for_input(self.path, Path::new(&self.input.display))
+                    .map_err(|e| Failure::NotApplicable(format!("{e:#}")))?;
+                to_value(&report)
+            }
+            _ => Err(Failure::Error(format!("Unknown analysis section {name}"))),
+        }
+    }
+
+    // Both analyses must carry forward limitations of the same flow graph.
+    fn flow_report(&mut self, name: &str) -> Result<Value, Failure> {
+        let symbols = self.symbols().map_err(classify)?;
+        let flow = self.control_flow().map_err(classify)?;
+        let value = if name == "vulnerabilities" {
+            let report = analyze_vulnerabilities_with_arch(
+                self.path,
+                self.options.arch.as_deref(),
+                &symbols,
+                &flow,
+            )
+            .map_err(error)?;
+            to_value(&report)?
+        } else {
+            to_value(&analyze_code_quality(self.path, &symbols, &flow).map_err(error)?)?
+        };
+        Ok(with_notes(value, partial_flow_notes(&flow)))
+    }
+
+    fn threat_report(&mut self, name: &str) -> Result<Value, Failure> {
+        match name {
+            "threats" => to_value(&analyze_threats(self.path).map_err(error)?),
             "enhanced_threats" => {
                 let analysis = self
                     .runtime
-                    .block_on(analyze_threats_enhanced(path))
+                    .block_on(analyze_threats_enhanced(self.path))
                     .map_err(error)?;
                 to_value(&analysis)
             }
@@ -591,7 +601,7 @@ impl<'a> Ctx<'a> {
                 let disassembly = self.disassembly().ok();
                 let strings = self.scan()?.to_extracted();
                 let analysis = analyze_behavior(
-                    path,
+                    self.path,
                     Some(&strings),
                     symbols.as_deref(),
                     disassembly.as_deref(),
@@ -691,11 +701,11 @@ impl<'a> Ctx<'a> {
                 })
                 .unwrap_or_default()
         };
-        // The most telling categories first (URLs, secrets ...), each indicator
-        // once; a long string is represented by the text that made it
-        // categorized. A sorted set, so the same file always gives the same 20.
+        // Check the full run before shortening it to a literal. Sort and
+        // deduplicate so the same file always gives the same 20 indicators.
         let unique_strings: Vec<String> = scan
             .interesting()
+            .filter(|s| !crate::strings::contains_credentials(&s.value))
             .filter_map(|s| {
                 let text = super::llm::key_text(&s.value, 50)?;
                 Some((category_rank(s.category.as_deref().unwrap_or("")), text))
@@ -1131,6 +1141,9 @@ pub(super) struct Engine<'a> {
     cache: &'a SectionCache,
     sha: &'a str,
     ctx: Ctx<'a>,
+    /// Only results prepared for later use (the overview and slice check).
+    /// Replaying these is neither a shared cache hit nor another computation.
+    prepared: std::collections::HashMap<String, SectionResult>,
     /// Sections answered from the cache.
     pub cached: usize,
     /// Sections computed (and stored).
@@ -1145,17 +1158,13 @@ pub(super) struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    pub(super) fn new(
-        cache: &'a SectionCache,
-        sha: &'a str,
-        ctx: Ctx<'a>,
-        cache_enabled: bool,
-    ) -> Self {
+    pub(super) fn new(cache: &'a SectionCache, ctx: Ctx<'a>, cache_enabled: bool) -> Self {
         Self {
             cache_enabled,
             cache,
-            sha,
+            sha: &ctx.input.sha256,
             ctx,
+            prepared: std::collections::HashMap::new(),
             cached: 0,
             computed: 0,
             not_kept: Vec::new(),
@@ -1169,11 +1178,32 @@ impl<'a> Engine<'a> {
         self.ctx.disassembly()
     }
 
+    // Fail closed on disappearance or replacement, including when a cache
+    // hit would otherwise make the analysis appear to have succeeded.
+    fn verify_version(&self) -> Result<(), Failure> {
+        self.ctx.input.verify_source().map_err(Failure::Error)
+    }
+
+    /// Keep the same success or failure for subsequent consumers in this call.
+    /// In particular, do not repeat signature checks when caching is disabled.
+    fn prepare(&mut self, planned: &Planned) -> SectionResult {
+        let result = self.load(planned);
+        self.prepared.insert(planned.key.clone(), result.clone());
+        result
+    }
+
     /// The section: from the cache when this unchanged file has it, otherwise
     /// computed, stored and returned. A failure is not stored.
     pub(super) fn load(&mut self, planned: &Planned) -> SectionResult {
-        if planned.cacheable {
-            if let Some(hit) = self.cache.get(self.sha, &planned.key) {
+        self.verify_version()?;
+        // An engine is bound to one snapshot, so its native name is fixed.
+        if let Some(result) = self.prepared.get(&planned.key) {
+            return result.clone();
+        }
+        let key = planned.storage_key(self.ctx.path);
+        let side_files = self.ctx.side_files(planned.name);
+        if side_files.is_empty() {
+            if let Some(hit) = self.cache.get(self.sha, &key) {
                 self.cached += 1;
                 return Ok(hit);
             }
@@ -1182,12 +1212,13 @@ impl<'a> Engine<'a> {
         // not the whole call.
         let ctx = &mut self.ctx;
         let name = planned.name;
-        let value = contain(name, || ctx.compute(name))?;
+        let value = contain(name, || ctx.compute(name, &side_files))?;
+        self.verify_version()?;
         self.computed += 1;
-        if !planned.cacheable {
+        if !side_files.is_empty() {
             return Ok(Arc::new(value));
         }
-        let outcome = self.cache.put(self.sha, &planned.key, &value);
+        let outcome = self.cache.put(self.sha, &key, &value);
         if !outcome.kept {
             self.not_kept.push((planned.name, outcome.bytes));
         }
@@ -1285,7 +1316,7 @@ macro_rules! specs {
 /// section is small enough that `analyze_file` returns it whole.
 pub(super) fn lists(section: &str) -> &'static [ListSpec] {
     match section {
-        "strings" => specs!("strings" => "/strings"),
+        "strings" => specs!("strings" => "/strings", "highlights" => "/highlights"),
         "binary_info" => specs!(
             "sections" => "/sections", "imports" => "/imports", "exports" => "/exports"
         ),
@@ -1315,9 +1346,14 @@ pub(super) fn lists(section: &str) -> &'static [ListSpec] {
             "instructions" => "/instructions",
             "suspicious_patterns" => "/analysis/suspicious_patterns",
         ),
-        "threats" | "enhanced_threats" => {
-            specs!("matches" => "/matches", "indicators" => "/indicators")
-        }
+        "threats" => specs!(
+            "matches" => "/matches", "indicators" => "/indicators", "evidence" => "/evidence",
+        ),
+        "enhanced_threats" => specs!(
+            "matches" => "/matches", "indicators" => "/indicators", "evidence" => "/evidence",
+            "engine_matches" => "/enhanced_analysis/engine_matches",
+            "engine_evidence" => "/enhanced_analysis/engine_evidence",
+        ),
         "behavioral" => specs!(
             "findings" => "@behaviors",
             "anti_analysis" => "/anti_analysis",
@@ -1615,34 +1651,14 @@ pub(super) fn category_rank(category: &str) -> usize {
 
 /// The most telling categorized strings of a `strings` section, deduplicated.
 pub(super) fn top_strings(section: &Value, count: usize) -> Vec<Value> {
-    let Some(items) = section.get("strings").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut picked: Vec<(usize, &Value)> = items
-        .iter()
-        .filter_map(|s| {
-            let category = s.get("category")?.as_str()?;
-            Some((category_rank(category), s))
-        })
-        .collect();
-    picked.sort_by_key(|(rank, s)| (*rank, s.get("offset").and_then(Value::as_u64)));
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (_, s) in picked {
-        let value = s.get("value").and_then(Value::as_str).unwrap_or_default();
-        if !seen.insert(value) {
-            continue;
-        }
-        out.push(json!({
-            "category": s.get("category"),
-            "value": clip_around_span(value, crate::strings::category_span(value)),
-            "offset": s.get("offset"),
-        }));
-        if out.len() >= count {
-            break;
-        }
-    }
-    out
+    section
+        .get("highlights")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(count)
+        .cloned()
+        .collect()
 }
 
 /// The most telling category any string of a `strings` section has, if any.
@@ -2064,6 +2080,74 @@ fn scalar_fields(value: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
+/// Derive assessment inputs directly from the raw section. Forensic scans
+/// also run sections the initial overview skipped for large files.
+pub(super) fn add_headline(out: &mut Map<String, Value>, name: &str, section: &Value) {
+    match name {
+        "entropy" => {
+            out.insert("entropy".into(), entropy_headline(section));
+        }
+        "signatures" => {
+            out.insert(
+                "signature".into(),
+                scalar_fields(
+                    section,
+                    &[
+                        "is_signed",
+                        "signature_type",
+                        "signer",
+                        "verification_status",
+                    ],
+                ),
+            );
+        }
+        "binary_info" => {
+            if let Some(build) = section.get("build").filter(|v| v.is_object()) {
+                out.insert("identity".into(), build.clone());
+            }
+        }
+        "strings" => {
+            let top = top_strings(section, 8);
+            if !top.is_empty() {
+                out.insert("interesting_strings".into(), top.into());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn entropy_headline(entropy: &Value) -> Value {
+    let mut headline = Map::new();
+    headline.insert("overall".into(), entropy["overall_entropy"].clone());
+    if let Some(v) = entropy.pointer("/packed_indicators/likely_packed") {
+        headline.insert("likely_packed".into(), v.clone());
+    }
+    if let Some(v) = entropy.pointer("/encryption_indicators/likely_encrypted") {
+        headline.insert("likely_encrypted".into(), v.clone());
+    }
+    if let Some(v) = entropy.get("obfuscation_score") {
+        headline.insert("obfuscation_score".into(), v.clone());
+    }
+    if let Some(v) = entropy.get("sections").and_then(Value::as_array) {
+        headline.insert("sections".into(), v.len().into());
+    }
+    let explanations: Vec<_> = entropy["recommendations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| {
+            s.starts_with("The embedded code signature") || s.contains("whole stream inflates")
+        })
+        .take(3)
+        .map(clip_note)
+        .collect();
+    if !explanations.is_empty() {
+        headline.insert("explained_regions".into(), explanations.into());
+    }
+    Value::Object(headline)
+}
+
 /// The triage overview of one file.
 /// Above this size the overview skips the sections that read the whole file
 /// into memory (strings, symbols, entropy, binary_info, signatures) and says how to run
@@ -2092,7 +2176,7 @@ pub(super) fn overview(
     };
     let load = |engine: &mut Engine<'_>, name: &'static str| {
         let planned = plan(name, options, file_path, mtime_ns);
-        engine.load(&planned)
+        engine.prepare(&planned)
     };
 
     let heavy = size > OVERVIEW_WHOLE_FILE_LIMIT;
@@ -2244,6 +2328,7 @@ pub(super) fn overview(
                     format["analyzed_slice"] = slice_name(selected).into();
                 }
             }
+            add_headline(&mut out, "binary_info", &info);
             out.insert("format".into(), format);
         }
         Err(failure) => record("binary_info", &failure),
@@ -2256,18 +2341,7 @@ pub(super) fn overview(
     match signatures {
         Err(Failure::NotApplicable(m)) if m.is_empty() => {}
         Ok(signature) => {
-            out.insert(
-                "signature".into(),
-                scalar_fields(
-                    &signature,
-                    &[
-                        "is_signed",
-                        "signature_type",
-                        "signer",
-                        "verification_status",
-                    ],
-                ),
-            );
+            add_headline(&mut out, "signatures", &signature);
         }
         Err(failure) => record("signatures", &failure),
     }
@@ -2279,21 +2353,7 @@ pub(super) fn overview(
     match entropy {
         Err(Failure::NotApplicable(m)) if m.is_empty() => {}
         Ok(entropy) => {
-            let mut headline = Map::new();
-            headline.insert("overall".into(), entropy["overall_entropy"].clone());
-            if let Some(v) = entropy.pointer("/packed_indicators/likely_packed") {
-                headline.insert("likely_packed".into(), v.clone());
-            }
-            if let Some(v) = entropy.pointer("/encryption_indicators/likely_encrypted") {
-                headline.insert("likely_encrypted".into(), v.clone());
-            }
-            if let Some(v) = entropy.get("obfuscation_score") {
-                headline.insert("obfuscation_score".into(), v.clone());
-            }
-            if let Some(v) = entropy.get("sections").and_then(Value::as_array) {
-                headline.insert("sections".into(), v.len().into());
-            }
-            out.insert("entropy".into(), Value::Object(headline));
+            add_headline(&mut out, "entropy", &entropy);
         }
         Err(failure) => record("entropy", &failure),
     }
@@ -2310,10 +2370,7 @@ pub(super) fn overview(
         Ok(strings) => {
             counts.insert("strings".into(), strings["total_count"].clone());
             counts.insert("unique_strings".into(), strings["unique_count"].clone());
-            let top = top_strings(&strings, 8);
-            if !top.is_empty() {
-                out.insert("interesting_strings".into(), top.into());
-            }
+            add_headline(&mut out, "strings", &strings);
             Some(strings)
         }
         Err(failure) => {
@@ -2474,7 +2531,9 @@ pub(super) fn overview(
         "gives": "a summary of each named section (headline numbers, top few items, totals); \
                   swap in any of available_sections; the full section is cached for query_analysis",
     }));
-    let mut string_arguments = json!({"file_path": file_path, "section": "strings"});
+    let mut string_arguments = json!({
+        "file_path": file_path, "section": "strings", "min_string_length": options.min
+    });
     if let Some(category) = strings.as_deref().and_then(top_category) {
         string_arguments["category"] = category.into();
     }
@@ -2488,7 +2547,10 @@ pub(super) fn overview(
         steps.push(json!({
             "tool": "query_analysis",
             "arguments": with_arch(
-                json!({"file_path": file_path, "section": "binary_info", "list": "imports"}),
+                json!({
+                    "file_path": file_path, "section": "binary_info", "list": "imports",
+                    "expected_parser_class": name_class(path),
+                }),
                 options.arch.as_deref(),
             ),
             "gives": "page the imported symbols",
@@ -2541,7 +2603,7 @@ pub(super) fn check_arch(
     let Some(arch) = options.arch.as_deref() else {
         return Ok(());
     };
-    let Ok(info) = engine.load(&plan("binary_info", options, file_path, mtime_ns)) else {
+    let Ok(info) = engine.prepare(&plan("binary_info", options, file_path, mtime_ns)) else {
         return Ok(());
     };
     if let Some(slices) = info.get("universal_slices").and_then(Value::as_array) {
@@ -3181,6 +3243,84 @@ mod tests {
             .all(|n| n.starts_with("built on a partial control-flow analysis. Limit:")));
     }
 
+    fn capture_parser_input(path: &Path) -> Snapshot {
+        use crate::mcp_server::snapshot::Admission;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_programs/c_advanced_binary");
+        std::fs::copy(fixture, path).unwrap();
+        let admitted = Admission::new(&Default::default(), path.to_str().unwrap()).unwrap();
+        Snapshot::capture(admitted).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepared_signatures_are_shared_once_without_a_section_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = capture_parser_input(&dir.path().join("sample"));
+        let cache = SectionCache::new(0, 0);
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = plan("signatures", &options, &input.display, 0);
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, false);
+        let overview = engine.prepare(&planned).unwrap();
+        let forensic = engine.load(&planned).unwrap();
+        assert!(Arc::ptr_eq(&overview, &forensic));
+        assert_eq!((engine.computed, engine.cached), (1, 0));
+        assert_eq!(engine.cache_state(), "miss");
+        assert!(cache.get(&input.sha256, &planned.key).is_none());
+    }
+
+    #[test]
+    fn review_parser_cache_uses_the_captured_name_not_the_replay_alias() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"input-\xff.JAR");
+            assert_eq!(name_class(Path::new(raw)), "java-archive");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let native = capture_parser_input(&dir.path().join("native.py"));
+        let archive = capture_parser_input(&dir.path().join("real.jar"));
+        assert_eq!(native.sha256, archive.sha256);
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let options = Options::default();
+        let load = |input: &Snapshot, display: &str, section| {
+            let ctx = Ctx::new(
+                input,
+                runtime.handle(),
+                Options::default(),
+                Default::default(),
+            );
+            let mut engine = Engine::new(&cache, ctx, true);
+            let result = engine.load(&plan(section, &options, display, 0));
+            (result, engine.cached)
+        };
+        // Even a matching digest and parser class must not replay indicators
+        // cached before the credential filter was applied.
+        cache.put(
+            &native.sha256,
+            "yara_indicators:r2:min=4:snapshot1:name=content",
+            &json!({"unique_strings": ["secret_key=fixture-value"]}),
+        );
+        // For a non-UTF-8 target the usable alias can have a different extension.
+        for section in ["binary_info", "yara_indicators"] {
+            let (result, hits) = load(&native, "alias.jar", section);
+            result.unwrap();
+            assert_eq!(hits, 0);
+            let (other, hits) = load(&archive, "real.jar", section);
+            assert_eq!(hits, 0, "{section} crossed parser classes");
+            if section == "binary_info" {
+                assert!(other.is_err());
+            } else {
+                other.unwrap();
+            }
+            assert_eq!(load(&native, "alias.class", section).1, 1);
+        }
+    }
+
     /// Every section that reads code is keyed by the slice, so two slices of
     /// one file never share a cached section; the names accepted for a slice
     /// are the ones the overview prints.
@@ -3201,6 +3341,7 @@ mod tests {
             "code_quality",
             "disassembly",
             "call_graph",
+            "yara_indicators",
         ] {
             let x86 = key(name, Some("x86_64"));
             assert_ne!(x86, key(name, Some("arm64e")), "{name}");

@@ -192,7 +192,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: linux-amd64
-          # Native Arm runner: the scanner's C dependencies (capstone, libgit2,
+          # Native Arm runner: the scanner's C dependencies (capstone, zlib,
           # aws-lc) build without a cross toolchain.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu

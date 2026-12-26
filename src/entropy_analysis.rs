@@ -600,6 +600,9 @@ fn pe_certificate_table_is_valid(buffer: &[u8], start: u64, size: u64) -> bool {
 /// Largest total of non-code-directory blobs (certificate chain, requirements,
 /// entitlements) in an exempted code signature.
 const MAX_EXEMPT_SIGNATURE_EXTRAS: usize = 64 << 10;
+/// Maximum zero-filled slack after a Mach-O SuperBlob. This reservation
+/// is independent of the budget for actual signed metadata inside the blob.
+const MAX_SIGNATURE_PADDING: usize = 64 << 10;
 /// Most bytes a CodeDirectory may spend before its hash slots (header,
 /// identifier, team id and the special-slot hashes after them).
 const MAX_CODE_DIRECTORY_PREFIX: usize = 2048;
@@ -651,7 +654,10 @@ fn macho_signature_is_valid(data: &[u8], off: u64, size: u64) -> bool {
     if magic != 0xfade_0cc0
         || length < 12
         || length > blob.len()
-        || blob.len() - length > 16
+        // Signing tools reserve slack for CMS signatures. Never exempt
+        // non-zero data there, even in a short alignment gap.
+        || blob.len() - length > MAX_SIGNATURE_PADDING
+        || blob[length..].iter().any(|byte| *byte != 0)
         || count > 64
         || 12 + count * 8 > length
     {
@@ -878,15 +884,22 @@ fn mach_covered_ranges(mach: &Mach, data: &[u8], budget: &mut Budget) -> Vec<(u6
     };
     let header = if macho.is_64 { 32u64 } else { 28 };
     let mut covered = vec![(0, header + u64::from(macho.header.sizeofcmds))];
-    for lc in &macho.load_commands {
-        if let goblin::mach::load_command::CommandVariant::CodeSignature(sig) = &lc.command {
-            let (off, size) = (u64::from(sig.dataoff), u64::from(sig.datasize));
-            if macho_signature_is_valid(data, off, size) {
-                covered.push((off, off + size));
-                budget.info.push(format!(
+    // A slice has a single embedded signature. Multiple commands are
+    // ambiguous. Measure their bytes, without walking overlapping blobs.
+    let mut signatures = macho
+        .load_commands
+        .iter()
+        .filter_map(|lc| match &lc.command {
+            goblin::mach::load_command::CommandVariant::CodeSignature(sig) => Some(sig),
+            _ => None,
+        });
+    if let (Some(sig), None) = (signatures.next(), signatures.next()) {
+        let (off, size) = (u64::from(sig.dataoff), u64::from(sig.datasize));
+        if macho_signature_is_valid(data, off, size) {
+            covered.push((off, off + size));
+            budget.info.push(format!(
                     "The embedded code signature ({size} bytes at offset {off}) has the layout of a code signature (hash slots that match the code size, at most {} KiB of other blobs) and was not measured.", MAX_EXEMPT_SIGNATURE_EXTRAS >> 10
                 ));
-            }
         }
     }
     covered
@@ -1609,6 +1622,53 @@ mod tests {
             b.push(0);
         }
         b
+    }
+
+    #[test]
+    fn review_duplicate_signature_commands_are_not_exempt() {
+        for count in [1_u32, 5] {
+            let mut data = vec![0_u8; 8192];
+            let blob = signature_blob(2, 8192, 12);
+            data.extend_from_slice(&blob);
+            data.resize(data.len() + 64000, 0);
+            let mut words = vec![0xfeed_facf_u32, 0x0100_0007, 3, 2, count, 16 * count, 0, 0];
+            for _ in 0..count {
+                words.extend([0x1d, 16, 8192, (data.len() - 8192) as u32]);
+            }
+            for (out, word) in data.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+            let mach = Mach::parse(&data).unwrap();
+            let ranges = mach_covered_ranges(&mach, &data, &mut Budget::new());
+            assert_eq!(ranges.len(), if count == 1 { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn signature_reservation_may_contain_only_zero_padding() {
+        let mut data = vec![0u8; 8192];
+        data.extend(signature_blob(2, 8192, 12));
+        // Signing tools can reserve space for a variable-length CMS chain.
+        data.resize(data.len() + 8949, 0);
+        assert!(macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
+        let last = data.len() - 1;
+        data[last] = 1;
+        assert!(!macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
+        data[last] = 0;
+        data.resize(data.len() + 65536, 0);
+        assert!(!macho_signature_is_valid(
+            &data,
+            8192,
+            data.len() as u64 - 8192
+        ));
     }
 
     #[test]

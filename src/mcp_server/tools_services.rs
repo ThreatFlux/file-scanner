@@ -26,7 +26,6 @@ use super::{
         fit_rows, input_schema_with_budget, page, parse_request, respond, respond_result,
         tool_error, PageArgs,
     },
-    paths::Expect,
     state::ServerState,
     FileScannerMcp,
 };
@@ -50,6 +49,13 @@ const MAX_CLASSIFIED: usize = 20_000;
 /// Smallest and largest `min_length`, and the default.
 const MIN_LEN_RANGE: (usize, usize) = (2, 256);
 const DEFAULT_MIN_LEN: usize = 4;
+
+fn string_index_key(min_len: usize) -> String {
+    format!(
+        "strings_index:r6:min={min_len}:strings=r{}",
+        crate::strings::STRING_SCAN_REVISION
+    )
+}
 
 const SEARCH_STRINGS_DESCRIPTION: &str = "Search strings. With `file_path`, searches that \
 file's strings (extracted and cached on the first call, so later searches are instant) and \
@@ -158,8 +164,16 @@ impl FileScannerMcp {
 pub struct SearchStringsRequest {
     #[schemars(description = "Case-insensitive substring to look for")]
     pub query: Option<String>,
-    #[schemars(description = "Regular expression (Rust syntax) matched against each string")]
-    pub regex: Option<String>,
+    #[schemars(description = "Alias for query, as in query_analysis")]
+    pub filter: Option<String>,
+    #[schemars(
+        description = "A Rust regex pattern, or true to treat filter or query as the pattern"
+    )]
+    pub regex: Option<super::string_filters::Pattern>,
+    #[schemars(
+        description = "File only: ascii, utf16le or utf16be. Uses the full string scanner."
+    )]
+    pub encoding: Option<String>,
     #[schemars(
         description = "Absolute path of one file to search (its strings are extracted and cached \
                        on first use). Omit to search every string indexed this session"
@@ -174,7 +188,10 @@ pub struct SearchStringsRequest {
     pub min_entropy: Option<f64>,
     #[schemars(description = "Keep only strings flagged suspicious")]
     pub suspicious_only: Option<bool>,
-    #[schemars(description = "With file_path: shortest string to extract (2 to 256, default 4)")]
+    #[serde(alias = "min_string_length")]
+    #[schemars(
+        description = "With file_path: shortest string to extract (2 to 256, default 4, alias min_string_length)"
+    )]
     pub min_length: Option<usize>,
     #[schemars(description = "Number of matches to skip (default 0)")]
     pub offset: Option<usize>,
@@ -253,6 +270,7 @@ const SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// What one pass over the bytes collects: the strings in offset order, with
 /// the limits that stop it.
+#[derive(Default)]
 struct Collected {
     found: Vec<(usize, u8, String)>,
     value_bytes: usize,
@@ -319,112 +337,99 @@ impl Run {
     }
 }
 
-/// Strings of a file with their offsets: ASCII runs and UTF-16LE runs of
-/// printable characters, at least `min_len` long, in file order. Returns the
-/// JSON value kept in the section cache. The file is read in chunks and each
-/// pass stops collecting at the limits, so memory does not grow with the
-/// number of strings in the file.
-fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    let file_size = file.metadata().map_or(0, |m| m.len());
-    let read_error = |error: std::io::Error| format!("Cannot read {}: {error}", path.display());
+/// An alternating sequence of printable bytes and NULs has at most one
+/// candidate of each byte order. They overlap, so choose the longer one,
+/// preferring LE on equal length, just as in strings::scan_bytes_limited.
+/// Keep only bounded text and carry both candidates across read boundaries.
+#[derive(Default)]
+struct WideRuns {
+    previous: Option<u8>,
+    ascii_len: usize,
+    le: Option<Run>,
+    be: Option<Run>,
+}
 
-    let mut ascii = Collected {
-        found: Vec::new(),
-        value_bytes: 0,
-        capped: false,
-        cut: 0,
-    };
-    let mut wide = Collected {
-        found: Vec::new(),
-        value_bytes: 0,
-        capped: false,
-        cut: 0,
-    };
+impl WideRuns {
+    fn add(&mut self, offset: usize, byte: u8, min_len: usize, into: &mut Collected) {
+        match (self.previous, byte) {
+            (Some(0), b) if printable(b) => {
+                self.be.get_or_insert_with(|| Run::new(offset - 1)).add(b);
+            }
+            (Some(b), 0) if printable(b) => {
+                // An ASCII run already owns its last character and terminator.
+                if self.ascii_len < min_len {
+                    self.le.get_or_insert_with(|| Run::new(offset - 1)).add(b);
+                }
+            }
+            _ => self.finish(min_len, into),
+        }
+        self.ascii_len = if printable(byte) {
+            self.ascii_len + 1
+        } else {
+            0
+        };
+        self.previous = Some(byte);
+    }
+
+    fn finish(&mut self, min_len: usize, into: &mut Collected) {
+        let le = self.le.take();
+        let be = self.be.take();
+        match (le, be) {
+            (Some(l), Some(b)) if b.len > l.len => b.finish(min_len, 2, into),
+            (Some(l), _) => l.finish(min_len, 1, into),
+            (None, Some(b)) => b.finish(min_len, 2, into),
+            (None, None) => {}
+        }
+    }
+}
+
+/// Index ASCII and both UTF-16 byte orders in file order. The file is
+/// read in chunks, and each pass stops collecting at its own limits.
+fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
+    let read_error = |error: std::io::Error| format!("Cannot read {}: {error}", path.display());
+    let mut file = std::fs::File::open(path).map_err(read_error)?;
+    let file_size = file.metadata().map_or(0, |m| m.len());
+    let mut ascii = Collected::default();
+    let mut wide = Collected::default();
     let mut ascii_run: Option<Run> = None;
-    let mut wide_run: Option<Run> = None;
-    // `buffer` holds the bytes not yet processed: at most one byte carried
-    // over from the previous chunk (the UTF-16 pass looks one byte ahead).
-    let mut buffer: Vec<u8> = Vec::with_capacity(SCAN_CHUNK_BYTES + 1);
-    let mut buffer_start = 0usize; // file offset of buffer[0]
+    let mut wide_runs = WideRuns::default();
     let mut scanned = 0u64;
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
-    let mut eof = false;
-    while !eof {
-        // Both passes stop when both have hit a limit.
-        if ascii.capped && wide.capped {
-            break;
-        }
-        let want = usize::try_from((MAX_INDEX_SCAN_BYTES - scanned).min(SCAN_CHUNK_BYTES as u64))
-            .unwrap_or(SCAN_CHUNK_BYTES);
-        let got = if want == 0 {
-            0
-        } else {
-            read_full(&mut file, &mut chunk[..want]).map_err(read_error)?
-        };
-        scanned += got as u64;
-        eof = got < want || want == 0;
-        // Bytes carried over were seen by the ASCII pass already.
-        let carried = buffer.len();
-        buffer.extend_from_slice(&chunk[..got]);
-
-        // The ASCII pass handles every byte of the buffer.
-        if !ascii.capped {
-            for (i, &byte) in buffer.iter().enumerate().skip(carried) {
+    while scanned < MAX_INDEX_SCAN_BYTES && !(ascii.capped && wide.capped) {
+        let want = (MAX_INDEX_SCAN_BYTES - scanned).min(SCAN_CHUNK_BYTES as u64) as usize;
+        let got = read_full(&mut file, &mut chunk[..want]).map_err(read_error)?;
+        for (i, &byte) in chunk[..got].iter().enumerate() {
+            let offset = scanned as usize + i;
+            if !ascii.capped {
                 if printable(byte) {
-                    ascii_run
-                        .get_or_insert_with(|| Run::new(buffer_start + i))
-                        .add(byte);
+                    ascii_run.get_or_insert_with(|| Run::new(offset)).add(byte);
                 } else if let Some(run) = ascii_run.take() {
                     run.finish(min_len, 0, &mut ascii);
                 }
             }
-        } else {
-            ascii_run = None;
-        }
-
-        // The UTF-16 pass pairs a byte with the next one, so the last byte
-        // waits for the next chunk (unless the file ended).
-        let mut i = 0;
-        let limit = if eof {
-            buffer.len()
-        } else {
-            buffer.len().saturating_sub(1)
-        };
-        while !wide.capped && i < limit {
-            let pair = i + 1 < buffer.len() && printable(buffer[i]) && buffer[i + 1] == 0;
-            if pair {
-                wide_run
-                    .get_or_insert_with(|| Run::new(buffer_start + i))
-                    .add(buffer[i]);
-                i += 2;
-            } else {
-                if let Some(run) = wide_run.take() {
-                    run.finish(min_len, 1, &mut wide);
-                }
-                i += 1;
+            if !wide.capped {
+                wide_runs.add(offset, byte, min_len, &mut wide);
             }
         }
-        // A pair straddling the end of the processed part: i may point past
-        // `limit` by one after a two-byte step; carry what is left.
-        let mut consumed = i.min(buffer.len());
-        if wide.capped {
-            // The UTF-16 pass stopped: the ASCII pass already read every
-            // byte of the buffer, so nothing needs to be kept.
-            wide_run = None;
-            consumed = buffer.len();
+        scanned += got as u64;
+        if got < want {
+            break;
         }
-        buffer.drain(..consumed);
-        buffer_start += consumed;
     }
-    if let Some(run) = ascii_run.take() {
+    if let Some(run) = ascii_run {
         run.finish(min_len, 0, &mut ascii);
     }
-    if let Some(run) = wide_run.take() {
-        run.finish(min_len, 1, &mut wide);
-    }
+    wide_runs.finish(min_len, &mut wide);
+    Ok(finish_index(ascii, wide, file_size, scanned, min_len))
+}
 
+fn finish_index(
+    ascii: Collected,
+    wide: Collected,
+    file_size: u64,
+    scanned: u64,
+    min_len: usize,
+) -> Value {
     let mut index_truncated = ascii.capped || wide.capped;
     let values_cut = ascii.cut + wide.cut;
     let mut found = ascii.found;
@@ -439,14 +444,14 @@ fn build_string_index(path: &Path, min_len: usize) -> Result<Value, String> {
         .into_iter()
         .map(|(offset, encoding, value)| json!([offset, encoding, value]))
         .collect();
-    Ok(json!({
+    json!({
         "file_size": file_size,
         "scanned_bytes": scanned,
         "index_truncated": index_truncated,
         "values_cut": values_cut,
         "min_length": min_len,
         "strings": strings,
-    }))
+    })
 }
 
 /// Read until `buf` is full or the file ends; returns the bytes read.
@@ -467,6 +472,33 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
 /// `string_details` answer shows at most ten per file).
 const MAX_OFFSETS_TRACKED: usize = 10;
 
+/// Pair requested strings with indexed offsets. Values outside the bounded
+/// index still belong to the session tracker without an offset.
+fn indexed_offsets(index: &Value, strings: &[String]) -> (Vec<(String, usize)>, Vec<String>) {
+    let wanted: std::collections::HashSet<&str> = strings.iter().map(String::as_str).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    let mut items = Vec::new();
+    for item in index["strings"].as_array().map_or(&[][..], Vec::as_slice) {
+        let (Some(offset), Some(value)) = (item[0].as_u64(), item[2].as_str()) else {
+            continue;
+        };
+        if !wanted.contains(value) {
+            continue;
+        }
+        let n = count.entry(value).or_insert(0);
+        if *n < MAX_OFFSETS_TRACKED {
+            *n += 1;
+            items.push((value.to_string(), offset as usize));
+        }
+    }
+    let leftover = strings
+        .iter()
+        .filter(|value| !count.contains_key(value.as_str()))
+        .cloned()
+        .collect();
+    (items, leftover)
+}
+
 /// Feed the strings `analyze_file` found to the tracker with their offsets.
 ///
 /// The file's string index (the one `search_strings` builds, at the default
@@ -475,56 +507,32 @@ const MAX_OFFSETS_TRACKED: usize = 10;
 /// scan and count limits) is tracked without an offset, and `string_details`
 /// says so for that file. Returns the tracker's error for values outside its
 /// bounds, as `track_strings_from_results` does.
-pub(crate) fn track_analyzed_strings(
+pub(super) fn track_analyzed_strings(
     cache: &super::state::SectionCache,
     tracker: &StringTracker,
-    resolved: Option<&Path>,
+    input: Option<&super::snapshot::Snapshot>,
     raw_path: &str,
     sha256: &str,
     strings: &[String],
 ) -> anyhow::Result<()> {
-    let display = resolved.map_or_else(
-        || raw_path.to_string(),
-        |p| p.to_string_lossy().into_owned(),
-    );
+    let input = input.filter(|snapshot| snapshot.sha256 == sha256);
+    let display = input.map_or_else(|| raw_path.to_string(), |snapshot| snapshot.display.clone());
     let mut leftover: Option<Vec<String>> = None;
-    if let Some(path) = resolved {
-        let key = format!("strings_index:min={DEFAULT_MIN_LEN}");
+    if let Some(snapshot) = input {
+        let key = string_index_key(DEFAULT_MIN_LEN);
         tracker.track_strings_at(
             || {
                 let index = if let Some(hit) = cache.get(sha256, &key) {
                     hit
-                } else if let Ok(built) = build_string_index(path, DEFAULT_MIN_LEN) {
+                } else if let Ok(built) = build_string_index(&snapshot.data, DEFAULT_MIN_LEN) {
                     let built = Arc::new(built);
                     cache.put(sha256, &key, &built);
                     built
                 } else {
                     return Vec::new();
                 };
-                let wanted: std::collections::HashSet<&str> =
-                    strings.iter().map(String::as_str).collect();
-                let mut count: HashMap<&str, usize> = HashMap::new();
-                let mut items = Vec::new();
-                for item in index["strings"].as_array().map_or(&[][..], Vec::as_slice) {
-                    let (Some(offset), Some(value)) = (item[0].as_u64(), item[2].as_str()) else {
-                        continue;
-                    };
-                    if !wanted.contains(value) {
-                        continue;
-                    }
-                    let n = count.entry(value).or_insert(0);
-                    if *n < MAX_OFFSETS_TRACKED {
-                        *n += 1;
-                        items.push((value.to_string(), offset as usize));
-                    }
-                }
-                leftover = Some(
-                    strings
-                        .iter()
-                        .filter(|value| !count.contains_key(value.as_str()))
-                        .cloned()
-                        .collect(),
-                );
+                let (items, missing) = indexed_offsets(&index, strings);
+                leftover = Some(missing);
                 items
             },
             &display,
@@ -545,7 +553,7 @@ struct Group {
     value: String,
     offsets: Vec<usize>,
     count: usize,
-    utf16: bool,
+    encoding: &'static str,
 }
 
 fn compile_regex(pattern: &str) -> Result<regex::Regex, String> {
@@ -575,7 +583,11 @@ fn entry_accepted(
     suspicious_only: bool,
 ) -> bool {
     category.is_none_or(|wanted| {
-        entry
+        super::string_filters::category_matches(
+            &entry.value,
+            crate::strings::category_of(&entry.value),
+            wanted,
+        ) || entry
             .categories
             .iter()
             .any(|c| c.eq_ignore_ascii_case(wanted))
@@ -585,6 +597,11 @@ fn entry_accepted(
 
 fn sorted_categories(entry: &StringEntry) -> Vec<&str> {
     let mut categories: Vec<&str> = entry.categories.iter().map(String::as_str).collect();
+    if let Some(primary) = crate::strings::category_of(&entry.value) {
+        if !categories.iter().any(|c| c.eq_ignore_ascii_case(primary)) {
+            categories.push(primary);
+        }
+    }
     categories.sort_unstable();
     categories
 }
@@ -736,6 +753,30 @@ fn search_session_blocking(
     Ok(out)
 }
 
+fn publish_search_index(
+    input: &super::snapshot::Snapshot,
+    tracker: &StringTracker,
+    index: &Value,
+    key: &str,
+) -> Result<usize, String> {
+    // Publish only the complete content index, never a filtered subset. A
+    // rejected search must not leave rows in session searches or string_details.
+    input.verify_source()?;
+    let rows = index["strings"].as_array().map_or(&[][..], Vec::as_slice);
+    let report = tracker.track_strings_at(
+        || {
+            rows.iter()
+                .filter_map(|row| Some((row[2].as_str()?.to_string(), row[0].as_u64()? as usize)))
+                .collect()
+        },
+        &input.display,
+        &input.sha256,
+        "search_strings",
+        key,
+    );
+    Ok(report.skipped)
+}
+
 impl FileScannerMcp {
     /// The `search_strings` tool body.
     pub(crate) async fn run_search_strings(&self, args: JsonObject) -> CallToolResult {
@@ -744,10 +785,30 @@ impl FileScannerMcp {
             Err(message) => return tool_error(message),
         };
         let suspicious_only = request.suspicious_only.unwrap_or(false);
-        let query = request.query.as_deref().filter(|q| !q.is_empty());
+        let (query, expression) = match super::string_filters::filters(
+            request.query.as_deref(),
+            request.filter.as_deref(),
+            request.regex.as_ref(),
+        ) {
+            Ok(parts) => parts,
+            Err(message) => return tool_error(message),
+        };
+        if let Some(encoding) = request.encoding.as_deref() {
+            if request.file_path.is_none()
+                || !matches!(
+                    encoding.to_ascii_lowercase().as_str(),
+                    "ascii" | "utf16le" | "utf16be"
+                )
+            {
+                return tool_error(
+                    "encoding requires file_path and one of ascii, utf16le, utf16be.",
+                );
+            }
+        }
         let category = request.category.as_deref().filter(|c| !c.is_empty());
         if query.is_none()
-            && request.regex.is_none()
+            && expression.is_none()
+            && request.encoding.is_none()
             && category.is_none()
             && request.min_entropy.is_none()
             && !suspicious_only
@@ -767,7 +828,7 @@ impl FileScannerMcp {
                 );
             }
         }
-        let pattern = match request.regex.as_deref().map(compile_regex).transpose() {
+        let pattern = match expression.map(compile_regex).transpose() {
             Ok(pattern) => pattern,
             Err(message) => return tool_error(message),
         };
@@ -834,47 +895,69 @@ impl FileScannerMcp {
                 MIN_LEN_RANGE.0, MIN_LEN_RANGE.1
             ));
         }
-        let path = self.state.resolve_path(raw, "File", Expect::File)?;
-        let sha256 = self.state.file_sha256(&path).await?;
-        let key = format!("strings_index:min={min_len}");
+        let admitted = super::snapshot::Admission::new(&self.state.path_policy(), raw)?;
+        let key = string_index_key(min_len);
 
         let state = Arc::clone(&self.state);
         let query = query.map(str::to_lowercase);
         let category = request.category.clone().filter(|c| !c.is_empty());
         let min_entropy = request.min_entropy;
-        let display_path = path.to_string_lossy().into_owned();
+        let encoding = request.encoding.clone();
         let started = Instant::now();
         let outcome = self
             .state
             .run_blocking("search_strings", move || -> Result<Value, String> {
+                let input = super::snapshot::Snapshot::capture(admitted)?;
+                let display_path = input.display.clone();
+                let sha256 = input.sha256.clone();
                 let cache = state.section_cache();
                 let (index, cache_state) = if let Some(hit) = cache.get(&sha256, &key) {
                     (hit, "hit")
                 } else {
-                    let built = Arc::new(build_string_index(&path, min_len)?);
+                    let built = Arc::new(build_string_index(&input.data, min_len)?);
                     let put = cache.put(&sha256, &key, &built);
                     let state_text = if put.kept { "miss" } else { "miss_not_cached" };
                     (built, state_text)
                 };
                 let strings = index["strings"].as_array().map_or(&[][..], Vec::as_slice);
 
-                // Index the strings (once per file and length) so session
-                // searches and string_details find them, offsets included.
                 let tracker = state.string_tracker();
-                let report = tracker.track_strings_at(
-                    || {
-                        strings
-                            .iter()
-                            .filter_map(|s| {
-                                Some((s[2].as_str()?.to_string(), s[0].as_u64()? as usize))
+
+                // A cut index can miss a build record near EOF or a substring
+                // in a long printable run. Re-scan before applying the keep cap.
+                let cut = index["index_truncated"] == true || index["values_cut"].as_u64().unwrap_or(0) > 0;
+                let targeted = query.is_some() || pattern.is_some() || category.is_some();
+                let rescan = encoding.is_some() || (cut && targeted && index["file_size"].as_u64().unwrap_or(0) <= MAX_INDEX_SCAN_BYTES);
+                let filtered;
+                let mut scan_note = None;
+                let mut scan_count = None;
+                let strings = if rescan {
+                    let accept = |row: &crate::strings::FoundString| {
+                        encoding.as_deref().is_none_or(|enc| row.encoding.name().eq_ignore_ascii_case(enc))
+                            && query.as_ref().is_none_or(|q| row.value.to_ascii_lowercase().contains(q))
+                            && pattern.as_ref().is_none_or(|p| p.is_match(&row.value))
+                            && category.as_deref().is_none_or(|wanted| {
+                                // The tracker assigns additional labels such as generic and
+                                // file_string. Check them before the retention cap as well.
+                                super::string_filters::category_matches(&row.value, row.category.as_deref(), wanted)
+                                    || tracker.classify(&row.value).is_some_and(|entry|
+                                        entry_accepted(&entry, Some(wanted), None, false))
                             })
-                            .collect()
-                    },
-                    &display_path,
-                    &sha256,
-                    "search_strings",
-                    &key,
-                );
+                    };
+                    let scan = crate::strings::scan_strings_limited(&input.data, min_len, &crate::strings::ScanLimits {
+                        only: Some(&accept), ..Default::default()
+                    }).map_err(|e| format!("Could not rescan strings: {e}"))?;
+                    if scan.input_truncated || scan.kept >= crate::strings::KEEP_PLAIN.min(crate::strings::KEEP_CATEGORIZED) {
+                        scan_note = Some("Filtered results may be incomplete. Narrow the filter. The scanner reads up to 512 MiB and keeps at most 50,000 plain and 50,000 categorized matches.");
+                    }
+                    scan_count = Some(scan.total_count);
+                    filtered = scan.strings.into_iter().map(|row| {
+                        json!([row.offset, row.encoding.name(), row.value])
+                    }).collect::<Vec<_>>();
+                    filtered.as_slice()
+                } else {
+                    strings
+                };
 
                 // Group by value, in order of first appearance.
                 let wants_class = category.is_some() || min_entropy.is_some() || suspicious_only;
@@ -896,7 +979,9 @@ impl FileScannerMcp {
                             value: value.to_string(),
                             offsets: Vec::new(),
                             count: 0,
-                            utf16: item[1].as_u64() == Some(1),
+                            encoding: if item[1] == "utf16be" || item[1] == 2 { "utf16be" }
+                                else if item[1] == "utf16le" || item[1] == 1 { "utf16le" }
+                                else { "ascii" },
                         });
                         order.len() - 1
                     });
@@ -927,7 +1012,12 @@ impl FileScannerMcp {
                             }
                             ok
                         }
-                        None => false,
+                        // A long run can exceed the tracker's value cap.
+                        // The primary label is still available to category searches.
+                        None => min_entropy.is_none() && !suspicious_only
+                            && category.as_deref().is_some_and(|c|
+                                super::string_filters::category_matches(
+                                    &group.value, crate::strings::category_of(&group.value), c)),
                     });
                 }
 
@@ -943,7 +1033,7 @@ impl FileScannerMcp {
                             "offset": group.offsets.first(),
                             "offsets": group.offsets,
                             "count": group.count,
-                            "encoding": if group.utf16 { "utf16le" } else { "ascii" },
+                            "encoding": group.encoding,
                         });
                         if cut {
                             item["value_cut"] = true.into();
@@ -956,6 +1046,8 @@ impl FileScannerMcp {
                             item["categories"] = json!(sorted_categories(&entry));
                             item["entropy"] = ((entry.entropy * 100.0).round() / 100.0).into();
                             item["suspicious"] = entry.is_suspicious.into();
+                        } else if let Some(label) = crate::strings::category_of(&group.value) {
+                            item["categories"] = json!([label]);
                         }
                         item
                     })
@@ -969,13 +1061,12 @@ impl FileScannerMcp {
                     "file_path": display_path,
                     "sha256": sha256,
                     "cache": cache_state,
-                    "strings_in_file": strings.len(),
+                    "strings_in_file": index["strings"].as_array().map_or(0, Vec::len),
                     "scanned_bytes": index["scanned_bytes"],
                     "items": items,
                     "total": total,
                     "returned": returned,
                     "offset": paging.offset.unwrap_or(0),
-                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 });
                 if start + returned < total {
                     out["next_offset"] = (start + returned).into();
@@ -1008,7 +1099,53 @@ impl FileScannerMcp {
                     )
                     .into();
                 }
-                if report.skipped > 0 {
+                if let Some(count) = scan_count {
+                    out["rescanned"] = true.into();
+                    out["strings_in_file"] = count.into();
+                    out["scanned_bytes"] = index["file_size"].as_u64().unwrap_or(0)
+                        .min(crate::strings::MAX_SCAN_BYTES).into();
+                    if let Some(note) = scan_note {
+                        out["scan_note"] = note.into();
+                    }
+                    if let Some(note) = out.get_mut("note") {
+                        *note = "The session index is bounded. The rest are not searchable in that index, so this query rescanned the file.".into();
+                    }
+                    if out.get("values_note").is_some() {
+                        out["values_note"] = "Long values were cut in the session index. This search used the full runs.".into();
+                    }
+                }
+                if total == 0 {
+                    out["hint"] = "Try a shorter substring or remove category, encoding and entropy filters.".into();
+                    out["next_steps"] = json!([{
+                        "tool": "query_analysis", "arguments": {"file_path":display_path, "expected_sha256":sha256, "section":"strings", "list":"highlights", "min_string_length":min_len},
+                        "gives": "ranked strings and categories in this file"
+                    }]);
+                }
+                if let Some(first) = out["items"].get(0).map(|row| row["value"].clone()) {
+                    if rescan {
+                        let mut arguments = json!({
+                            "file_path":display_path, "expected_sha256":sha256, "section":"strings",
+                            "filter":first, "min_string_length":min_len
+                        });
+                        if let Some(enc) = &encoding {
+                            arguments["encoding"] = enc.as_str().into();
+                        }
+                        out["next_steps"] = json!([{
+                            "tool": "query_analysis",
+                            "arguments": arguments,
+                            "gives": "individual occurrences in the file including rows outside the session index"
+                        }]);
+                    } else if first.is_string() {
+                        out["next_steps"] = json!([{
+                            "tool": "string_details",
+                            "arguments": {"value": first},
+                            "gives": "the files and offsets of the first string listed"
+                        }]);
+                    }
+                }
+                let skipped = publish_search_index(&input, &tracker, &index, &key)?;
+                out["elapsed_ms"] = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).into();
+                if skipped > 0 {
                     // Only say the search covered the whole file when it did.
                     let whole_file = index["index_truncated"] != true
                         && index["values_cut"].as_u64().unwrap_or(0) == 0
@@ -1017,7 +1154,7 @@ impl FileScannerMcp {
                         "{} strings of this file are not in the session index (too long, or the \
                          tracker is full: cache_clear with scope \"strings\" frees it); \
                          session searches and string_details will not find them.{}",
-                        report.skipped,
+                        skipped,
                         if whole_file {
                             " This search of the file is complete."
                         } else {
@@ -1025,15 +1162,6 @@ impl FileScannerMcp {
                         }
                     )
                     .into();
-                }
-                if let Some(first) = out["items"].get(0).map(|row| row["value"].clone()) {
-                    if first.is_string() {
-                        out["next_steps"] = json!([{
-                            "tool": "string_details",
-                            "arguments": {"value": first},
-                            "gives": "the files and offsets of the first string listed"
-                        }]);
-                    }
                 }
                 Ok(out)
             })
@@ -1483,6 +1611,21 @@ mod tests {
     use rmcp::{model::CallToolRequestParams, ServiceExt};
     use std::io::Write;
 
+    #[test]
+    fn review_round_rejected_search_does_not_publish_session_evidence() {
+        use crate::mcp_server::snapshot::{Admission, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let tracker = StringTracker::new();
+        std::fs::write(&path, b"original string").unwrap();
+        let grant = Admission::new(&Default::default(), path.to_str().unwrap()).unwrap();
+        let input = Snapshot::capture(grant).unwrap();
+        let index = build_string_index(&input.data, 4).unwrap();
+        std::fs::write(&path, b"changed and longer").unwrap();
+        assert!(publish_search_index(&input, &tracker, &index, "test").is_err());
+        assert!(tracker.get_string_details("original string").is_none());
+    }
+
     /// A server over its own state and cache directory, and a connected client.
     async fn connect(
         dir: &Path,
@@ -1690,42 +1833,41 @@ mod tests {
         assert_eq!(index["index_truncated"], false);
     }
 
-    /// The straightforward whole-buffer scan the chunked one must agree with.
+    /// Compare the streaming index to the independent full-file scanner
+    /// used on a filtered rescan, including overlaps and byte order.
     fn reference(buffer: &[u8], min_len: usize) -> Vec<(u64, u64, String)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < buffer.len() {
-            if printable(buffer[i]) {
-                let start = i;
-                while i < buffer.len() && printable(buffer[i]) {
-                    i += 1;
-                }
-                if i - start >= min_len {
-                    let text = String::from_utf8_lossy(&buffer[start..i]);
-                    out.push((start as u64, 0, text.chars().take(2000).collect()));
-                }
-            } else {
-                i += 1;
-            }
+        use crate::strings::{scan_bytes_limited, ScanLimits, StringEncoding};
+        let limits = ScanLimits {
+            keep_plain: MAX_INDEX_STRINGS,
+            keep_categorized: MAX_INDEX_STRINGS,
+            only: None,
+        };
+        scan_bytes_limited(buffer, min_len, &limits)
+            .unwrap()
+            .strings
+            .into_iter()
+            .map(|item| {
+                let encoding = match item.encoding {
+                    StringEncoding::Ascii => 0,
+                    StringEncoding::Utf16Le => 1,
+                    StringEncoding::Utf16Be => 2,
+                };
+                (
+                    item.offset as u64,
+                    encoding,
+                    item.value.chars().take(MAX_INDEXED_VALUE_CHARS).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn index_matches_rescans_for_overlaps_and_split_big_endian_pairs() {
+        let mut bytes = vec![0xff; SCAN_CHUNK_BYTES - 1];
+        bytes.extend_from_slice(b"\0A\0B\0C\0D\xff\0W\0X\0Y\0Z\0\xffabcd\0e\0f\0g\0h\0\xff");
+        for min in [2, 4, 5] {
+            assert_eq!(found(&index_of(&bytes, min)), reference(&bytes, min));
         }
-        let mut i = 0;
-        while i + 1 < buffer.len() {
-            if printable(buffer[i]) && buffer[i + 1] == 0 {
-                let start = i;
-                let mut text = String::new();
-                while i + 1 < buffer.len() && printable(buffer[i]) && buffer[i + 1] == 0 {
-                    text.push(char::from(buffer[i]));
-                    i += 2;
-                }
-                if text.len() >= min_len {
-                    out.push((start as u64, 1, text.chars().take(2000).collect()));
-                }
-            } else {
-                i += 1;
-            }
-        }
-        out.sort_by_key(|(offset, encoding, _)| (*offset, *encoding));
-        out
     }
 
     #[test]

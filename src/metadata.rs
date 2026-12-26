@@ -215,7 +215,7 @@ impl FileMetadata {
         }
     }
 
-    fn detect_mime_type(&mut self) -> Result<()> {
+    pub(crate) fn detect_mime_type(&mut self) -> Result<()> {
         let mut buffer = vec![0u8; MIME_HEADER_BYTES];
         if let Ok(mut file) = fs::File::open(&self.file_path) {
             use std::io::Read;

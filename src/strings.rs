@@ -8,6 +8,12 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
+mod highlights;
+
+/// Bump for changes to string selection, categorization or redaction. Derived
+/// sections must also expire because the scan caps plain and categorized rows separately.
+pub(crate) const STRING_SCAN_REVISION: u32 = 9;
+
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtractedStrings {
     pub total_count: usize,
@@ -98,6 +104,9 @@ pub struct StringScan {
     /// Why the list is short, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Diverse evidence from the full pass, including entries past the list cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<FoundString>,
     pub strings: Vec<FoundString>,
 }
 
@@ -188,13 +197,28 @@ pub fn scan_strings_limited(
     min_length: usize,
     limits: &ScanLimits<'_>,
 ) -> Result<StringScan> {
+    scan_file(path, min_length, limits, true)
+}
+
+/// Rule strings are matched as literal ASCII. Decoded UTF-16 must never
+/// occupy a ranking slot or an entry in the fallback list for these rules.
+pub(crate) fn scan_rule_strings(path: &Path, min_length: usize) -> Result<StringScan> {
+    scan_file(path, min_length, &ScanLimits::default(), false)
+}
+
+fn scan_file(
+    path: &Path,
+    min_length: usize,
+    limits: &ScanLimits<'_>,
+    include_utf16: bool,
+) -> Result<StringScan> {
     let file = File::open(path)?;
     let file_size = file.metadata()?.len();
     let mut buffer = Vec::with_capacity(file_size.min(MAX_SCAN_BYTES) as usize);
     BufReader::new(file)
         .take(MAX_SCAN_BYTES)
         .read_to_end(&mut buffer)?;
-    let mut scan = scan_bytes_limited(&buffer, min_length, limits)?;
+    let mut scan = scan_buffer(&buffer, min_length, limits, include_utf16)?;
     if file_size > MAX_SCAN_BYTES {
         scan.input_truncated = true;
         scan.truncated = true;
@@ -220,6 +244,7 @@ struct Collector<'l, 'f> {
     total: usize,
     ascii: usize,
     utf16: usize,
+    highlights: highlights::Highlights,
     plain_kept: usize,
     categorized_kept: usize,
     category_counts: BTreeMap<String, usize>,
@@ -243,6 +268,9 @@ impl Collector<'_, '_> {
                 .category_counts
                 .entry(category.to_string())
                 .or_default() += 1;
+        }
+        if self.limits.only.is_none() {
+            self.highlights.observe(offset, encoding, value, category);
         }
         let room = if category.is_some() {
             self.categorized_kept < self.limits.keep_categorized
@@ -276,27 +304,15 @@ pub fn scan_bytes_limited(
     min_length: usize,
     limits: &ScanLimits<'_>,
 ) -> Result<StringScan> {
-    let min_length = min_length.max(1);
-    let ascii_regex = Regex::new(&format!(r"[\x20-\x7E]{{{min_length},}}"))?;
+    scan_buffer(buffer, min_length, limits, true)
+}
+
+fn utf16_candidates(
+    buffer: &[u8],
+    min_length: usize,
+) -> Result<Vec<(usize, usize, StringEncoding)>> {
     let utf16_le_regex = Regex::new(&format!(r"(?:[\x20-\x7E]\x00){{{min_length},}}"))?;
     let utf16_be_regex = Regex::new(&format!(r"(?:\x00[\x20-\x7E]){{{min_length},}}"))?;
-
-    let mut collector = Collector {
-        limits,
-        strings: Vec::new(),
-        seen: HashSet::new(),
-        total: 0,
-        ascii: 0,
-        utf16: 0,
-        plain_kept: 0,
-        categorized_kept: 0,
-        category_counts: BTreeMap::new(),
-    };
-    for mat in ascii_regex.find_iter(buffer) {
-        if let Ok(s) = std::str::from_utf8(mat.as_bytes()) {
-            collector.add(mat.start(), StringEncoding::Ascii, s);
-        }
-    }
 
     // UTF-16 candidates of both byte orders; where two overlap, the longer
     // wins and a little endian reading beats an equally long big endian one
@@ -333,6 +349,15 @@ pub fn scan_bytes_limited(
             start,
         )
     });
+    Ok(candidates)
+}
+
+fn collect_utf16(
+    buffer: &[u8],
+    min_length: usize,
+    collector: &mut Collector<'_, '_>,
+) -> Result<()> {
+    let candidates = utf16_candidates(buffer, min_length)?;
     let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
     for (start, end, encoding) in candidates {
         let overlaps = taken
@@ -352,6 +377,42 @@ pub fn scan_bytes_limited(
             collector.add(start, encoding, &decoded);
         }
     }
+    Ok(())
+}
+
+fn scan_buffer(
+    buffer: &[u8],
+    min_length: usize,
+    limits: &ScanLimits<'_>,
+    include_utf16: bool,
+) -> Result<StringScan> {
+    let min_length = min_length.max(1);
+    let ascii_regex = Regex::new(&format!(r"[\x20-\x7E]{{{min_length},}}"))?;
+    let mut collector = Collector {
+        limits,
+        strings: Vec::new(),
+        seen: HashSet::new(),
+        total: 0,
+        ascii: 0,
+        utf16: 0,
+        highlights: highlights::Highlights::default(),
+        plain_kept: 0,
+        categorized_kept: 0,
+        category_counts: BTreeMap::new(),
+    };
+    for mat in ascii_regex.find_iter(buffer) {
+        if let Ok(s) = std::str::from_utf8(mat.as_bytes()) {
+            collector.add(mat.start(), StringEncoding::Ascii, s);
+        }
+    }
+
+    if include_utf16 {
+        collect_utf16(buffer, min_length, &mut collector)?;
+    }
+    Ok(finish_scan(collector, min_length))
+}
+
+fn finish_scan(collector: Collector<'_, '_>, min_length: usize) -> StringScan {
     // File order (ASCII first on a tie, the way the two passes ran before).
     let mut strings = collector.strings;
     strings.sort_by_key(|s| (s.offset, s.encoding != StringEncoding::Ascii));
@@ -366,7 +427,7 @@ pub fn scan_bytes_limited(
             collector.total
         )
     });
-    Ok(StringScan {
+    StringScan {
         min_length,
         total_count: collector.total,
         unique_count: collector.seen.len(),
@@ -374,23 +435,42 @@ pub fn scan_bytes_limited(
         utf16_count: collector.utf16,
         category_counts: collector.category_counts,
         kept,
+        highlights: collector.highlights.finish(),
         truncated,
         input_truncated: false,
         note,
         strings,
-    })
+    }
 }
 
 /// Categorization patterns, compiled once and checked in order; the first
 /// match decides a string's category.
 static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    // Limit compound names to credential fields. Arbitrary suffixes would
+    // hide unrelated settings such as token_count or password.policy.
+    macro_rules! assignment {
+        ($name:literal) => {
+            concat!(
+                "(?i)", $name,
+                r#"(?:[_.-]?(?:access[_.-]?)?key)?(?:[_.-]?(?:id|value|hash))?(?:\\?["'])?\s*[:=]\s*\S+"#
+            )
+        };
+    }
     let patterns = [
         (r"(?i)https?://[^\s]+", "URL"),
         (r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "Email"),
-        (r"(?i)(?:password|passwd|pwd)\s*[:=]\s*\S+", "Password"),
-        (r"(?i)(?:api[_-]?key|apikey)\s*[:=]\s*\S+", "API Key"),
-        (r"(?i)(?:secret|token)\s*[:=]\s*\S+", "Secret/Token"),
-        (r"[A-Z]{3,}_[A-Z_]{3,}", "Environment Variable"),
+        (assignment!("(?:password|passwd|pwd)"), "Password"),
+        (assignment!("api[_.-]?key"), "API Key"),
+        (assignment!("(?:secret|token)"), "Secret/Token"),
+        (r"[A-Z]{2,}_[A-Z_]{3,}", "Environment Variable"),
+        (
+            r"(?:vcs\.revision=[0-9a-f]{40,64}|go1\.\d+\.\d+|/cmd/[\w.-]+$)",
+            "Build",
+        ),
+        (
+            r"(?i)(?:^\$ [a-z][\w.-]+ |(?:^|\s)(?:powershell|cmd\.exe|/bin/(?:ba)?sh|curl|wget|ssh)\s+)",
+            "Command",
+        ),
         (r"(?i)copyright\s+.*\d{4}", "Copyright"),
         (r"(?i)version\s*[:=]?\s*\d+\.\d+", "Version"),
         (r"(?:/[a-zA-Z0-9._-]+){3,}", "File Path"),
@@ -408,8 +488,37 @@ static CATEGORY_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|
         .collect()
 });
 
-/// The category of `s`: the first pattern that matches.
-fn category_of(s: &str) -> Option<&'static str> {
+// Userinfo precedes the host. Only inspect the authority, since an @ in
+// the path, query or fragment can be part of an ordinary URL.
+fn has_url_userinfo(text: &str) -> bool {
+    text.contains('@')
+        && text.split("://").skip(1).any(|rest| {
+            rest.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#'))
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        })
+}
+
+/// Key strings must refer to literal bytes. Omit the run instead of
+/// manufacturing a URL by joining the scheme to a different substring.
+pub(crate) fn contains_credentials(text: &str) -> bool {
+    has_url_userinfo(text) || credential_assignment(text).is_some()
+}
+
+/// Inspect all assignment patterns even if a URL or email matched first.
+fn credential_assignment(text: &str) -> Option<&'static str> {
+    if !text.contains(['=', ':']) {
+        return None;
+    }
+    CATEGORY_PATTERNS.iter().find_map(|(pattern, label)| {
+        (matches!(*label, "Password" | "Secret/Token" | "API Key")
+            && pattern.is_match(text.as_bytes()))
+        .then_some(*label)
+    })
+}
+
+/// The first matching category.
+pub(crate) fn category_of(s: &str) -> Option<&'static str> {
     // Compiling these patterns for every extracted string dominated string
     // extraction (about 2.6 ms per string), so they are compiled once.
     CATEGORY_PATTERNS
@@ -449,6 +558,39 @@ mod tests {
         let mut file = fs::File::create(&file_path)?;
         file.write_all(content)?;
         Ok((temp_dir, file_path))
+    }
+
+    #[test]
+    fn review_round_compound_credentials_share_categories_and_redaction() {
+        for (name, label) in [
+            ("AWS_SECRET_ACCESS_KEY", "Secret/Token"),
+            ("secret_key", "Secret/Token"),
+            ("API_KEY_ID", "API Key"),
+            ("db.password.value", "Password"),
+            ("secretAccessKey", "Secret/Token"),
+            ("auth-token-id", "Secret/Token"),
+        ] {
+            assert!(!contains_credentials(name), "{name}");
+            for text in [
+                format!("{name}=fixture-value"),
+                format!(r#""{name}": "fixture-value""#),
+            ] {
+                assert_eq!(credential_assignment(&text), Some(label), "{text}");
+                assert_eq!(category_of(&text), Some(label), "{text}");
+            }
+        }
+        for ordinary in [
+            "token_count=5",
+            "max_token_length: 64",
+            "password.policy=strong",
+            "api_key_count=2",
+            "tokenizer=demo",
+            "secretary=word",
+            "password prompt",
+            "API_KEY_ID",
+        ] {
+            assert!(!contains_credentials(ordinary), "{ordinary}");
+        }
     }
 
     #[test]
@@ -526,7 +668,7 @@ mod tests {
     fn test_category_patterns_all_compile() {
         // categorize_string skips a pattern that fails to compile, so a broken
         // edit would silently drop a category; every pattern must compile.
-        assert_eq!(CATEGORY_PATTERNS.len(), 12);
+        assert_eq!(CATEGORY_PATTERNS.len(), 14);
     }
 
     #[test]

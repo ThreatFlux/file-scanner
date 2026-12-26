@@ -40,6 +40,7 @@ blake3 = "1.8.9"
 
 # String processing
 regex = "1.13.2"
+idna = "1.1.0"
 encoding_rs = "0.8.44"
 
 # Binary parsing
@@ -75,10 +76,11 @@ petgraph = "0.8.3"
 # update could silently bypass the reviewed Wasmtime and RSA requirements.
 yara-x = "=1.25.0"
 
-# Not used by src/ since the repository-integrity module was removed. Kept because it
-# is what links the reviewed, patched libz-sys (scripts/check-native-zlib.py); remove
-# both together.
-git2 = "0.22.0"
+# Links the reviewed, patched native zlib (vendor/libz-sys-1.1.33, guarded by
+# scripts/check-native-zlib.py). Declared directly rather than through git2, which
+# src/ no longer uses, so downstream crates on another git2 release don't hit a
+# `links = "git2"` conflict.
+libz-sys = { version = "1.1.33", default-features = false, features = ["libc"] }
 # HTTP client (tests only)
 reqwest = { version = "0.13.5", features = ["json", "blocking"] }
 
@@ -106,6 +108,9 @@ assert_fs = "1.1.4"
 assert_cmd = "2.2.2"
 rand = "0.10.4"
 libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs"] }
+winx = "0.36.5"
+dunce = "1.0.5"
 tokio-test = "0.4.6"
 wiremock = "0.6.5"
 once_cell = "1.21.4"
@@ -131,7 +136,7 @@ pre-release-replacements = [
 # the library stays `file_scanner`.
 [package]
 name = "threatflux-file-scanner"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.97.1"
 authors = ["File Scanner Project <dev@threatflux.com>"]
@@ -164,6 +169,7 @@ name = "file-scanner"
 path = "src/main.rs"
 
 [dependencies]
+dunce = { workspace = true }
 # ThreatFlux libraries - migrated to crates.io
 threatflux-string-analysis = { version = "1.0.0" }
 threatflux-binary-analysis = { version = "0.4.1", features = ["serde-support"] }
@@ -191,6 +197,7 @@ object = { workspace = true }
 
 # String extraction
 regex = { workspace = true }
+idna = { workspace = true }
 encoding_rs = { workspace = true }
 
 # Digital signature verification
@@ -221,7 +228,7 @@ yara-x = { workspace = true }
 walkdir = { workspace = true }
 
 # Links the reviewed native zlib; see the workspace entry.
-git2 = { workspace = true }
+libz-sys = { workspace = true }
 
 # Archive analysis
 cfb = { workspace = true }
@@ -233,17 +240,22 @@ tar = { workspace = true }
 quick-xml = { workspace = true }
 base64 = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# `--isolation bwrap`: setrlimit and close_range between fork and exec of the
-# sandbox (src/isolation.rs). Already in the tree; same pinned version.
+# Private input copies bind MCP analysis and cache keys to identical bytes.
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Nonblocking file admission and Linux sandbox setup (src/isolation.rs).
 libc = { workspace = true }
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winx = { workspace = true }
 
 [dev-dependencies]
 # The SDK client, compiled only for tests (in-process MCP tests).
 rmcp = { workspace = true, features = ["client"] }
 # `ServiceExt::oneshot` drives the axum Router in-process.
 tower = { workspace = true, features = ["util"] }
-tempfile = { workspace = true }
 mockall = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
@@ -255,7 +267,6 @@ predicates = { workspace = true }
 assert_fs = { workspace = true }
 assert_cmd = { workspace = true }
 rand = { workspace = true }
-libc = { workspace = true }
 tokio-test = { workspace = true }
 reqwest = { workspace = true }
 wiremock = { workspace = true }

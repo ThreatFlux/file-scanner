@@ -1580,17 +1580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "git2"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
-dependencies = [
- "bitflags",
- "libc",
- "libgit2-sys",
-]
-
-[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2191,18 +2180,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libgit2-sys"
-version = "0.19.0+2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
-dependencies = [
- "cc",
- "libc",
- "libz-sys",
- "pkg-config",
-]
 
 [[package]]
 name = "libm"
@@ -4203,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "threatflux-file-scanner"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "addr2line 0.27.1",
  "anyhow",
@@ -4216,13 +4193,15 @@ dependencies = [
  "cfb",
  "clap",
  "criterion",
+ "dunce",
  "encoding_rs",
  "flate2",
- "git2",
  "goblin",
  "hyper",
+ "idna",
  "jiff",
  "libc",
+ "libz-sys",
  "md-5 0.11.0",
  "memmap2",
  "mockall",
@@ -4239,6 +4218,7 @@ dependencies = [
  "ring",
  "rmcp",
  "rstest",
+ "rustix",
  "schemars",
  "serde",
  "serde-saphyr",
@@ -4260,6 +4240,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "walkdir 3.1.1",
+ "winx",
  "wiremock",
  "yara-x",
  "zip",
@@ -5298,6 +5279,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winx"
+version = "0.36.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
+dependencies = [
+ "bitflags",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

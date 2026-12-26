@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+mod build_info;
+pub use build_info::BuildIdentity;
+
 // ThreatFlux binary analysis imports
 use threatflux_binary_analysis::{
     Architecture as TfArch, BinaryAnalyzer, BinaryFormat as TfFormat,
@@ -17,6 +20,9 @@ pub struct BinaryInfo {
     pub format: String,
     pub architecture: String,
     pub compiler: Option<String>,
+    /// Self-reported build record from the selected native image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildIdentity>,
     pub linker: Option<String>,
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<String>,
@@ -385,6 +391,21 @@ fn parse_binary_buffer(path: &Path, buffer: Vec<u8>) -> Result<BinaryInfo> {
 
 /// Parse a thin native image (ELF, PE or Mach-O).
 fn parse_native_buffer(buffer: &[u8]) -> Result<BinaryInfo> {
+    let mut info = parse_native_image(buffer)?;
+    if matches!(info.format.as_str(), "ELF" | "PE" | "Mach-O") {
+        if let Some(build) = build_info::read_go_build(buffer) {
+            info.compiler = Some(build.compiler.clone());
+            // The format-based Apple LD guess is unreliable for Go binaries.
+            if info.linker.as_deref() == Some("Apple LD") {
+                info.linker = None;
+            }
+            info.build = Some(build);
+        }
+    }
+    Ok(info)
+}
+
+fn parse_native_image(buffer: &[u8]) -> Result<BinaryInfo> {
     // A thin Mach-O is scanned first: goblin's export-trie and bind-opcode
     // walks (also run inside the vendored analyzer) recurse on, or allocate
     // from, numbers in the file.

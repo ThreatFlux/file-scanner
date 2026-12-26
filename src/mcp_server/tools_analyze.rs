@@ -6,6 +6,7 @@
 //! cache, the side effects the REST routes depend on, and the output budget.
 
 mod compare;
+mod insights;
 mod inspect;
 mod isolated;
 mod llm;
@@ -32,6 +33,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::insights::Profile;
 use self::sections::{Ctx, Engine, Failure, Options, Planned, ANALYSES};
 use super::{
     output::{
@@ -39,6 +41,7 @@ use super::{
         DEFAULT_LIMIT,
     },
     paths::Expect,
+    snapshot::{Admission, Snapshot},
     state::mark_section,
     FileScannerMcp,
 };
@@ -51,7 +54,7 @@ use crate::{
     disassembly::{disassemble_binary, DisassemblyResult},
     entropy_analysis::{analyze_entropy, EntropyAnalysis},
     function_analysis::{analyze_symbols, SymbolTable},
-    hash::{calculate_all_hashes, calculate_sha256_only, Hashes},
+    hash::{calculate_all_hashes, Hashes},
     hexdump::{format_hex_dump_text, generate_hex_dump, HexDumpOptions},
     metadata::FileMetadata,
     signature::verify_signature_with,
@@ -65,10 +68,10 @@ pub const MAX_HEX_DUMP_BYTES: usize = 1024 * 1024;
 /// Most bytes one `analyze_file` hex dump covers; read_hex pages further.
 pub const ANALYZE_HEX_DUMP_MAX: usize = 4096;
 
-const ANALYZE_FILE_DESCRIPTION: &str = "START HERE. Triage overview of a file: size, type, mime, \
+const ANALYZE_FILE_DESCRIPTION: &str = "START HERE. Pass profile quick (overview), triage (explained rule scan), deep (enhanced scan, dependencies and behavior) or forensic (full analysis). Offline release matching and embedded build identity are in the overview. File facts include size, type, mime, \
 sha256 and md5, format facts (architecture, compiler, stripped), signature state, entropy headline, \
 counts of strings, functions and imports, the most telling categorized strings (URLs, IPs, paths, \
-secrets), and `next_steps` naming the exact call for each deeper analysis. With no section \
+secrets), and `next_steps` naming the exact call for each deeper analysis. With no profile or section \
 named it never runs the heavy analyses. Name sections (`sections: [\"symbols\", \"vulnerabilities\"]`, \
 or the boolean flags, or `all: true`) to run them: each one is computed in full, cached by the \
 file's SHA-256, and returned as a SUMMARY (headline numbers, top few items, total counts); `all: true` \
@@ -85,7 +88,7 @@ query_analysis to dig in, llm_analyze_file for a YARA-oriented digest, or yara_s
 
 const QUERY_ANALYSIS_DESCRIPTION: &str = "Dig into one section of a file: page and filter its \
 lists. Call analyze_file first (its `next_steps` name the section and list to ask for). Sections \
-and lists: strings (strings; filter = substring or regex on the text, category = URL | IP Address | \
+and lists: strings (strings in file order or highlights ranked by relevance; filter = substring or regex on the text, category = URL | IP Address | \
 Email | Password | API Key | Secret/Token | File Path | ..., encoding = ascii | utf16le | utf16be; \
 every row has offset, encoding, value, category), binary_info (sections, imports, exports), symbols \
 (functions, imports, exports, global_variables, cross_references), control_flow (functions: one \
@@ -93,7 +96,7 @@ summary row per function), vulnerabilities, code_quality (functions, quality_iss
 (dependencies, compliance_issues), entropy (sections, high_entropy_regions), disassembly (functions, \
 instructions, suspicious_patterns; one function at a time via `filter`), call_graph (functions, edges, \
 unreachable_functions), taint (flows, vulnerabilities, sources, sinks, sanitizers), threats and \
-enhanced_threats (matches, indicators), behavioral (findings, plus each group), yara_indicators. The answer is `{items, \
+enhanced_threats (matches, indicators, evidence; enhanced also has engine_matches and engine_evidence), behavioral (findings, plus each group), yara_indicators. The answer is `{items, \
 total, returned, offset, next_offset, cache}`: `total` counts the rows that match, `next_offset` asks \
 for the next page. A section the file's cache already holds is answered at once (`cache: \"hit\"`); \
 otherwise it is computed and cached (`cache: \"miss\"`). Rows are compact; `detail: true` returns the \
@@ -233,6 +236,14 @@ impl FileScannerMcp {
 
 /// The sections an `analyze_file` call asks for, in result order.
 fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> {
+    if let Some(digest) = &args.expected_sha256 {
+        if !super::provenance::is_sha256(digest) {
+            return Err(
+                "expected_sha256 must contain exactly 64 hexadecimal digits for the file itself."
+                    .into(),
+            );
+        }
+    }
     let all = args.all.unwrap_or(false);
     let flag = |name: &str| {
         match name {
@@ -260,6 +271,7 @@ fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> 
     };
     let dump_asked = args.hex_dump.unwrap_or(false)
         || all
+        || args.profile == Some(Profile::Forensic)
         || args
             .sections
             .iter()
@@ -283,11 +295,18 @@ fn requested_names(args: &AnalyzeFileArgs) -> Result<Vec<&'static str>, String> 
         };
         named.push(found);
     }
-    Ok(ANALYSES
+    let selected: Vec<_> = ANALYSES
         .iter()
         .copied()
         .filter(|name| all || flag(name) || named.contains(name))
-        .collect())
+        .collect();
+    if let Some(profile) = args.profile {
+        if !selected.is_empty() {
+            return Err("Choose a profile or explicit sections, flags or all. Remove profile to select individual analyses.".into());
+        }
+        return Ok(profile.sections().to_vec());
+    }
+    Ok(selected)
 }
 
 /// A section summary as scalars and list lengths only: arrays become
@@ -307,7 +326,9 @@ fn counts_only(section: &Value) -> Value {
             Value::Array(items) => {
                 out.insert(format!("{key}_count"), items.len().into());
             }
-            Value::String(text) if text.len() > 60 => {}
+            // A large-file overview may omit signatures altogether. Forensic
+            // assessment then relies on the status in this reduced section.
+            Value::String(text) if text.len() > 60 && key != "verification_status" => {}
             Value::Object(inner) => {
                 // The size of a nested `{count, sample}` list.
                 if let Some(count) = inner.get("count").filter(|c| c.is_number()) {
@@ -339,22 +360,20 @@ fn mtime_ns_of(meta: &std::fs::Metadata) -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Resolve and hash the file of a call. `Err` is a finished tool error.
+/// Resolve the admitted file once. Every section, even a targeted rescan,
+/// reads the private copy whose bytes produced the cache key.
 async fn identify(
     server: &FileScannerMcp,
     raw_path: &str,
-    expect: Expect,
-) -> Result<(PathBuf, String, u64, u128), Box<CallToolResult>> {
-    let path = server
-        .state
-        .resolve_path(raw_path, "File", expect)
+) -> Result<Snapshot, Box<CallToolResult>> {
+    let admitted = Admission::new(&server.state.path_policy(), raw_path)
         .map_err(|m| Box::new(tool_error(m)))?;
-    let sha256 = calculate_sha256_only(&path)
+    server
+        .state
+        .run_blocking("capture input", move || Snapshot::capture(admitted))
         .await
-        .map_err(|error| Box::new(tool_error(format!("Cannot read {raw_path}: {error:#}"))))?;
-    let meta = std::fs::metadata(&path)
-        .map_err(|error| Box::new(tool_error(format!("Cannot read {raw_path}: {error}"))))?;
-    Ok((path, sha256, meta.len(), mtime_ns_of(&meta)))
+        .and_then(|result| result)
+        .map_err(|m| Box::new(tool_error(m)))
 }
 
 impl FileScannerMcp {
@@ -379,6 +398,11 @@ impl FileScannerMcp {
         // never an analysis in this process. The path is not resolved, stat'ed
         // or opened here: the sandbox admits it by one descriptor.
         if self.state.sandbox().is_some() {
+            if request.expected_sha256.is_some() || request.profile.is_some() {
+                return tool_error(
+                    "Isolation supports only sections: [\"metadata\"]. Compare its sha256 locally.",
+                );
+            }
             return self
                 .run_isolated_analyze_file(&raw_path, &names, budget, &raw_args, started)
                 .await;
@@ -392,6 +416,9 @@ impl FileScannerMcp {
         };
 
         if path.is_dir() {
+            if request.expected_sha256.is_some() || request.profile.is_some() {
+                return tool_error("Profiles and expected_sha256 take one file. Omit them to list a directory, then pass one listed file_path.");
+            }
             let recursive = request.recursive.unwrap_or(false);
             // The path policy is applied entry by entry while the table walks
             // (see `triage::table`), not by a whole-tree pass first.
@@ -463,18 +490,24 @@ impl FileScannerMcp {
                 ));
             }
         }
-        let (path, sha256, file_size, mtime_ns) =
-            match identify(self, &raw_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let input = match identify(self, &raw_path).await {
+            Ok(input) => input,
+            Err(error) => return *error,
+        };
+        let stat = input.stat.clone();
+        let sha256 = input.sha256.clone();
+        let file_size = stat.len();
+        let mtime_ns = mtime_ns_of(&stat);
         let options = Options {
             min: request
                 .min_string_length
                 .unwrap_or(sections::DEFAULT_MIN_STRING),
             hex_size,
             hex_offset: absolute_offset(request.hex_dump_offset.unwrap_or(0), file_size),
-            arch: sections::resolve_arch(&path, sections::arch_option(request.arch.as_deref())),
+            arch: sections::resolve_arch(
+                &input.data,
+                sections::arch_option(request.arch.as_deref()),
+            ),
         };
         if names.contains(&"hex_dump") && file_size > 0 && options.hex_offset >= file_size {
             return tool_error(format!(
@@ -495,21 +528,21 @@ impl FileScannerMcp {
         .collect();
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let file_path = input.display.clone();
         let sha = sha256.clone();
         let outcome = self
             .state
             .run_blocking("analyze_file", move || {
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
-                let mut engine =
-                    Engine::new(state.section_cache(), &sha, ctx, state.cache_enabled());
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
+                let mut engine = Engine::new(state.section_cache(), ctx, state.cache_enabled());
+                input.verify_source()?;
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let mut tracker_source: Option<Arc<Value>> = None;
                 let mut value;
-                if names.is_empty() {
+                if names.is_empty() || request.profile.is_some() {
                     let overview = sections::overview(
                         &mut engine,
-                        &path,
+                        &input.data,
                         &file_path,
                         file_size,
                         &sha,
@@ -518,6 +551,34 @@ impl FileScannerMcp {
                     );
                     tracker_source = overview.strings;
                     value = Value::Object(overview.value);
+                    if let Some(profile) = request.profile {
+                        value["profile"] = serde_json::json!(profile);
+                        for name in &names {
+                            let planned = sections::plan(name, &options, &file_path, mtime_ns);
+                            match engine.load(&planned) {
+                                Ok(section) => {
+                                    if *name == "strings" && tracker_source.is_none() {
+                                        // The overview omits expensive sections on large
+                                        // files. Forensic still collects them for the session.
+                                        tracker_source = Some(Arc::clone(&section));
+                                    }
+                                    insights::include_section(&mut value, profile, name, &section);
+                                }
+                                Err(Failure::Error(message)) => {
+                                    value["errors"][name] = message.into()
+                                }
+                                Err(Failure::NotApplicable(message)) => {
+                                    value["notes"][name] = message.into()
+                                }
+                            }
+                        }
+                    }
+                    insights::enrich(
+                        &mut value,
+                        &state.config().releases,
+                        request.expected_sha256.as_deref(),
+                    );
+                    insights::fit_profile(&mut value, budget);
                 } else {
                     let mut out = serde_json::Map::new();
                     out.insert("file_path".into(), file_path.clone().into());
@@ -573,6 +634,9 @@ impl FileScannerMcp {
                         out.insert("next_steps".into(), steps.into());
                     }
                     value = Value::Object(out);
+                    if let Some(expected) = &request.expected_sha256 {
+                        value["expected_sha256_match"] = expected.eq_ignore_ascii_case(&sha).into();
+                    }
                     // Many sections at a small budget: keep every section but
                     // as counts only, so the answer stays structured.
                     let fits = serde_json::to_string(&value).map_or(0, |t| t.len()) <= budget;
@@ -614,12 +678,24 @@ impl FileScannerMcp {
                     )
                     .into();
                 }
-                let strings = tracker_source.as_deref().map(sections::tracker_strings);
+                input.verify_source()?;
+                if let Some(section) = tracker_source {
+                    if let Err(error) = super::tools_services::track_analyzed_strings(
+                        state.section_cache(),
+                        &state.string_tracker(),
+                        Some(&input),
+                        &file_path,
+                        &sha,
+                        &sections::tracker_strings(&section),
+                    ) {
+                        eprintln!("String indexing skipped values outside tracker bounds: {error}");
+                    }
+                }
                 let entry = value.clone();
-                Ok((render(value, budget), entry, strings))
+                Ok((render(value, budget), entry))
             })
             .await;
-        let (text, entry, strings) = match outcome {
+        let (text, entry) = match outcome {
             Err(crash) => return tool_error(crash),
             Ok(Err(message)) => return tool_error(message),
             Ok(Ok(done)) => done,
@@ -628,10 +704,10 @@ impl FileScannerMcp {
             .record_analyze_file(
                 &raw_args,
                 &raw_path,
-                strings,
+                None,
                 entry,
                 &sha256,
-                (file_size, None),
+                (file_size, Some(&stat)),
                 started,
             )
             .await;
@@ -644,6 +720,15 @@ impl FileScannerMcp {
             Ok(parsed) => parsed,
             Err(message) => return tool_error(message),
         };
+        let (literal, expression) = match super::string_filters::filters(
+            request.query.as_deref(), request.filter.as_deref(), request.regex.as_ref(),
+        ) {
+            Ok((Some(_), Some(_))) => return tool_error("query_analysis takes one matcher. Pass regex alone, or use search_strings for a substring and a separate pattern."),
+            Ok(parts) => parts,
+            Err(message) => return tool_error(message),
+        };
+        let filter = literal.or(expression).map(str::to_owned);
+        let use_regex = expression.is_some();
         let section = request.section.trim().to_lowercase().replace('-', "_");
         let Some(name) = ANALYSES.iter().copied().find(|a| *a == section) else {
             return tool_error(format!(
@@ -675,27 +760,46 @@ impl FileScannerMcp {
                 ));
             }
         }
-        let (path, sha256, _size, mtime_ns) =
-            match identify(self, &request.file_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let input = match identify(self, &request.file_path).await {
+            Ok(input) => input,
+            Err(error) => return *error,
+        };
+        if request
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&input.sha256))
+        {
+            return tool_error("The file does not match expected_sha256. Run analyze_file again before querying its evidence.");
+        }
+        // An alias can resolve to identical bytes under a different extension.
+        // Require the original routing decision before reading any cached rows.
+        if request
+            .expected_parser_class
+            .as_deref()
+            .is_some_and(|expected| expected != sections::name_class(&input.data))
+        {
+            return tool_error("The file does not match expected_parser_class. Run analyze_file again before querying its evidence.");
+        }
+        let mtime_ns = mtime_ns_of(&input.stat);
         let options = Options {
             min: request
                 .min_string_length
                 .unwrap_or(sections::DEFAULT_MIN_STRING),
-            arch: sections::resolve_arch(&path, sections::arch_option(request.arch.as_deref())),
+            arch: sections::resolve_arch(
+                &input.data,
+                sections::arch_option(request.arch.as_deref()),
+            ),
             ..Options::default()
         };
         let state = Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let file_path = input.display.clone();
         let outcome = self
             .state
             .run_blocking("query_analysis", move || {
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
                 let mut engine =
-                    Engine::new(state.section_cache(), &sha256, ctx, state.cache_enabled());
+                    Engine::new(state.section_cache(), ctx, state.cache_enabled());
                 sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let planned = sections::plan(name, &options, &file_path, mtime_ns);
                 let section = engine.load(&planned).map_err(|failure| match failure {
@@ -707,8 +811,8 @@ impl FileScannerMcp {
                 })?;
                 let params = query::Params {
                     list: request.list.as_deref(),
-                    filter: request.filter.as_deref(),
-                    regex: request.regex.unwrap_or(false),
+                    filter: filter.as_deref(),
+                    regex: use_regex,
                     category: request.category.as_deref(),
                     encoding: request.encoding.as_deref(),
                     offset: request.offset.unwrap_or(0),
@@ -722,7 +826,8 @@ impl FileScannerMcp {
                 let narrowed = params.filter.is_some_and(|f| !f.is_empty())
                     || params.category.is_some()
                     || params.encoding.is_some();
-                if name == "strings"
+                let raw_list = name == "strings" && params.list != Some("highlights");
+                if raw_list
                     && narrowed
                     && section.get("truncated").and_then(Value::as_bool) == Some(true)
                 {
@@ -731,7 +836,7 @@ impl FileScannerMcp {
                         only: Some(&accept),
                         ..Default::default()
                     };
-                    let scan = crate::strings::scan_strings_limited(&path, options.min, &limits)
+                    let scan = crate::strings::scan_strings_limited(&input.data, options.min, &limits)
                         .map_err(|e| format!("{e:#}"))?;
                     let value = serde_json::to_value(&scan).map_err(|e| e.to_string())?;
                     section = Arc::new(value);
@@ -762,7 +867,7 @@ impl FileScannerMcp {
                         value["unfiltered_total"] = section["total_count"].clone();
                         value["strings_in_file"] = section["total_count"].clone();
                     }
-                    if name == "strings"
+                    if raw_list
                         && !rescanned
                         && section.get("truncated").and_then(Value::as_bool) == Some(true)
                     {
@@ -818,7 +923,16 @@ impl FileScannerMcp {
                         }
                         .into();
                     }
+                    if name == "strings" && value["total"] == 0 && narrowed {
+                        value["hint"] = "No matching string. Try a shorter substring without anchors, category or encoding filters. Inspect the ranked strings first.".into();
+                        value["next_steps"] = serde_json::json!([{
+                            "tool": "query_analysis", "arguments":{"file_path":file_path,"expected_sha256":input.sha256,"section":"strings","list":"highlights","min_string_length": options.min},
+                            "gives":"available categories and ranked evidence"
+                        }]);
+                    }
                     value["file_path"] = file_path.clone().into();
+                    input.verify_source()?;
+                    value["sha256"] = input.sha256.clone().into();
                     value["cache"] = cache_state.into();
                     if let Some(note) = &cache_note {
                         value["cache_note"] = note.clone().into();
@@ -877,6 +991,93 @@ mod tests {
         state::{ServerState, StateConfig, ENTRY_RESULT_MAX_BYTES},
         FileScannerMcp,
     };
+
+    #[test]
+    fn review_forensic_keeps_rejection_when_the_overview_skips_signatures() {
+        use crate::mcp_server::provenance::ReleaseCatalog;
+        let status =
+            "Malformed: the PE security directory announces a certificate table beyond the file";
+        let summary = super::sections::summarize(
+            "signatures",
+            &json!({
+                "is_signed":false, "verification_status":status, "signature_type":"Authenticode"
+            }),
+        );
+        let mut report = json!({"profile":"forensic", "signatures":super::counts_only(&summary),
+                                "threats":{"threat_level":"Clean"}});
+        super::insights::enrich(&mut report, &ReleaseCatalog::default(), None);
+        super::insights::fit_profile(&mut report, 4000);
+        assert_eq!(report["trust"]["signature_status"], status);
+        assert_eq!(report["assessment"]["verdict"], "review");
+    }
+
+    #[tokio::test]
+    async fn review_retire_old_entropy_classification() {
+        let key = super::sections::plan("entropy", &super::Options::default(), "sample", 0).key;
+        assert_ne!(key, "entropy:r2");
+    }
+
+    #[tokio::test]
+    async fn review_sidecar_appearing_after_planning_never_enters_the_shared_cache() {
+        use super::{sections, Ctx, Engine, Options, Snapshot};
+        use crate::mcp_server::state::SectionCache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, "sample").unwrap();
+        let input = Snapshot::capture(
+            super::Admission::new(&Default::default(), path.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = sections::plan("signatures", &options, path.to_str().unwrap(), 0);
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, true);
+        let sidecar = dir.path().join("sample.sig");
+        // A directory is classified without invoking an external verifier.
+        std::fs::create_dir(&sidecar).unwrap();
+        let first = engine.load(&planned).unwrap();
+        assert!(
+            first["verification_status"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+                || first["verification_status"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Not checked")
+        );
+        std::fs::remove_dir(sidecar).unwrap();
+        assert!(cache.get(&input.sha256, &planned.key).is_none());
+        let second = engine.load(&planned).unwrap();
+        assert_eq!(second["verification_status"], "No signature found");
+    }
+
+    #[tokio::test]
+    async fn review_replaced_file_cannot_populate_the_original_digest_cache() {
+        use super::{sections, Ctx, Engine, Options};
+        use crate::mcp_server::state::SectionCache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        std::fs::write(&path, "first version").unwrap();
+        let sha = crate::hash::calculate_sha256_only(&path).await.unwrap();
+        let cache = SectionCache::default();
+        let runtime = tokio::runtime::Handle::current();
+        let options = Options::default();
+        let planned = sections::plan("strings", &options, "input", 0);
+        let input = super::Snapshot::capture(
+            super::Admission::new(&Default::default(), path.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let ctx = Ctx::new(&input, &runtime, options, Default::default());
+        let mut engine = Engine::new(&cache, ctx, true);
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "other version").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(engine.load(&planned).is_err());
+        assert!(cache.get(&sha, &planned.key).is_none());
+    }
 
     fn sample(name: &str) -> String {
         format!("{}/test_programs/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -1076,6 +1277,14 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeFileArgs {
     #[schemars(
+        description = "Single file preset: quick (overview), triage (overview plus explained built-in rule matches), deep (enhanced threats, dependencies and behavior), forensic (all sections, compact counts). Omit when selecting explicit sections."
+    )]
+    pub profile: Option<Profile>,
+    #[schemars(
+        description = "Optional known SHA-256 of the individual file, 64 hex digits. Separate from the operator's release catalog."
+    )]
+    pub expected_sha256: Option<String>,
+    #[schemars(
         description = "Absolute path of the file to analyze (a leading ~/ is expanded). A directory returns a paged triage table, one row per file"
     )]
     pub file_path: String,
@@ -1163,6 +1372,14 @@ pub struct AnalyzeFileArgs {
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryAnalysisRequest {
+    #[schemars(
+        description = "Require the SHA-256 from analyze_file so that paging and evidence refer to the same bytes"
+    )]
+    pub expected_sha256: Option<String>,
+    #[schemars(
+        description = "Keep the native filename classification from an imports link (content, java-archive or java-class) when paging"
+    )]
+    pub expected_parser_class: Option<String>,
     #[schemars(description = "Absolute path of the file (a leading ~/ is expanded)")]
     pub file_path: String,
     #[schemars(
@@ -1170,22 +1387,27 @@ pub struct QueryAnalysisRequest {
     )]
     pub section: String,
     #[schemars(
-        description = "List inside the section (default: its main list; see the description)"
+        description = "List inside the section. For strings, choose highlights for ranked excerpts or strings for raw rows in file order (default)."
     )]
     pub list: Option<String>,
     #[schemars(
         description = "Keep only rows containing this text (case-insensitive), or matching it when regex is true. For strings it is matched against the string's text"
     )]
     pub filter: Option<String>,
-    #[schemars(description = "Treat filter as a regular expression (default false)")]
-    pub regex: Option<bool>,
+    #[schemars(description = "Alias for filter, as in search_strings")]
+    pub query: Option<String>,
+    #[schemars(
+        description = "Pass a pattern string, or true to treat filter or query as a Rust regex"
+    )]
+    pub regex: Option<super::string_filters::Pattern>,
     #[schemars(
         description = "Keep only rows of this category (strings: URL, IP Address, Email, ...; vulnerabilities: category or severity; others: their type field)"
     )]
     pub category: Option<String>,
     #[schemars(description = "Strings only: ascii, utf16le or utf16be")]
     pub encoding: Option<String>,
-    #[schemars(description = "Strings only: minimum string length (default 4)")]
+    #[serde(alias = "min_length")]
+    #[schemars(description = "Strings only: minimum string length (default 4, alias min_length)")]
     pub min_string_length: Option<usize>,
     #[schemars(description = "Rows to skip (default 0)")]
     pub offset: Option<usize>,

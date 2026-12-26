@@ -135,6 +135,9 @@ impl McpTransportServer {
                 );
             }
         }
+        // process::exit skips destructors, including snapshots held by a
+        // worker that is still blocked after the SDK stops draining.
+        crate::mcp_server::cleanup_before_exit().await;
         {
             use std::io::Write;
             let _ = std::io::stdout().flush();
