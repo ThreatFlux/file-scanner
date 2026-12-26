@@ -1357,7 +1357,8 @@ Links are never followed. The decompressed limits are 32 MiB for control and 1 G
 normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
 Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that a build
-script includes or declares as modules are rated like the script. The checks use text heuristics. Lockfiles and package identities are unverified claims.
+script includes or declares as modules are rated like the script. The checks use text heuristics. Lockfiles and
+package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
 counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and ordinary source
 scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never receive whole-file hashes.

@@ -393,3 +393,16 @@ fn finding_totals_count_the_rows_that_are_not_listed() {
     assert_eq!(report.findings_total, MAX_FINDINGS + 7);
     assert!(report.findings_truncated);
 }
+
+#[test]
+fn control_entries_behind_the_end_do_not_replace_the_metadata() {
+    let mut control = tar(&[("control", CONTROL.as_bytes(), 0o644)]);
+    control.extend(tar(&[("control", b"Package: other\n", 0o644)]));
+    let mut bytes = start();
+    append_ar(&mut bytes, "control.tar", &control);
+    append_ar(&mut bytes, "data.tar", &tar(&[("a", b"x", 0o644)]));
+    let report = analyze_deb_package(save(&bytes).path()).unwrap();
+    assert_eq!(report.package, "fixture");
+    assert!(!report.complete);
+    assert_eq!(report.payload.skipped_files, 1);
+}

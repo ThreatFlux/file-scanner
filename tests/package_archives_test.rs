@@ -181,6 +181,9 @@ async fn package_overviews_route_to_cached_paged_reports() {
             .unwrap_or_else(|| panic!("no {tool} step in {overview}"));
         let summary = call(&client, tool, step["arguments"].clone(), false).await;
         assert_eq!(summary["cache"], "miss");
+        for step in summary["next_steps"].as_array().unwrap() {
+            assert!(step["gives"].is_string(), "{step}");
+        }
         assert_eq!(summary["package"], "demo");
         assert_eq!(summary["counts"]["dependencies"], 2);
         assert_eq!(summary["counts"]["files"], 3);
@@ -198,6 +201,8 @@ async fn package_overviews_route_to_cached_paged_reports() {
             )
             .await;
             assert_eq!(listed["total"], summary["counts"]["findings"]);
+            assert_eq!(listed["package_findings_total"], 0);
+            assert_eq!(listed["package_findings_truncated"], false);
             let rows = listed["items"].as_array().unwrap();
             assert!(rows.iter().any(
                 |row| row["kind"] == "script" && row["finding"]["category"] == "download-exec"

@@ -322,6 +322,8 @@ impl EntryRecords {
                 && !header.entry_type().is_gnu_sparse()
                 && header.as_bytes()[345..500].iter().any(|&b| b != 0));
         if let Some(name) = self.sparse_name.take() {
+            // Some readers take the plain record when the two differ.
+            self.ambiguous |= self.path.as_ref().is_some_and(|path| *path != name);
             self.path = Some(name);
         }
         stored
@@ -1366,8 +1368,11 @@ mod tests {
         let entry = tar_of(&[("stored", b"x")], true);
         let mut two = record("path", "one");
         two.extend(record("path", "two"));
+        let mut sparse = record("GNU.sparse.name", "one");
+        sparse.extend(record("path", "../../two"));
         for records in [
             two,
+            sparse,
             record("path", ""),
             record("path", "one\0two"),
             record("path", "directory/"),

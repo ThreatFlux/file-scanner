@@ -462,7 +462,11 @@ pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
     let complete =
         payload.complete && layout_ok && !inventory.incomplete && scan_complete(&loaded, has_gaps);
     let risk_level = risk_level(&findings, &inventory, &payload, complete);
-    let findings_total = findings.len();
+    // The loader keeps only the first unsafe entries and counts them all.
+    let unlisted = loaded
+        .unsafe_findings_total
+        .saturating_sub(loaded.unsafe_entries.len());
+    let findings_total = findings.len() + unlisted;
     findings.truncate(MAX_FINDINGS);
     Ok(CargoAnalysis {
         name: main.name,

@@ -4209,6 +4209,9 @@ fn renaming_entries(path: &str, body: &str) -> Vec<(&'static str, Entries)> {
         entries.extend(regular("notes.txt"));
         cases.push(("resolve it differently", entries));
     }
+    let mut entries = raw_header("././@LongLink", tar::EntryType::GNULongName, b"\0");
+    entries.extend(regular("notes.txt"));
+    cases.push(("empty GNU long name", entries));
     let mut header = tar::Header::new_old();
     header.set_path("notes.txt").unwrap();
     header.set_size(body.len() as u64);

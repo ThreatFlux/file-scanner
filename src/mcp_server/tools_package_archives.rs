@@ -205,6 +205,10 @@ fn view(full: &Value, request: &Request, package: Package) -> Value {
         request.limit.unwrap_or(DEFAULT_LIMIT),
     );
     value["section"] = json!(section);
+    if matches!(section, Section::Findings) {
+        value["package_findings_total"] = full["findings_total"].clone();
+        value["package_findings_truncated"] = full["findings_truncated"].clone();
+    }
     value["complete"] = full["complete"].clone();
     value["risk_level"] = full["risk_level"].clone();
     value["retryable"] = payload["retryable"].clone();
@@ -257,12 +261,32 @@ fn overview(full: &Value, request: &Request, package: Package) -> (Value, Value,
     let listed = Value::Array(findings.into_iter().map(|(_, finding)| finding).collect());
     let mut counts = json!({});
     let mut steps = Vec::new();
-    for (key, rows) in [
-        ("files", &full["payload"]["files"]),
-        ("findings", &listed),
-        ("dependencies", &full["dependencies"]),
-        ("locked_packages", &full["locked_packages"]),
-        ("vulnerabilities", &full["vulnerabilities"]),
+    for (key, rows, gives) in [
+        (
+            "files",
+            &full["payload"]["files"],
+            "Hashes, YARA matches, script findings and binary details of each file",
+        ),
+        (
+            "findings",
+            &listed,
+            "Findings of the package, its scripts and YARA, by kind",
+        ),
+        (
+            "dependencies",
+            &full["dependencies"],
+            "Declared dependencies and concerns about them",
+        ),
+        (
+            "locked_packages",
+            &full["locked_packages"],
+            "Packages in Cargo.lock",
+        ),
+        (
+            "vulnerabilities",
+            &full["vulnerabilities"],
+            "Matches in the offline advisory subset",
+        ),
     ] {
         if let Some(items) = rows.as_array() {
             counts[key] = items.len().into();
@@ -270,6 +294,7 @@ fn overview(full: &Value, request: &Request, package: Package) -> (Value, Value,
                 steps.push(json!({
                     "tool": package.tool(),
                     "arguments": {"package_path": request.package_path, "section": key},
+                    "gives": gives,
                 }));
             }
         }

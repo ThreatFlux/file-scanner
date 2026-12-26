@@ -101,6 +101,21 @@ fn malformed_spec(alias: &str, name: &str, requirement: Option<&str>, spec: &Val
             .is_some_and(|v| v.as_bool() != Some(true))
 }
 
+/// crates.io may be named explicitly, by its reserved name or an exact index.
+fn names_other_registry(spec: &Value) -> bool {
+    spec.get("registry")
+        .is_some_and(|name| name.as_str() != Some("crates-io"))
+        || spec.get("registry-index").is_some_and(|index| {
+            !matches!(
+                index.as_str(),
+                Some(
+                    "https://github.com/rust-lang/crates.io-index"
+                        | "sparse+https://index.crates.io/"
+                )
+            )
+        })
+}
+
 fn dependency_source(spec: &Value, concerns: &mut Vec<&'static str>) -> &'static str {
     if spec.get("git").is_some() {
         if spec.get("rev").is_none() {
@@ -111,7 +126,7 @@ fn dependency_source(spec: &Value, concerns: &mut Vec<&'static str>) -> &'static
         "path"
     } else if spec.get("workspace").is_some() {
         "workspace"
-    } else if spec.get("registry").is_some() || spec.get("registry-index").is_some() {
+    } else if names_other_registry(spec) {
         concerns.push("alternative registry");
         "other"
     } else {

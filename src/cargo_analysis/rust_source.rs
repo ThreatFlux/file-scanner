@@ -188,6 +188,23 @@ fn raw_string_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// Where a module or file named in `path` may be.
+fn places(path: &str, named: &regex::Captures<'_>) -> Vec<String> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = name.strip_suffix(".rs").unwrap_or(name);
+    let mut places = Vec::new();
+    for parent in [dir.to_owned(), format!("{dir}/{stem}")] {
+        if let Some(module) = named.get(1) {
+            let module = module.as_str();
+            places.push(format!("{parent}/{module}.rs"));
+            places.push(format!("{parent}/{module}/mod.rs"));
+        } else if let Some(file) = named.get(2).or_else(|| named.get(3)) {
+            places.push(super::target_path(&format!("{parent}/{}", file.as_str())));
+        }
+    }
+    places
+}
+
 /// Most module and file names followed from a build script, and the longest
 /// path they are looked up below.
 const MAX_BUILD_NAMES: usize = 2000;
@@ -216,8 +233,6 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
         }
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        let stem = name.strip_suffix(".rs").unwrap_or(name);
         let mut seen = HashSet::new();
         for named in NAMED.captures_iter(&text) {
             let whole = named.get(0).map_or("", |m| m.as_str());
@@ -235,17 +250,7 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
                 );
                 return files;
             }
-            if let Some(module) = named.get(1) {
-                let module = module.as_str();
-                for parent in [dir.to_owned(), format!("{dir}/{stem}")] {
-                    next.push(format!("{parent}/{module}.rs"));
-                    next.push(format!("{parent}/{module}/mod.rs"));
-                }
-            } else if let Some(file) = named.get(2).or_else(|| named.get(3)) {
-                for parent in [dir.to_owned(), format!("{dir}/{stem}")] {
-                    next.push(super::target_path(&format!("{parent}/{}", file.as_str())));
-                }
-            }
+            next.extend(places(&path, &named));
         }
     }
     files

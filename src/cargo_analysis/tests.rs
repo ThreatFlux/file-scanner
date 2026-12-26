@@ -409,3 +409,53 @@ fn a_build_script_with_too_many_modules_covers_every_rust_file() -> Result<()> {
     assert_eq!(report.source_findings[0].severity, "High");
     Ok(())
 }
+
+#[test]
+fn unsafe_entries_the_loader_does_not_keep_are_counted() -> Result<()> {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(MAIN.len() as u64);
+    tar.append_data(&mut header, "demo-1.0.0/Cargo.toml", MAIN.as_bytes())?;
+    for number in 0..60 {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        tar.append_link(&mut header, format!("demo-1.0.0/l{number}"), "Cargo.toml")?;
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("demo.crate");
+    std::fs::write(&path, tar.into_inner()?.finish()?)?;
+    let report = analyze_cargo_package(&path)?;
+    assert_eq!(report.findings_total, 60);
+    assert_eq!(report.findings_returned, 50);
+    assert!(report.findings_truncated);
+    Ok(())
+}
+
+#[test]
+fn an_explicit_crates_io_registry_is_not_an_alternative_one() -> Result<()> {
+    for (registry, hits) in [
+        ("registry='crates-io'", 1),
+        (
+            "registry-index='https://github.com/rust-lang/crates.io-index'",
+            1,
+        ),
+        ("registry-index='sparse+https://index.crates.io/'", 1),
+        ("registry='crates_io'", 0),
+        (
+            "registry-index='https://github.com/rust-lang/crates.io-index.invalid'",
+            0,
+        ),
+    ] {
+        let manifest = format!("{MAIN}[dependencies]\nh2={{ version='=0.4.1', {registry} }}\n");
+        let report = analyze(&[("Cargo.toml", &manifest)])?;
+        assert_eq!(report.vulnerabilities.len(), hits, "{registry}");
+        let other = report.dependencies[0]
+            .concerns
+            .contains(&"alternative registry");
+        assert_eq!(other, hits == 0, "{registry}");
+    }
+    Ok(())
+}

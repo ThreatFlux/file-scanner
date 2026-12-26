@@ -1287,6 +1287,15 @@ fn cut_at_nul(mut name: Vec<u8>) -> Vec<u8> {
     name
 }
 
+fn gnu_name(data: Vec<u8>) -> Result<Vec<u8>> {
+    let name = cut_at_nul(data);
+    anyhow::ensure!(
+        !name.is_empty(),
+        "The tar archive has an empty GNU long name; other tar readers pick different names, so it was refused."
+    );
+    Ok(name)
+}
+
 /// Most bytes of long-name and PAX header data read from one tar. Ordinary
 /// archives hold a few KiB; a bomb of 64 KiB headers is decompressed for
 /// seconds, so past this the listing stops with a note.
@@ -1372,17 +1381,40 @@ pub(crate) fn walk_tar_entries<R: Read>(
         .raw(true);
     let mut walk = TarWalk::default();
     let mut headers = TarHeaders::default();
-    let mut ordinal = 0usize;
     let mut position = TarPosition::default();
-    // Set when the caller has what it wanted: the end is not looked at.
-    let mut stopped = false;
+    let finished = visit_entries(
+        entries,
+        was_cut,
+        &mut headers,
+        &mut position,
+        &mut walk,
+        visit,
+    )?;
+    walk.pax_headers = headers.pax_headers;
+    walk.resumed = position.resumed;
+    if finished {
+        walk.dangling = headers.pending();
+        walk.unterminated =
+            !position.after_end && count.get().saturating_sub(position.expected) < 2 * TAR_BLOCK;
+    }
+    Ok(walk)
+}
+
+/// Returns `false` when the caller has what it wanted before the end.
+fn visit_entries<R: Read>(
+    entries: tar::Entries<'_, R>,
+    was_cut: impl Fn() -> bool,
+    headers: &mut TarHeaders,
+    position: &mut TarPosition,
+    walk: &mut TarWalk,
+    visit: &mut dyn FnMut(TarItem<'_>) -> Result<bool>,
+) -> Result<bool> {
+    let mut ordinal = 0usize;
+    let mut finished = true;
     for entry in entries {
         let mut entry = match entry {
             Ok(entry) => entry,
-            Err(_) if was_cut() => {
-                walk.cut = true;
-                break;
-            }
+            Err(_) if was_cut() => break,
             Err(_) => anyhow::bail!(TAR_DAMAGED),
         };
         let kind = entry.header().entry_type();
@@ -1399,19 +1431,12 @@ pub(crate) fn walk_tar_entries<R: Read>(
         let item = headers.item(ordinal, position.after_end, &mut entry)?;
         ordinal += 1;
         if !visit(item)? {
-            stopped = true;
+            finished = false;
             break;
         }
     }
-    walk.pax_headers = headers.pax_headers;
     walk.cut |= was_cut();
-    walk.resumed = position.resumed;
-    if !stopped {
-        walk.dangling = headers.pending();
-        walk.unterminated =
-            !position.after_end && count.get().saturating_sub(position.expected) < 2 * TAR_BLOCK;
-    }
-    Ok(walk)
+    Ok(finished)
 }
 
 /// Refuse an entry whose type or name field other tar readers interpret in
@@ -1517,13 +1542,13 @@ impl TarHeaders {
                         "The tar archive has two GNU long-name headers in a row; other tar readers pick different names, so it was refused."
                     );
                 }
-                self.long_name = Some(cut_at_nul(data));
+                self.long_name = Some(gnu_name(data)?);
             }
             tar::EntryType::GNULongLink => {
                 if self.long_link.is_some() {
                     anyhow::bail!("Two GNU long-link headers in a row were refused.");
                 }
-                self.long_link = Some(cut_at_nul(data));
+                self.long_link = Some(gnu_name(data)?);
             }
             tar::EntryType::XHeader => self.update_pax(&data)?,
             tar::EntryType::XGlobalHeader => self.global_pax(&data)?,

@@ -263,7 +263,13 @@ impl Scan {
                 item.ordinal < package_scan::MAX_LISTED_ENTRIES && name_bytes <= 8 << 20,
                 "Debian archive exceeds the entry or path budget"
             );
-            self.visit(item, control, &mut names)?;
+            if control && item.after_end {
+                // Never installed: it must not replace or repeat the metadata.
+                self.scanner
+                    .skip(&item.path, "control entry after the end of the archive");
+            } else {
+                self.visit(item, control, &mut names)?;
+            }
             Ok(true)
         })?;
         ensure!(
