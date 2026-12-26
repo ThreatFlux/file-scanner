@@ -248,10 +248,12 @@ fn parent(path: &str) -> &str {
 
 #[derive(Default)]
 struct Scope {
-    directory: String,
+    // Each cfg_attr can add an alternative until the module scope ends.
+    directories: Vec<String>,
+    paths: Vec<String>,
+    unconditional: bool,
     depth: usize,
-    // An explicit directory can replace the entire parent path.
-    modules: Vec<(usize, String)>,
+    modules: Vec<(usize, Vec<String>)>,
 }
 
 impl Scope {
@@ -265,29 +267,31 @@ impl Scope {
                 .is_some_and(|(level, _)| *level == self.depth)
             {
                 if let Some((_, parent)) = self.modules.pop() {
-                    self.directory = parent;
+                    self.directories = parent;
                 }
             }
             self.depth = self.depth.saturating_sub(1);
         }
     }
 
-    fn declare(
-        &mut self,
-        name: &str,
-        inline: bool,
-        override_path: Option<String>,
-        next: &mut Vec<Source>,
-    ) {
+    fn declare(&mut self, name: &str, inline: bool, next: &mut Vec<Source>) {
+        let mut paths = std::mem::take(&mut self.paths);
+        let defaults = !std::mem::take(&mut self.unconditional);
+        let children = self.directories.iter().map(|dir| format!("{dir}/{name}"));
         if inline {
+            if defaults {
+                paths.extend(children);
+            }
             self.depth += 1;
-            let child = override_path.unwrap_or_else(|| format!("{}/{name}", self.directory));
-            let parent = std::mem::replace(&mut self.directory, child);
+            let parent = std::mem::replace(&mut self.directories, paths);
             self.modules.push((self.depth, parent));
-        } else if let Some(path) = override_path {
-            next.push(Source::at(path));
         } else {
-            self.external(name, next);
+            next.extend(paths.into_iter().map(Source::at));
+            if defaults {
+                for child in children {
+                    Self::external(child, next);
+                }
+            }
         }
     }
 
@@ -296,24 +300,29 @@ impl Scope {
         source: &str,
         token: &regex::Captures<'_>,
         argument: &str,
-    ) -> Option<String> {
+        next: &mut Vec<Source>,
+    ) -> Option<()> {
         // include! is relative to its file. Count the opening brace that the
         // declaration match consumed so its closing brace cannot exit a module.
-        let base = if let Some(open) = token.name("open") {
+        if let Some(open) = token.name("open") {
             self.brace(open.as_str());
-            parent(source)
-        } else if self.modules.is_empty() {
-            parent(source)
+            let file = literals::argument(argument)?;
+            next.push(Source::at(resolved_path(parent(source), &file)?));
         } else {
-            &self.directory
-        };
-        let file = literals::argument(argument)?;
-        let path = super::target_path(&format!("{base}/{file}"));
-        (path.len() <= MAX_BUILD_PATH).then_some(path)
+            let file = literals::argument(argument)?;
+            if self.modules.is_empty() {
+                self.paths.push(resolved_path(parent(source), &file)?);
+            } else {
+                for dir in &self.directories {
+                    self.paths.push(resolved_path(dir, &file)?);
+                }
+            }
+            self.unconditional |= token.name("conditional").is_none();
+        }
+        Some(())
     }
 
-    fn external(&self, name: &str, next: &mut Vec<Source>) {
-        let children = format!("{}/{name}", self.directory);
+    fn external(children: String, next: &mut Vec<Source>) {
         next.push(Source {
             path: format!("{children}.rs"),
             children: children.clone(),
@@ -325,6 +334,11 @@ impl Scope {
     }
 }
 
+fn resolved_path(base: &str, file: &str) -> Option<String> {
+    let path = super::target_path(&format!("{base}/{file}"));
+    (path.len() <= MAX_BUILD_PATH).then_some(path)
+}
+
 fn references(
     source: Source,
     text: &str,
@@ -334,10 +348,9 @@ fn references(
     let mut complete = true;
     let code = module_code(text);
     let mut scope = Scope {
-        directory: source.children,
+        directories: vec![source.children],
         ..Scope::default()
     };
-    let mut renamed = None;
     for token in DECLARATION.captures_iter(&code) {
         let span = token.get(0)?;
         if span.len() == 1 {
@@ -346,20 +359,22 @@ fn references(
             scope.brace(span.as_str());
             continue;
         }
-        *remaining = remaining.checked_sub(1)?;
-        if scope.directory.len() + span.len() > MAX_BUILD_PATH {
+        // Charge each possible directory to bound nested conditional paths.
+        *remaining = remaining.checked_sub(scope.directories.len())?;
+        if scope
+            .directories
+            .iter()
+            .any(|dir| dir.len() + span.len() > MAX_BUILD_PATH)
+        {
             return None;
         }
         if let Some(name) = token.name("module") {
             let inline = token.name("ending")?.as_str() == "{";
-            scope.declare(name.as_str(), inline, renamed.take(), next);
-        } else if let Some(resolved) = scope.file(&source.path, &token, &text[span.end()..]) {
-            if token.name("open").is_some() || token.name("conditional").is_some() {
-                next.push(Source::at(resolved));
-            } else {
-                renamed = Some(resolved);
-            }
-        } else {
+            scope.declare(name.as_str(), inline, next);
+        } else if scope
+            .file(&source.path, &token, &text[span.end()..], next)
+            .is_none()
+        {
             // An unresolved expression must not hide later literal includes.
             complete = false;
         }

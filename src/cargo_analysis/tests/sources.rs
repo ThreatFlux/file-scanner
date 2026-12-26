@@ -100,3 +100,39 @@ fn inline_override_is_relative_to_the_containing_source() -> Result<()> {
     assert_network(&report, "src/helper/sibling.rs", "High");
     Ok(())
 }
+
+#[test]
+fn conditional_inline_path_follows_both_directories_until_the_module_ends() -> Result<()> {
+    let build = r#"
+        #[cfg_attr(all(), path = "other")]
+        mod inline {
+            pub mod helper;
+            #[path = "extra"] mod child;
+        }
+        mod sibling;
+    "#;
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("build.rs", build),
+        ("other/helper.rs", NETWORK),
+        ("inline/helper.rs", NETWORK),
+        ("other/extra", NETWORK),
+        ("inline/extra", NETWORK),
+        ("sibling.rs", NETWORK),
+        ("other/sibling.rs", NETWORK),
+        ("inline/sibling.rs", NETWORK),
+    ])?;
+    assert!(report.complete, "{:?}", report.notes);
+    for path in [
+        "other/helper.rs",
+        "inline/helper.rs",
+        "other/extra",
+        "inline/extra",
+        "sibling.rs",
+    ] {
+        assert_network(&report, path, "High");
+    }
+    assert_network(&report, "other/sibling.rs", "Low");
+    assert_network(&report, "inline/sibling.rs", "Low");
+    Ok(())
+}

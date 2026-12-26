@@ -1369,8 +1369,9 @@ normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It check
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
 Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that
 a build script or procedural macro includes or declares as modules receive compile-time checks.
-Literal paths and static `concat!` expressions are resolved without executing macros. Dynamic paths
-or traversal limits make the scan incomplete and trigger conservative scoring for Rust sources.
+Literal paths and static `concat!` expressions are resolved without executing macros. For conditional
+module paths, the scanner checks both the default and alternate locations. Dynamic paths or traversal
+limits make the scan incomplete and trigger conservative scoring for Rust sources.
 The checks use text heuristics. Lockfiles and package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
 counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and
