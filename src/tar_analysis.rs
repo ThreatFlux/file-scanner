@@ -238,6 +238,134 @@ fn read_block<S: Read>(
     Ok(got)
 }
 
+/// The records before an entry that change its name, link target or size.
+#[derive(Default)]
+struct EntryRecords {
+    path: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    size: Option<u64>,
+    /// The name GNU tar, dpkg-deb and Python write a sparse file to.
+    sparse_name: Option<Vec<u8>>,
+    /// The size of a sparse file once extracted.
+    sparse_size: Option<u64>,
+    sparse: bool,
+    /// Tar readers resolve these records in different ways.
+    ambiguous: bool,
+    /// A record was read and the entry it describes has not come.
+    pending: bool,
+}
+
+impl EntryRecords {
+    fn set_path(&mut self, value: Vec<u8>) {
+        self.ambiguous |= self.path.is_some();
+        self.path = Some(value);
+    }
+
+    fn set_link(&mut self, value: Vec<u8>) {
+        self.ambiguous |= self.link.is_some();
+        self.link = Some(value);
+    }
+
+    fn read_pax(&mut self, data: &[u8]) {
+        // Within one header the last record of a name wins everywhere.
+        let mut local = Self::default();
+        for extension in tar::PaxExtensions::new(data) {
+            let Ok(extension) = extension else {
+                self.ambiguous = true;
+                break;
+            };
+            let value = extension.value_bytes();
+            let number = || extension.value().ok().and_then(|v| v.parse().ok());
+            match extension.key() {
+                Ok("path") => local.path = Some(value.to_vec()),
+                Ok("linkpath") => local.link = Some(value.to_vec()),
+                Ok("size") => {
+                    self.size = number();
+                    self.ambiguous |= self.size.is_none();
+                }
+                Ok(key) if key.starts_with("GNU.sparse.") => {
+                    self.sparse = true;
+                    match key {
+                        "GNU.sparse.name" => self.sparse_name = Some(value.to_vec()),
+                        "GNU.sparse.size" | "GNU.sparse.realsize" => self.sparse_size = number(),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in [&local.path, &local.link, &self.sparse_name]
+            .into_iter()
+            .flatten()
+        {
+            self.ambiguous |= name.is_empty() || name.contains(&0);
+        }
+        if let Some(path) = local.path {
+            self.set_path(path);
+        }
+        if let Some(link) = local.link {
+            self.set_link(link);
+        }
+    }
+
+    /// Apply the records to the entry. Returns the bytes stored in the archive.
+    fn stored_size(&mut self, header: &tar::Header, size: u64) -> u64 {
+        let stored = self.size.unwrap_or(size);
+        let name = self
+            .path
+            .clone()
+            .unwrap_or_else(|| header.path_bytes().into_owned());
+        // Readers disagree on where the next header is, or on the name.
+        self.ambiguous |= stored != size
+            || (stored > 0 && (!holds_data(header.entry_type()) || name.ends_with(b"/")))
+            || (header.as_ustar().is_none()
+                && !header.entry_type().is_gnu_sparse()
+                && header.as_bytes()[345..500].iter().any(|&b| b != 0));
+        if let Some(name) = self.sparse_name.take() {
+            self.path = Some(name);
+        }
+        stored
+    }
+}
+
+const fn holds_data(kind: tar::EntryType) -> bool {
+    matches!(
+        kind,
+        tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse
+    )
+}
+
+/// Whether a global header sets something that applies to every later entry
+/// in some readers and to none in others.
+fn renames_entries(data: &[u8]) -> bool {
+    tar::PaxExtensions::new(data).any(|extension| {
+        extension.map_or(true, |e| {
+            e.key().is_ok_and(|key| {
+                matches!(key, "path" | "linkpath" | "size") || key.starts_with("GNU.sparse.")
+            })
+        })
+    })
+}
+
+/// Old GNU sparse files put more of their map in blocks behind the header.
+fn skip_sparse_map<S: Source>(
+    source: &mut S,
+    header: &tar::Header,
+) -> Result<Option<u64>, &'static str> {
+    let Some(gnu) = header.as_gnu() else {
+        return Ok(None);
+    };
+    let mut more = gnu.is_extended();
+    while more {
+        let mut block = [0u8; TAR_BLOCK_SIZE];
+        if read_block(source, &mut block)? < TAR_BLOCK_SIZE {
+            return Err("the data ended inside the map of a sparse file");
+        }
+        more = block[504] != 0;
+    }
+    Ok(gnu.real_size().ok())
+}
+
 /// Walk the headers of a tar stream.
 fn walk_tar<S: Source>(
     mut source: S,
@@ -246,9 +374,8 @@ fn walk_tar<S: Source>(
     notes: &mut Vec<String>,
 ) -> Stop {
     use tar::EntryType;
-    let mut long_name: Option<Vec<u8>> = None;
-    let mut long_link: Option<Vec<u8>> = None;
-    let mut pax_size: Option<u64> = None;
+    let mut records = EntryRecords::default();
+    let mut sparse_files = 0usize;
     let mut skipped_records = 0usize;
     let mut cut_names = 0usize;
     let mut lone_zero = false;
@@ -257,7 +384,11 @@ fn walk_tar<S: Source>(
         let mut block = [0u8; TAR_BLOCK_SIZE];
         match read_block(&mut source, &mut block) {
             Ok(0) if source.cut_by_limit() => break Stop::Limit,
-            Ok(0) => break Stop::Clean,
+            Ok(0) if records.pending => {
+                break Stop::Short("a name or extended-header record has no entry")
+            }
+            Ok(0) if lone_zero => break Stop::Clean,
+            Ok(0) => break Stop::Short("the end-of-archive marker is missing"),
             Ok(_) if source.cut_by_limit() => break Stop::Limit,
             Ok(n) if n < TAR_BLOCK_SIZE => {
                 break Stop::Short("the data ended inside a header block")
@@ -268,6 +399,9 @@ fn walk_tar<S: Source>(
         if block.iter().all(|&b| b == 0) {
             // Two zero blocks end the archive; a lone one followed by more
             // headers is skipped, as `tar` does.
+            if lone_zero && records.pending {
+                break Stop::Short("a name or extended-header record has no entry");
+            }
             if lone_zero {
                 break Stop::Clean;
             }
@@ -304,10 +438,8 @@ fn walk_tar<S: Source>(
         let padding =
             (TAR_BLOCK_SIZE as u64 - size % TAR_BLOCK_SIZE as u64) % TAR_BLOCK_SIZE as u64;
         if is_record {
-            if size > MAX_RECORD_BYTES || kind == EntryType::XGlobalHeader {
-                if size > MAX_RECORD_BYTES {
-                    skipped_records += 1;
-                }
+            if size > MAX_RECORD_BYTES {
+                skipped_records += 1;
                 match source.skip(size.saturating_add(padding)) {
                     Ok(true) => continue,
                     Ok(false) if source.cut_by_limit() => break Stop::Limit,
@@ -329,31 +461,44 @@ fn walk_tar<S: Source>(
                 break Stop::Short("the data ended inside a name or extended-header record");
             }
             match kind {
-                EntryType::GNULongName => long_name = Some(cstr(&data)),
-                EntryType::GNULongLink => long_link = Some(cstr(&data)),
-                _ => {
-                    for extension in tar::PaxExtensions::new(&data).flatten() {
-                        match extension.key() {
-                            Ok("path") => long_name = Some(extension.value_bytes().to_vec()),
-                            Ok("linkpath") => long_link = Some(extension.value_bytes().to_vec()),
-                            Ok("size") => {
-                                pax_size = extension.value().ok().and_then(|v| v.parse().ok());
-                            }
-                            _ => {}
-                        }
-                    }
+                EntryType::XGlobalHeader => {
+                    indicators.ambiguous_names += usize::from(renames_entries(&data));
+                    continue;
                 }
+                EntryType::GNULongName => records.set_path(cstr(&data)),
+                EntryType::GNULongLink => records.set_link(cstr(&data)),
+                _ => records.read_pax(&data),
             }
+            records.pending = true;
             continue;
         }
-        if let Some(over) = pax_size.take() {
-            size = over;
+        let mut records = std::mem::take(&mut records);
+        size = records.stored_size(header, size);
+        let mut extracted = size;
+        if kind.is_gnu_sparse() {
+            records.sparse = true;
+            records.sparse_size = match skip_sparse_map(&mut source, header) {
+                Ok(real) => real,
+                Err(_) if source.cut_by_limit() => break Stop::Limit,
+                Err(reason) => break Stop::Failed(reason),
+            };
         }
+        if records.sparse {
+            sparse_files += 1;
+            extracted = records.sparse_size.unwrap_or(size);
+        }
+        indicators.ambiguous_names += usize::from(records.ambiguous);
         let data_len = size.saturating_add(
             (TAR_BLOCK_SIZE as u64 - size % TAR_BLOCK_SIZE as u64) % TAR_BLOCK_SIZE as u64,
         );
-        let (entry, was_cut) =
-            tar_entry(header, size, long_name.take(), long_link.take(), indicators);
+        let (entry, was_cut) = tar_entry(
+            header,
+            size,
+            extracted,
+            records.path,
+            records.link,
+            indicators,
+        );
         cut_names += usize::from(was_cut);
         entries.push(entry);
         match source.skip(data_len) {
@@ -375,6 +520,12 @@ fn walk_tar<S: Source>(
              were cut in the listing (the risk checks ran on the full names)."
         ));
     }
+    if sparse_files > 0 {
+        notes.push(format!(
+            "{sparse_files} sparse file(s) are listed under the name and size GNU tar extracts; \
+             tar readers without support for them write different names and content."
+        ));
+    }
     if resumed_after_zero {
         notes.push(
             "A lone all-zero block was followed by more entries; they are listed, though some \
@@ -393,6 +544,7 @@ fn cstr(data: &[u8]) -> Vec<u8> {
 fn tar_entry(
     header: &tar::Header,
     size: u64,
+    extracted: u64,
     long_name: Option<Vec<u8>>,
     long_link: Option<Vec<u8>>,
     indicators: &mut SuspiciousArchiveIndicators,
@@ -432,7 +584,7 @@ fn tar_entry(
             kind,
             size_compressed: size,
             size_uncompressed: if matches!(kind, EntryKind::File) {
-                size
+                extracted
             } else {
                 0
             },
@@ -1149,5 +1301,92 @@ mod tests {
             "{:?}",
             analysis.notes
         );
+    }
+
+    fn record(key: &str, value: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([(key, value.as_bytes())])
+            .unwrap();
+        let mut bytes = builder.into_inner().unwrap();
+        bytes.truncate(bytes.len() - 1024);
+        bytes
+    }
+
+    #[test]
+    fn sparse_files_are_listed_under_the_extracted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = record("GNU.sparse.name", "../../etc/example");
+        bytes.extend(tar_of(&[("stored", b"x")], true));
+        let analysis = analyze_named(&dir, "pax.tar", &bytes);
+        assert_eq!(analysis.entries[0].path, "../../etc/example");
+        assert!(analysis.suspicious_indicators.has_path_traversal);
+        assert!(analysis.notes.join(" ").contains("sparse file(s)"));
+
+        // The old format: the map continues in the block behind the header.
+        let mut header = tar::Header::new_gnu();
+        header.set_path("image").unwrap();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_size(1);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.set_is_extended(true);
+        gnu.set_real_size(9000);
+        header.set_cksum();
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.resize(1536, 0);
+        bytes[1024] = b'x';
+        bytes.extend(tar_of(&[("after", b"y")], true));
+        let analysis = analyze_named(&dir, "old.tar", &bytes);
+        let listed: Vec<_> = analysis
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.size_uncompressed))
+            .collect();
+        assert_eq!(listed, [("image", 9000), ("after", 1)]);
+    }
+
+    #[test]
+    fn conflicting_names_are_never_low_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = tar_of(&[("stored", b"x")], true);
+        let mut two = record("path", "one");
+        two.extend(record("path", "two"));
+        for records in [
+            two,
+            record("path", ""),
+            record("path", "one\0two"),
+            record("path", "directory/"),
+            record("size", "0"),
+        ] {
+            let mut bytes = records;
+            bytes.extend(&entry);
+            let analysis = analyze_named(&dir, "names.tar", &bytes);
+            assert!(!matches!(
+                analysis.security_analysis.overall_risk,
+                RiskLevel::Low
+            ));
+            assert!(analysis
+                .notes
+                .iter()
+                .any(|note| note.starts_with(crate::archive_analysis::NAMES_AMBIGUOUS)));
+        }
+        let analysis = analyze_named(&dir, "plain.tar", &entry);
+        assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
+    }
+
+    #[test]
+    fn a_listing_without_an_end_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = tar_of(&[("a", b"x")], false);
+        let mut dangling = tar_of(&[("a", b"x")], false);
+        dangling.extend(record("path", "b"));
+        dangling.extend([0u8; 1024]);
+        for bytes in [cut, dangling] {
+            let analysis = analyze_named(&dir, "end.tar", &bytes);
+            assert!(analysis
+                .notes
+                .iter()
+                .any(|note| note.starts_with(LISTING_PARTIAL)));
+        }
     }
 }

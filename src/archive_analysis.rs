@@ -34,6 +34,8 @@ pub const LISTING_PARTIAL: &str = "Entry listing is incomplete";
 /// Prefix of the note an analyzer adds when a name was cut before the risk
 /// checks ran, so a "low" risk cannot be claimed for the archive.
 pub const NAMES_UNCHECKED: &str = "Some names were cut before the risk checks";
+/// Prefix of the note about tar headers that readers resolve in different ways.
+pub const NAMES_AMBIGUOUS: &str = "Tar headers that readers resolve differently were found";
 /// Text of the note an analyzer adds when entries are password-protected; the
 /// note reads "N entries are password-protected; their content was not inspected".
 pub const ENCRYPTED_NOTE: &str = "password-protected; their content was not inspected";
@@ -329,6 +331,9 @@ pub struct SuspiciousArchiveIndicators {
     /// was spent, or the name is too long to scan for keywords).
     #[serde(default, skip_serializing)]
     pub names_unscanned: usize,
+    /// Entries whose name, size or type tar readers resolve differently.
+    #[serde(default, skip_serializing)]
+    pub ambiguous_names: usize,
 }
 
 impl SuspiciousArchiveIndicators {
@@ -1280,6 +1285,13 @@ pub(crate) fn finish_analysis(
             KEYWORD_SCAN_BYTES >> 10
         ));
     }
+    if suspicious_indicators.ambiguous_names > 0 {
+        notes.push(format!(
+            "{NAMES_AMBIGUOUS} {} time(s); an entry may be extracted under a name or with \
+             content that is not listed here, so a low risk level is not claimed.",
+            suspicious_indicators.ambiguous_names
+        ));
+    }
     // A .deb stores its members verbatim in ar. Compression inside a member
     // is accounted for by the package reader.
     let compressed = !matches!(archive_type, ArchiveType::Tar | ArchiveType::Debian);
@@ -1293,6 +1305,11 @@ pub(crate) fn finish_analysis(
     // "unknown" rather than a level.
     if encrypted_entries > 0
         && encrypted_entries < entries.len()
+        && matches!(security_analysis.overall_risk, RiskLevel::Low)
+    {
+        security_analysis.overall_risk = RiskLevel::Medium;
+    }
+    if suspicious_indicators.ambiguous_names > 0
         && matches!(security_analysis.overall_risk, RiskLevel::Low)
     {
         security_analysis.overall_risk = RiskLevel::Medium;

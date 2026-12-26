@@ -185,8 +185,8 @@ impl Ecosystem {
 
     const fn cache_key(self) -> &'static str {
         match self {
-            Self::Npm => "package:npm:v5",
-            Self::Python => "package:python:v5",
+            Self::Npm => "package:npm:v6",
+            Self::Python => "package:python:v6",
         }
     }
 

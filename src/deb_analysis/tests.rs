@@ -181,7 +181,7 @@ fn escaping_links_unsafe_names_and_oversized_entries_are_not_silent() {
     assert!(escapes_root("usr/bin/alias", "../../../outside", false));
     assert!(escapes_root("usr/bin/alias", "../target", true));
     let mut scan = Scan::new();
-    let mut names = HashSet::new();
+    let mut names = Names::default();
     scan.visit(
         TarItem {
             ordinal: 0,
@@ -190,6 +190,7 @@ fn escaping_links_unsafe_names_and_oversized_entries_are_not_silent() {
             size: MAX_PAYLOAD_FILE_BYTES as u64 + 1,
             mode: Some(0o644),
             link: None,
+            after_end: false,
             reader: &mut std::io::empty(),
         },
         false,
@@ -264,4 +265,131 @@ fn pax_target_takes_precedence_over_the_short_link_header() {
         .findings
         .iter()
         .any(|s| s.contains("outside package root")));
+}
+
+fn package(control: &[(&str, &[u8], u32)], data: &[u8]) -> NamedTempFile {
+    let mut entries = vec![("control", CONTROL.as_bytes(), 0o644)];
+    entries.extend_from_slice(control);
+    let mut bytes = start();
+    append_ar(&mut bytes, "control.tar", &tar(&entries));
+    append_ar(&mut bytes, "data.tar", data);
+    save(&bytes)
+}
+
+fn link(name: &str, target: &str) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_path(name).unwrap();
+    header.set_link_name(target).unwrap();
+    header.set_mode(0o777);
+    header.set_size(0);
+    header.set_cksum();
+    header
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    compress(".gz", bytes)
+}
+
+#[test]
+fn sparse_entries_are_refused() {
+    let mut builder = tar::Builder::new(Vec::new());
+    builder
+        .append_pax_extensions([("GNU.sparse.name", "etc/example".as_bytes())])
+        .unwrap();
+    let mut bytes = builder.into_inner().unwrap();
+    bytes.truncate(bytes.len() - 1024);
+    bytes.extend(tar(&[("stored", b"example", 0o644)]));
+    let error = analyze_deb_package(package(&[], &bytes).path()).unwrap_err();
+    assert!(format!("{error:#}").contains("sparse"), "{error:#}");
+}
+
+#[test]
+fn ordinary_links_and_compressed_documentation_allow_a_complete_report() {
+    let changelog = gzip(b"fixture (1.0-1) unstable; urgency=low\n");
+    let mut builder = tar::Builder::new(tar(&[(
+        "usr/share/doc/fixture/changelog.gz",
+        &changelog,
+        0o644,
+    )]));
+    // Continue behind the first entries.
+    let mut bytes = std::mem::take(builder.get_mut());
+    bytes.truncate(bytes.len() - 1024);
+    let mut builder = tar::Builder::new(bytes);
+    builder
+        .append(&link("usr/lib/libx.so", "libx.so.1"), std::io::empty())
+        .unwrap();
+    let data = builder.into_inner().unwrap();
+    let report = analyze_deb_package(package(&[], &data).path()).unwrap();
+    assert!(
+        report.complete,
+        "{:?} {:?}",
+        report.notes, report.payload.notes
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.payload.risk_level, "low");
+    assert!(report.notes.is_empty());
+    assert_eq!(report.information.len(), 2, "{:?}", report.information);
+    let file = report
+        .payload
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("changelog.gz"))
+        .unwrap();
+    assert_eq!(file.decompressed_size, Some(38));
+
+    let mut builder = tar::Builder::new(Vec::new());
+    builder
+        .append(&link("usr/lib/out", "../../../outside"), std::io::empty())
+        .unwrap();
+    let data = builder.into_inner().unwrap();
+    let report = analyze_deb_package(package(&[], &data).path()).unwrap();
+    assert!(report
+        .findings
+        .iter()
+        .any(|finding| finding.contains("outside package root")));
+    assert_ne!(report.risk_level, "low");
+}
+
+#[test]
+fn entries_below_a_symbolic_link_are_flagged() {
+    let mut builder = tar::Builder::new(Vec::new());
+    builder
+        .append(&link("usr/share/here", "../../etc"), std::io::empty())
+        .unwrap();
+    let mut data = builder.into_inner().unwrap();
+    data.truncate(data.len() - 1024);
+    data.extend(tar(&[("usr/share/here/file", b"example", 0o644)]));
+    let report = analyze_deb_package(package(&[], &data).path()).unwrap();
+    assert!(report
+        .findings
+        .iter()
+        .any(|finding| finding.starts_with("Entry stored below a symbolic link")));
+}
+
+#[test]
+fn an_archive_cut_between_entries_is_not_complete() {
+    let mut data = tar(&[("a", b"one", 0o644), ("b", b"two", 0o644)]);
+    data.truncate(1024);
+    let report = analyze_deb_package(package(&[], &data).path()).unwrap();
+    assert!(!report.complete);
+    assert_ne!(report.risk_level, "low");
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.starts_with("data archive") && note.contains("end-of-archive")));
+}
+
+#[test]
+fn finding_totals_count_the_rows_that_are_not_listed() {
+    let names: Vec<String> = (0..MAX_FINDINGS + 7).map(|n| format!("usr/w{n}")).collect();
+    let entries: Vec<(&str, &[u8], u32)> = names
+        .iter()
+        .map(|name| (name.as_str(), &b""[..], 0o666))
+        .collect();
+    let report = analyze_deb_package(package(&[], &tar(&entries)).path()).unwrap();
+    assert_eq!(report.findings.len(), MAX_FINDINGS);
+    assert_eq!(report.findings_returned, MAX_FINDINGS);
+    assert_eq!(report.findings_total, MAX_FINDINGS + 7);
+    assert!(report.findings_truncated);
 }

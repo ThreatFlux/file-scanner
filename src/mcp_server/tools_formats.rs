@@ -899,7 +899,9 @@ impl ListingGaps {
                 gaps.counts_unknown = true;
             } else if note.starts_with(crate::archive_analysis::LISTING_CAPPED) {
                 gaps.capped = true;
-            } else if note.starts_with(crate::archive_analysis::NAMES_UNCHECKED) {
+            } else if note.starts_with(crate::archive_analysis::NAMES_UNCHECKED)
+                || note.starts_with(crate::archive_analysis::NAMES_AMBIGUOUS)
+            {
                 gaps.unchecked = true;
             } else if note.contains(crate::archive_analysis::ENCRYPTED_NOTE) {
                 gaps.encrypted = true;
@@ -1052,7 +1054,7 @@ pub struct InspectArchiveRequest {
 }
 
 /// Section-cache key for the complete listing; the file's SHA-256 is the other half.
-const ARCHIVE_CACHE_KEY: &str = "archive:listing:v7";
+const ARCHIVE_CACHE_KEY: &str = "archive:listing:v8";
 
 #[tool_router(router = formats_router, vis = "pub(crate)")]
 impl FileScannerMcp {

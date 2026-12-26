@@ -38,11 +38,19 @@ pub struct DebAnalysis {
     pub maintainer_scripts: Vec<String>,
     pub vulnerabilities: Vec<DebAdvisory>,
     pub advisory_data: AdvisoryDataInfo,
+    /// The first path, permission and link findings.
     pub findings: Vec<String>,
+    /// Findings in the package, `findings_returned` of which are listed.
+    pub findings_total: usize,
+    pub findings_returned: usize,
+    pub findings_truncated: bool,
     pub payload: PayloadReport,
     pub risk_level: String,
     pub complete: bool,
+    /// Gaps in the coverage and oddities of the package.
     pub notes: Vec<String>,
+    /// How ordinary content was handled. Does not affect `complete`.
+    pub information: Vec<String>,
 }
 
 fn member_header(header: &[u8]) -> Result<(&str, u64)> {
@@ -193,11 +201,32 @@ fn decompress<'a>(input: impl Read + 'a, extension: &str) -> Result<Box<dyn Read
     })
 }
 
+/// Names seen in one tar member.
+#[derive(Default)]
+struct Names {
+    seen: HashSet<String>,
+    links: HashSet<String>,
+    /// Length of the longest link, which bounds the prefixes to look up.
+    longest_link: usize,
+}
+
+impl Names {
+    /// Whether an earlier symbolic link is a parent of this path. Extracting
+    /// the entry writes behind the link, not at the path it is listed under.
+    fn below_link(&self, path: &str) -> bool {
+        path.match_indices('/')
+            .map(|(at, _)| at)
+            .take_while(|&at| at <= self.longest_link)
+            .any(|at| self.links.contains(&path[..at]))
+    }
+}
+
 struct Scan {
     scanner: PayloadScanner,
     control: Option<String>,
     scripts: Vec<String>,
     findings: Vec<String>,
+    findings_total: usize,
     notes: Vec<String>,
     files: usize,
     bytes: usize,
@@ -211,6 +240,7 @@ impl Scan {
             control: None,
             scripts: Vec::new(),
             findings: Vec::new(),
+            findings_total: 0,
             notes: Vec::new(),
             files: 0,
             bytes: 0,
@@ -225,11 +255,9 @@ impl Scan {
             MAX_DATA_STREAM
         };
         let mut stream = decompress(member, extension)?.take(budget + 1);
-        let mut tar = tar::Archive::new(&mut stream);
-        tar.set_ignore_zeros(true);
-        let mut names = HashSet::new();
+        let mut names = Names::default();
         let mut name_bytes = 0;
-        let (_, cut) = package_scan::walk_tar_entries(tar, || false, &mut |item| {
+        let walk = package_scan::walk_tar_entries(&mut stream, || false, &mut |item| {
             name_bytes += item.path.len();
             ensure!(
                 item.ordinal < package_scan::MAX_LISTED_ENTRIES && name_bytes <= 8 << 20,
@@ -239,9 +267,13 @@ impl Scan {
             Ok(true)
         })?;
         ensure!(
-            !cut && stream.limit() > 0,
+            !walk.cut && stream.limit() > 0,
             "Debian archive exceeds the decompression or extension budget"
         );
+        for gap in walk.gaps() {
+            let root = if control { "control" } else { "data" };
+            self.notes.push(format!("{root} archive: {gap}"));
+        }
         let size = budget + 1 - stream.limit();
         ensure!(
             size >= 512 && size % 512 == 0,
@@ -251,19 +283,13 @@ impl Scan {
     }
 
     fn flag(&mut self, message: &str, path: &str) {
+        self.findings_total += 1;
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(format!("{message}: {path}"));
-        } else if self.findings.len() == MAX_FINDINGS {
-            self.findings.push("More path findings omitted".into());
         }
     }
 
-    fn visit(
-        &mut self,
-        item: TarItem<'_>,
-        control: bool,
-        names: &mut HashSet<String>,
-    ) -> Result<()> {
+    fn visit(&mut self, item: TarItem<'_>, control: bool, names: &mut Names) -> Result<()> {
         ensure!(item.path.len() <= 4096, "Oversized Debian path");
         let normalized = item
             .path
@@ -276,7 +302,14 @@ impl Scan {
         if let Some(kind) = package_scan::unsafe_path_kind(&item.path) {
             self.flag(kind, &item.path);
         }
-        if !names.insert(normalized.clone()) {
+        if names.below_link(&normalized) {
+            self.flag("Entry stored below a symbolic link", &path);
+        }
+        if item.kind.is_symlink() {
+            names.longest_link = names.longest_link.max(normalized.len());
+            names.links.insert(normalized.clone());
+        }
+        if !names.seen.insert(normalized.clone()) {
             self.flag("Duplicate entry", &path);
         }
         if item.kind.is_dir() {
@@ -389,10 +422,17 @@ impl Scan {
         let manifest = control::parse(&self.control.context("Missing Debian control file")?)?;
         let vulnerabilities = manifest.advisories(&mut self.notes);
         let payload = self.scanner.finish();
+        let mut information = Vec::new();
         if self.links > 0 {
-            self.notes.push(format!(
+            information.push(format!(
                 "{} links were inspected as metadata only and never followed",
                 self.links
+            ));
+        }
+        if payload.decompressed_files > 0 {
+            information.push(format!(
+                "{} gzip files were decompressed in memory and their content was scanned",
+                payload.decompressed_files
             ));
         }
         let complete = self.notes.is_empty() && payload.complete;
@@ -419,11 +459,15 @@ impl Scan {
             maintainer_scripts: self.scripts,
             vulnerabilities,
             advisory_data: control::advisory_data(),
+            findings_total: self.findings_total,
+            findings_returned: self.findings.len(),
+            findings_truncated: self.findings_total > self.findings.len(),
             findings: self.findings,
             payload,
             risk_level: risk_level.into(),
             complete,
             notes: self.notes,
+            information,
         })
     }
 }
