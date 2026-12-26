@@ -263,3 +263,81 @@ fn invalid_or_unreadable_library_targets_leave_coverage_incomplete() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn deeply_nested_manifests_are_rejected_on_a_small_stack() {
+    let header = vec!["b"; 77].join(".");
+    let key = vec!["a"; 78].join(".");
+    let nested = move |levels: usize| {
+        format!(
+            "{MAIN}[package.metadata.{header}]\n{key} = {}1{}\n",
+            format!("{{ {key} = ").repeat(levels),
+            " }".repeat(levels)
+        )
+    };
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for levels in [0, 30, 77] {
+                assert!(parse(Some(nested(levels).as_bytes())).is_none(), "{levels}");
+            }
+            let error = analyze(&[("Cargo.toml", &nested(30))]).unwrap_err();
+            assert!(error.to_string().contains("invalid Cargo.toml"), "{error}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    // Ordinary nesting is read.
+    let manifest = format!("{MAIN}[package.metadata.a.b.c.d]\ne=[[1],[{{f=1}}]]\n");
+    assert!(parse(Some(manifest.as_bytes())).is_some());
+}
+
+#[test]
+fn long_paths_do_not_multiply_in_the_report() -> Result<()> {
+    const SOURCE: &str = "fn a(){Command::new(\"a\");reqwest::get();dlopen(\"a\");let a=\"GITHUB_TOKEN\";let b=\"cargo:rustc-flags\";}\n";
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut add = |path: &str, content: &str| -> Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        Ok(tar.append_data(&mut header, path, content.as_bytes())?)
+    };
+    add("demo-1.0.0/Cargo.toml", MAIN)?;
+    for number in 0..200 {
+        let name = "n".repeat(20_000);
+        add(&format!("demo-1.0.0/{number:03}{name}.rs"), SOURCE)?;
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("demo.crate");
+    std::fs::write(&path, tar.into_inner()?.finish()?)?;
+    let report = analyze_cargo_package(&path)?;
+    assert!(report
+        .source_findings
+        .iter()
+        .all(|finding| finding.file.len() < 600));
+    assert_eq!(report.source_findings.len(), MAX_FINDINGS);
+    assert_eq!(report.findings_returned, MAX_FINDINGS);
+    assert_eq!(report.findings_total, 1000);
+    assert!(report.findings_truncated);
+    let size = serde_json::to_vec(&report)?.len();
+    assert!(size < 2 << 20, "{size}");
+    Ok(())
+}
+
+#[test]
+fn skipped_content_is_not_counted_as_scanned() -> Result<()> {
+    let oversized = "x".repeat(package_scan::MAX_FILE_BYTES + 1);
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("src/lib.rs", &oversized),
+        ("data.bin", &oversized),
+    ])?;
+    // The start of the Rust file is read as source. The other is not used.
+    assert_eq!(report.input.files_scanned, 1);
+    assert_eq!(report.input.bytes_scanned, MAIN.len());
+    assert_eq!(report.input.files_partial, 1);
+    assert_eq!(report.input.files_skipped, 1);
+    assert_eq!(report.payload.skipped_files, 2);
+    assert!(!report.complete);
+    Ok(())
+}

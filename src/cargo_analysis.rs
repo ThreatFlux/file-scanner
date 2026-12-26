@@ -5,9 +5,11 @@ mod dependencies;
 #[cfg(test)]
 mod tests;
 
+use crate::archive_analysis::capped_text;
 use crate::package_payload::{PayloadReport, PayloadScanner};
 use crate::package_scan::{
-    self, AdvisoryDataInfo, ContainerKind, InputInfo, LoadedPackage, Selector, SourceFinding,
+    self, AdvisoryDataInfo, ContainerKind, InputInfo, LoadedFile, LoadedPackage, Selector,
+    SourceFinding,
 };
 pub use advisories::CargoAdvisory;
 use anyhow::{ensure, Context, Result};
@@ -29,7 +31,12 @@ pub struct CargoAnalysis {
     pub locked_packages: Vec<LockedPackage>,
     pub advisory_data: AdvisoryDataInfo,
     pub vulnerabilities: Vec<CargoAdvisory>,
+    /// The worst findings in Rust code and archive entries.
     pub source_findings: Vec<SourceFinding>,
+    /// Findings in the package, `findings_returned` of which are listed.
+    pub findings_total: usize,
+    pub findings_returned: usize,
+    pub findings_truncated: bool,
     pub payload: PayloadReport,
     pub input: InputInfo,
     pub risk_level: String,
@@ -54,9 +61,48 @@ fn manifest(path: &str) -> bool {
         )
 }
 
+/// Most nested tables and arrays accepted in a manifest. Cargo's own nest
+/// fewer than ten.
+const MAX_TOML_DEPTH: usize = 128;
+/// The parser bounds one dotted key and the brackets around it, each to 80
+/// levels. Both together nest a few thousand tables, which are built and
+/// dropped recursively. This stack holds the deepest it can build.
+const TOML_STACK: usize = 128 << 20;
+
 fn parse(bytes: Option<&[u8]>) -> Option<Value> {
-    // Do not reflect parser errors, which include untrusted package text.
-    toml::from_str(std::str::from_utf8(bytes?).ok()?).ok()
+    let text = std::str::from_utf8(bytes?).ok()?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(TOML_STACK)
+            .spawn_scoped(scope, || {
+                // Do not reflect parser errors, which include untrusted package
+                // text. A deep value is dropped here, never on a caller's stack.
+                toml::from_str(text).ok().filter(within_depth)
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+fn within_depth(value: &Value) -> bool {
+    let mut level = vec![value];
+    for _ in 0..MAX_TOML_DEPTH {
+        level = level
+            .into_iter()
+            .flat_map(|value| -> Box<dyn Iterator<Item = &Value>> {
+                match value {
+                    Value::Array(items) => Box::new(items.iter()),
+                    Value::Table(table) => Box::new(table.values()),
+                    _ => Box::new(std::iter::empty()),
+                }
+            })
+            .collect();
+        if level.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn proc_macro(value: &Value) -> bool {
@@ -131,6 +177,9 @@ fn script(package: &Value, default_exists: bool) -> Option<String> {
     }
 }
 
+/// Most findings listed. The risk level is taken from all of them.
+const MAX_FINDINGS: usize = 500;
+
 struct Rule {
     category: &'static str,
     pattern: Regex,
@@ -179,7 +228,7 @@ fn rust_findings(path: &str, bytes: &[u8], compile_time: bool, findings: &mut Ve
             rule: rule.label.into(),
             category: rule.category.into(),
             severity: severity.into(),
-            file: path.into(),
+            file: capped_text(path, package_scan::MAX_REPORTED_PATH),
             line: text[..hit.start()].bytes().filter(|&b| b == b'\n').count() + 1,
             evidence: hit.as_str().chars().take(160).collect(),
             in_comment: false,
@@ -193,7 +242,6 @@ fn inspect_files(
     findings: &mut Vec<SourceFinding>,
 ) -> PayloadReport {
     let mut scanner = PayloadScanner::new();
-    let library = main.library.as_ref().ok().and_then(Option::as_deref);
     for file in &loaded.files {
         let path = file.display_path();
         let Some(content) = file.content.as_deref() else {
@@ -206,7 +254,7 @@ fn inspect_files(
             scanner.scan(path, content);
         }
         let build_script = main.build_path.as_deref() == Some(file.path.as_str());
-        if build_script || library == Some(file.path.as_str()) || file.path.ends_with(".rs") {
+        if main.is_rust(file) {
             rust_findings(
                 path,
                 &content[..content.len().min(package_scan::MAX_FILE_BYTES)],
@@ -273,6 +321,26 @@ impl<'a> CrateManifest<'a> {
             proc_macro: proc_macro(&value),
             input,
         })
+    }
+
+    /// Files read as Rust source, whatever their name.
+    fn is_rust(&self, file: &LoadedFile) -> bool {
+        let path = Some(file.path.as_str());
+        let library = self.library.as_ref().ok().and_then(Option::as_deref);
+        path == self.build_path.as_deref() || path == library || file.path.ends_with(".rs")
+    }
+
+    /// Replace the loader's counts of what it selected by what was analyzed.
+    /// The start of an oversized file is only used when it is Rust source.
+    fn count_scanned(&mut self, loaded: &LoadedPackage, payload: &PayloadReport) {
+        self.input.files_scanned = payload.files.len();
+        self.input.bytes_scanned = payload.scanned_bytes;
+        self.input.files_partial = loaded
+            .files
+            .iter()
+            .filter(|file| file.partial && self.is_rust(file))
+            .count();
+        self.input.files_skipped = payload.skipped_files - self.input.files_partial;
     }
 
     fn missing_build(&self, loaded: &LoadedPackage) -> bool {
@@ -403,12 +471,12 @@ fn risk_level(
     }
 }
 
-fn scan_complete(loaded: &LoadedPackage, trailing_data: bool) -> bool {
+fn scan_complete(loaded: &LoadedPackage, has_gaps: bool) -> bool {
     !loaded.listing_truncated
         && loaded.files_partial == 0
         && loaded.files_skipped == 0
         && loaded.unsafe_entries_total == 0
-        && !trailing_data
+        && !has_gaps
 }
 
 fn load(path: &Path) -> Result<(LoadedPackage, bool)> {
@@ -428,9 +496,9 @@ fn load(path: &Path) -> Result<(LoadedPackage, bool)> {
 /// Inspect a local gzip tarball with a Cargo package root, regardless of its
 /// filename. Inputs without a readable package manifest are rejected.
 pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
-    let (loaded, trailing_data) = load(path)?;
+    let (loaded, has_gaps) = load(path)?;
     let mut inventory = dependencies::Inventory::default();
-    let main = CrateManifest::read(&loaded, &mut inventory)?;
+    let mut main = CrateManifest::read(&loaded, &mut inventory)?;
     let mut notes = loaded.notes.clone();
     let mut findings = package_scan::unsafe_entry_findings(&loaded);
     notes.extend(package_scan::unsafe_entry_note(&loaded));
@@ -442,11 +510,12 @@ pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
     }
     let payload = inspect_files(&loaded, &main, &mut findings);
     package_scan::sort_findings(&mut findings);
-    let complete = payload.complete
-        && layout_ok
-        && !inventory.incomplete
-        && scan_complete(&loaded, trailing_data);
+    main.count_scanned(&loaded, &payload);
+    let complete =
+        payload.complete && layout_ok && !inventory.incomplete && scan_complete(&loaded, has_gaps);
     let risk_level = risk_level(&findings, &inventory, &payload, complete);
+    let findings_total = findings.len();
+    findings.truncate(MAX_FINDINGS);
     Ok(CargoAnalysis {
         name: main.name,
         version: main.version,
@@ -457,6 +526,9 @@ pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
         locked_packages: inventory.locked,
         advisory_data: advisories::info(),
         vulnerabilities: inventory.matches,
+        findings_total,
+        findings_returned: findings.len(),
+        findings_truncated: findings_total > findings.len(),
         source_findings: findings,
         input: main.input,
         payload,
