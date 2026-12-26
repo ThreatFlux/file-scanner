@@ -246,7 +246,12 @@ pub(super) fn plan(name: &'static str, options: &Options, path: &str, mtime_ns: 
             "hex_dump:size={}:offset={}",
             options.hex_size, options.hex_offset
         ),
-        "dependencies" | "behavioral" => {
+        // Reports before r2 did not disclose loader enumeration limits.
+        "dependencies" => format!(
+            "dependencies:r2:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
+            options.min
+        ),
+        "behavioral" => {
             format!(
                 "{name}:min={}{arch}:strings=r{STRING_SCAN_REVISION}",
                 options.min

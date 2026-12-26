@@ -826,10 +826,13 @@ async fn run(args: Args) -> Result<()> {
     }
 
     // Keep the ordinary metadata shape, adding a report only for package scans.
-    let package = if args.all {
-        package_report(&metadata)?
+    let (package, package_error) = if args.all {
+        match package_report(&metadata) {
+            Ok(report) => (report, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        }
     } else {
-        None
+        (None, None)
     };
     #[derive(serde::Serialize)]
     struct ScanOutput {
@@ -837,10 +840,13 @@ async fn run(args: Args) -> Result<()> {
         metadata: FileMetadata,
         #[serde(skip_serializing_if = "Option::is_none")]
         package_analysis: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_analysis_error: Option<String>,
     }
     let metadata = ScanOutput {
         metadata,
         package_analysis: package,
+        package_analysis_error: package_error,
     };
     match args.format.as_deref() {
         Some("json") => {

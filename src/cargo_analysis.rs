@@ -216,10 +216,25 @@ struct CrateManifest<'a> {
     build_path: Option<String>,
     /// Sources reached from the build script or procedural macro library.
     build_files: HashSet<String>,
+    sources_resolved: bool,
     library: Result<Option<String>, &'static str>,
     default_exists: bool,
     proc_macro: bool,
     input: InputInfo,
+}
+
+fn package_identity(package: &Value) -> Result<(&str, &str)> {
+    let name = package
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| dependencies::valid_name(s))
+        .context("Missing package name")?;
+    let version = package
+        .get("version")
+        .and_then(Value::as_str)
+        .context("Missing package version")?;
+    ensure!(Version::parse(version).is_ok(), "Invalid package version");
+    Ok((name, version))
 }
 
 impl<'a> CrateManifest<'a> {
@@ -235,16 +250,7 @@ impl<'a> CrateManifest<'a> {
         let package = value
             .get("package")
             .context("Missing [package] in Cargo.toml")?;
-        let name = package
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| dependencies::valid_name(s))
-            .context("Missing package name")?;
-        let version = package
-            .get("version")
-            .and_then(Value::as_str)
-            .context("Missing package version")?;
-        ensure!(Version::parse(version).is_ok(), "Invalid package version");
+        let (name, version) = package_identity(package)?;
         let input = InputInfo::from_loaded("crate", loaded, Some(&main.path));
         inventory.manifest(&value, "Cargo.toml");
         inventory
@@ -255,10 +261,13 @@ impl<'a> CrateManifest<'a> {
         let build_path = build_script.as_ref().map(|p| format!("{root}/{p}"));
         let library = library_target(&value, root, loaded);
         let proc_macro = proc_macro(&value);
-        let mut build_files = rust_source::build_files(loaded, build_path.as_deref());
-        if let (true, Ok(Some(entry))) = (proc_macro, &library) {
-            build_files.extend(rust_source::build_files(loaded, Some(entry)));
-        }
+        let macro_root = library
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .filter(|_| proc_macro);
+        let roots = build_path.as_deref().into_iter().chain(macro_root);
+        let (build_files, sources_resolved) = rust_source::build_files(loaded, roots);
 
         Ok(Self {
             root,
@@ -266,6 +275,7 @@ impl<'a> CrateManifest<'a> {
             version: version.into(),
             build_script,
             build_files,
+            sources_resolved,
             build_path,
             library,
             default_exists,
@@ -324,7 +334,10 @@ impl<'a> CrateManifest<'a> {
         if let Err(message) = &self.library {
             notes.push((*message).into());
         }
-        !unusual && !missing_build && self.library.is_ok()
+        if !self.sources_resolved {
+            notes.push("A dynamic Rust path or traversal limit prevented full module resolution. All Rust files were treated as possible compile-time inputs.".into());
+        }
+        !unusual && !missing_build && self.library.is_ok() && self.sources_resolved
     }
 
     fn original(

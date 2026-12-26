@@ -301,3 +301,24 @@ async fn changed_archive_bytes_invalidate_page_offsets() {
     assert_ne!(fresh["report_id"], first["report_id"]);
     client.cancel().await.unwrap();
 }
+
+#[test]
+fn all_keeps_generic_results_when_a_package_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["broken.deb", "broken.crate"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"ordinary bytes").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_file-scanner"))
+            .arg("--all")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["hashes"]["sha256"].as_str().unwrap().len(), 64);
+        assert!(report.get("package_analysis").is_none());
+        assert!(report["package_analysis_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+    }
+}

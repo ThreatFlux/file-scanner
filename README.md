@@ -115,7 +115,9 @@ file-scanner analyze-crate ./example-1.0.0.crate
 
 These commands inspect the package without installing or building it. For a `.deb` or `.crate` file,
 `--all` also includes the report under `package_analysis`. Check `complete` and `notes` for skipped
-content. The offline advisory tables cover only a few selected versions. See the
+content. When a package scan fails, the CLI keeps the generic `--all` results and returns
+`package_analysis_error` in place of `package_analysis`. The two dedicated package commands return an error
+on failure. The offline advisory tables cover only a few selected versions. See the
 [package scanning guide](docs/MCP.md#analyze_deb_package-and-analyze_cargo_package) for formats and limits.
 
 ### MCP server

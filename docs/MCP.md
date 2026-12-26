@@ -1369,8 +1369,9 @@ normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It check
 procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
 Rust source checks include files declared through `[lib].path` even without a `.rs` suffix. Files that
 a build script or procedural macro includes or declares as modules receive compile-time checks.
-The checks use text heuristics.
-Lockfiles and package identities are unverified claims.
+Literal paths and static `concat!` expressions are resolved without executing macros. Dynamic paths
+or traversal limits make the scan incomplete and trigger conservative scoring for Rust sources.
+The checks use text heuristics. Lockfiles and package identities are unverified claims.
 Manifests nested more than 128 levels deep are rejected. Paths in findings are cut to 512 bytes. `input.files_scanned`
 counts the files whose whole content was scanned. The reader limits individual manifests to 2 MiB and
 ordinary source scans to 1 MiB per file with a 16 MiB selection budget. Partially read files never
@@ -1380,7 +1381,9 @@ receive whole-file hashes.
 with a cooperative 30-second scanning budget. A gzip file that holds one plain file, such as a changelog or manual
 page, is decompressed in memory and scanned within a further 64 MiB. Nested archives and other compressed files
 receive raw byte checks only and make the report incomplete. An executable whose string tables hold more than
-4,194,304 strings is not parsed. Check file notes for omissions.
+4,194,304 strings is not parsed. Check file notes for omissions. In standalone native dependency
+reports, `loader_notes` discloses limits that prevented a complete list of loader dependencies.
+The report may still include dependencies identified through imports and strings.
 
 **Damaged and ambiguous archives.** The tar reader, which the npm and Python tools share, refuses an archive with an
 entry that other tar readers extract under another name or with other content. Examples are sparse files, conflicting

@@ -485,24 +485,28 @@ fn complete_from_goblin(info: &mut BinaryInfo, buffer: &[u8]) {
 
 /// Shared libraries a native binary needs at load time (ELF `DT_NEEDED`, PE
 /// imported DLLs, Mach-O load commands; for a universal Mach-O, the analyzed
-/// slice). Empty for anything else or when the file cannot be read.
+/// slice). Empty for other formats, unreadable files or resource-limit refusals.
 #[must_use]
 pub fn needed_libraries(path: &Path) -> Vec<String> {
+    needed_libraries_with_notes(path, &mut Vec::new())
+}
+
+pub(crate) fn needed_libraries_with_notes(path: &Path, notes: &mut Vec<String>) -> Vec<String> {
     let Ok(buffer) = fs::read(path) else {
         return Vec::new();
     };
     let data = select_fat_slice(&buffer, None).map_or(&buffer[..], |s| s.data);
-    if check_mach_load_commands(data).is_err()
-        || check_string_tables(data).is_err()
-        || check_pe_imports(data).is_err()
+    if let Err(why) = check_mach_load_commands(data)
+        .and_then(|()| check_string_tables(data))
+        .and_then(|()| check_pe_imports(data))
     {
+        notes.push(format!("Loader dependencies were not enumerated: {why}."));
         return Vec::new();
     }
-    let mut notes = Vec::new();
     match Object::parse(data) {
-        Ok(Object::Elf(elf)) => unique_names(elf.libraries.iter().copied(), &mut notes),
-        Ok(Object::PE(pe)) => unique_names(pe.libraries.iter().copied(), &mut notes),
-        Ok(Object::Mach(goblin::mach::Mach::Binary(m))) => mach_needed_libraries(&m, &mut notes),
+        Ok(Object::Elf(elf)) => unique_names(elf.libraries.iter().copied(), notes),
+        Ok(Object::PE(pe)) => unique_names(pe.libraries.iter().copied(), notes),
+        Ok(Object::Mach(goblin::mach::Mach::Binary(m))) => mach_needed_libraries(&m, notes),
         _ => Vec::new(),
     }
 }
@@ -2239,6 +2243,38 @@ mod tests {
         }
         elf[1024..1088].copy_from_slice(&words(&[5, 4096, 10, size as u64, 6, 0, 0, 0]));
         elf
+    }
+
+    #[test]
+    fn dependency_report_distinguishes_absent_loader_dependencies_from_refusal() {
+        use crate::dependency_analysis::analyze_dependencies;
+        use crate::function_analysis::{analyze_symbols, ImportInfo};
+
+        let mut elf = create_minimal_elf();
+        elf.resize(64 + 56, 0); // One empty program header.
+        let (_dir, path) = create_test_file(&elf).unwrap();
+        let mut symbols = analyze_symbols(&path).unwrap();
+        let empty = analyze_dependencies(&path, &symbols, None).unwrap();
+        assert!(empty.dependencies.is_empty());
+        let json = serde_json::to_value(empty).unwrap();
+        assert!(json.get("loader_notes").is_none());
+
+        let large = elf_with_shared_strings(MAX_TABLE_STRINGS / 2);
+        let (_large_dir, large_path) = create_test_file(&large).unwrap();
+        assert!(needed_libraries(&large_path).is_empty());
+        symbols.imports.push(ImportInfo {
+            name: "printf".into(),
+            library: Some("libc.so.6".into()),
+            address: None,
+            ordinal: None,
+            is_delayed: false,
+        });
+        let partial = analyze_dependencies(&large_path, &symbols, None).unwrap();
+        assert_eq!(partial.dependencies[0].name, "libc.so.6");
+        let json = serde_json::to_value(partial).unwrap();
+        let note = json["loader_notes"][0].as_str().unwrap();
+        assert!(note.contains("not enumerated"));
+        assert!(note.contains("string tables"));
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! Text rules for Rust source, and the files compiled into a build script.
+mod literals;
+
 use super::LoadedPackage;
 use crate::archive_analysis::capped_text;
 use crate::package_scan::{self, SourceFinding};
@@ -86,7 +88,7 @@ fn visit_spans(text: &str, mut visit: impl FnMut(Range<usize>, bool)) {
     while let Some(&byte) = bytes.get(at) {
         let end = match (byte, bytes.get(at + 1)) {
             (b'/', Some(b'/')) => line_end(bytes, at),
-            (b'/', Some(b'*')) => block_end(bytes, at),
+            (b'/', Some(b'*')) => block_end(bytes, at).unwrap_or(bytes.len()),
             (b'"', _) => quoted_end(bytes, at),
             (b'\'', _) => char_end(text, at),
             (b'r', Some(b'"' | b'#')) => raw_string_end(bytes, at),
@@ -107,7 +109,7 @@ fn line_end(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Block comments nest.
-fn block_end(bytes: &[u8], start: usize) -> usize {
+fn block_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut at = start;
     while at + 1 < bytes.len() {
@@ -120,13 +122,13 @@ fn block_end(bytes: &[u8], start: usize) -> usize {
                 depth -= 1;
                 at += 2;
                 if depth == 0 {
-                    return at;
+                    return Some(at);
                 }
             }
             _ => at += 1,
         }
     }
-    bytes.len()
+    None
 }
 
 fn quoted_end(bytes: &[u8], start: usize) -> usize {
@@ -219,8 +221,8 @@ static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\bmod\s+(?:r#)?(?P<module>\w+)\s*(?P<ending>[;{])|",
         r"#\s*\[\s*(?P<conditional>(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?",
-        r#"(?:r#)?path\s*=\s*(?P<path>" *")|"#,
-        r#"\binclude\s*!\s*(?P<open>[(\[{])\s*(?P<include>" *")|[{}]"#,
+        r"(?:r#)?path\s*=|",
+        r"\binclude\s*!\s*(?P<open>[(\[{])|[{}]",
     ))
     .expect("static Rust pattern")
 });
@@ -244,18 +246,12 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-fn literal<'a>(text: &'a str, span: regex::Match<'_>) -> Option<&'a str> {
-    let (_, rest) = text[span.range()].split_once('"')?;
-    let (file, _) = rest.rsplit_once('"')?;
-    (!file.is_empty()).then_some(file)
-}
-
 #[derive(Default)]
 struct Scope {
     directory: String,
     depth: usize,
-    // Remember the brace depth and prefix length for each inline module.
-    modules: Vec<(usize, usize)>,
+    // An explicit directory can replace the entire parent path.
+    modules: Vec<(usize, String)>,
 }
 
 impl Scope {
@@ -263,24 +259,39 @@ impl Scope {
         if token == "{" {
             self.depth += 1;
         } else if token == "}" {
-            if let Some(&(level, prefix)) = self.modules.last() {
-                if level == self.depth {
-                    self.directory.truncate(prefix);
-                    self.modules.pop();
+            if self
+                .modules
+                .last()
+                .is_some_and(|(level, _)| *level == self.depth)
+            {
+                if let Some((_, parent)) = self.modules.pop() {
+                    self.directory = parent;
                 }
             }
             self.depth = self.depth.saturating_sub(1);
         }
     }
 
-    fn enter(&mut self, name: &str) {
-        self.depth += 1;
-        self.modules.push((self.depth, self.directory.len()));
-        self.directory.push('/');
-        self.directory.push_str(name);
+    fn declare(
+        &mut self,
+        name: &str,
+        inline: bool,
+        override_path: Option<String>,
+        next: &mut Vec<Source>,
+    ) {
+        if inline {
+            self.depth += 1;
+            let child = override_path.unwrap_or_else(|| format!("{}/{name}", self.directory));
+            let parent = std::mem::replace(&mut self.directory, child);
+            self.modules.push((self.depth, parent));
+        } else if let Some(path) = override_path {
+            next.push(Source::at(path));
+        } else {
+            self.external(name, next);
+        }
     }
 
-    fn file(&mut self, source: &str, token: &regex::Captures<'_>, file: &str) -> Source {
+    fn file(&mut self, source: &str, token: &regex::Captures<'_>, file: &str) -> String {
         // include! is relative to its file. Count the opening brace that the
         // declaration match consumed so its closing brace cannot exit a module.
         let base = if let Some(open) = token.name("open") {
@@ -291,7 +302,7 @@ impl Scope {
         } else {
             &self.directory
         };
-        Source::at(super::target_path(&format!("{base}/{file}")))
+        super::target_path(&format!("{base}/{file}"))
     }
 
     fn external(&self, name: &str, next: &mut Vec<Source>) {
@@ -318,7 +329,7 @@ fn references(
         directory: source.children,
         ..Scope::default()
     };
-    let mut renamed: Option<&str> = None;
+    let mut renamed = None;
     for token in DECLARATION.captures_iter(&code) {
         let span = token.get(0)?;
         if span.len() == 1 {
@@ -331,32 +342,37 @@ fn references(
             return None;
         }
         if let Some(name) = token.name("module") {
-            match (token.name("ending")?.as_str(), renamed.take()) {
-                ("{", alias) => scope.enter(alias.unwrap_or(name.as_str())),
-                (_, None) => scope.external(name.as_str(), next),
-                (_, Some(_)) => {} // The path attribute queued the source.
-            }
+            let inline = token.name("ending")?.as_str() == "{";
+            scope.declare(name.as_str(), inline, renamed.take(), next);
         } else {
-            let attr = token.name("path");
-            let file = literal(text, attr.or_else(|| token.name("include"))?)?;
-            next.push(scope.file(&source.path, &token, file));
-            renamed = (attr.is_some() && token.name("conditional").is_none()).then_some(file);
+            let file = literals::argument(&text[span.end()..])?;
+            let resolved = scope.file(&source.path, &token, &file);
+            if resolved.len() > MAX_BUILD_PATH {
+                return None;
+            }
+            if token.name("open").is_some() || token.name("conditional").is_some() {
+                next.push(Source::at(resolved));
+            } else {
+                renamed = Some(resolved);
+            }
         }
     }
     Some(())
 }
 
-/// Follow modules and literal includes from a compile-time entry point.
-/// Conditional code remains possible. On budget exhaustion conservatively
-/// rate all Rust files as possible compile-time inputs.
-pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashSet<String> {
+/// A dynamic include or a traversal limit leaves the exact source set
+/// unknown. Check every Rust file as a potential compile-time input.
+pub(super) fn build_files<'a>(
+    loaded: &LoadedPackage,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> (HashSet<String>, bool) {
     let mut files = HashSet::new();
     // One file can be compiled as two modules with different directories.
     let mut seen = HashSet::new();
     let mut remaining = MAX_BUILD_NAMES;
-    let mut next: Vec<_> = script
-        .map(|s| Source::at(s.to_owned()))
+    let mut next: Vec<_> = roots
         .into_iter()
+        .map(|s| Source::at(s.to_owned()))
         .collect();
     while let Some(source) = next.pop() {
         let Some(content) = loaded
@@ -379,10 +395,10 @@ pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashS
                     .filter(|file| file.path.ends_with(".rs"))
                     .map(|file| file.path.clone()),
             );
-            break;
+            return (files, false);
         }
     }
-    files
+    (files, true)
 }
 
 #[cfg(test)]
@@ -422,7 +438,8 @@ mod tests {
                 is_source: |_| true,
             },
         )?;
-        let files = build_files(&loaded, Some("demo/build.rs"));
+        let (files, complete) = build_files(&loaded, ["demo/build.rs"]);
+        assert!(complete);
         let expected = [
             "demo/build.rs",
             "demo/helper.rs",
