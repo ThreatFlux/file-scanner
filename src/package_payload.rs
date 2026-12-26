@@ -52,6 +52,22 @@ pub struct PayloadFile {
     pub notes: Vec<String>,
 }
 
+impl PayloadFile {
+    fn from_bytes(path: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        Ok(Self {
+            path: capped_text(path, MAX_PATH_BYTES),
+            size: bytes.len(),
+            hashes: hash_reader(bytes, &mut Vec::new(), 0)?,
+            entropy: package_scan::shannon_entropy(bytes),
+            yara_threat_level: None,
+            yara_matches: Vec::new(),
+            binary: None,
+            script_findings: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NativePayload {
     pub format: String,
@@ -127,46 +143,11 @@ impl PayloadScanner {
             return self.skip(path, "payload scan time budget exhausted");
         }
         let start = Instant::now();
-        let Ok(hashes) = hash_reader(bytes, &mut Vec::new(), 0) else {
+        let Ok(mut file) = PayloadFile::from_bytes(path, bytes) else {
             self.report.retryable = true;
             return self.skip(path, "could not hash payload");
         };
-        let mut file = PayloadFile {
-            path: capped_text(path, MAX_PATH_BYTES),
-            size: bytes.len(),
-            hashes,
-            entropy: package_scan::shannon_entropy(bytes),
-            yara_threat_level: None,
-            yara_matches: Vec::new(),
-            binary: None,
-            script_findings: Vec::new(),
-            notes: Vec::new(),
-        };
-        let timeout = self
-            .remaining
-            .saturating_sub(start.elapsed())
-            .min(YARA_TIMEOUT);
-        if timeout.is_zero() {
-            self.report.retryable = true;
-            file.notes.push("No time left for YARA".into());
-        } else {
-            match analyze_threat_bytes(bytes, Instant::now(), timeout, Some(4096)) {
-                Ok(report) => {
-                    self.severity = self.severity.max(match report.threat_level {
-                        ThreatLevel::Clean => 1,
-                        ThreatLevel::Suspicious => 2,
-                        ThreatLevel::Malicious => 3,
-                        ThreatLevel::Critical => 4,
-                    });
-                    file.yara_threat_level = Some(report.threat_level);
-                    file.yara_matches = report.matches;
-                }
-                Err(error) => {
-                    self.report.retryable = true;
-                    file.notes.push(capped_text(&error.to_string(), 256));
-                }
-            }
-        }
+        self.scan_yara(&mut file, bytes, start);
         if start.elapsed() >= self.remaining {
             self.report.retryable = true;
             file.notes
@@ -180,6 +161,34 @@ impl PayloadScanner {
         self.report.files.push(file);
     }
 
+    fn scan_yara(&mut self, file: &mut PayloadFile, bytes: &[u8], start: Instant) {
+        let timeout = self
+            .remaining
+            .saturating_sub(start.elapsed())
+            .min(YARA_TIMEOUT);
+        if timeout.is_zero() {
+            self.report.retryable = true;
+            file.notes.push("No time left for YARA".into());
+            return;
+        }
+        match analyze_threat_bytes(bytes, Instant::now(), timeout, Some(4096)) {
+            Ok(report) => {
+                self.severity = self.severity.max(match report.threat_level {
+                    ThreatLevel::Clean => 1,
+                    ThreatLevel::Suspicious => 2,
+                    ThreatLevel::Malicious => 3,
+                    ThreatLevel::Critical => 4,
+                });
+                file.yara_threat_level = Some(report.threat_level);
+                file.yara_matches = report.matches;
+            }
+            Err(error) => {
+                self.report.retryable = true;
+                file.notes.push(capped_text(&error.to_string(), 256));
+            }
+        }
+    }
+
     fn inspect_format(&mut self, file: &mut PayloadFile, path: &str, bytes: &[u8]) {
         let mime = crate::metadata::mime_type_of(bytes);
         if matches!(
@@ -189,16 +198,7 @@ impl PayloadScanner {
             inspect_native(file, bytes);
             return;
         }
-        if matches!(
-            mime,
-            "application/zip" | "application/gzip" | "application/x-bzip2"
-        ) || bytes.starts_with(b"!<arch>\n")
-            || bytes.starts_with(b"\xfd7zXZ\0")
-            || bytes.starts_with(b"\x28\xb5\x2f\xfd")
-            || crate::tar_analysis::is_tar_header(bytes)
-            || crate::rar_analysis::rar_signature_version(bytes).is_some()
-            || crate::sevenz_analysis::has_7z_signature(bytes)
-        {
+        if is_nested_stream(mime, bytes) {
             file.notes.push(
                 "Only the raw bytes of this nested archive or compressed stream were scanned"
                     .into(),
@@ -206,32 +206,12 @@ impl PayloadScanner {
             return;
         }
 
-        let lang = if bytes.starts_with(b"#!") && !bytes.starts_with(b"#![") {
-            // The first line may be the only hint for /usr/bin programs.
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
-            match detect_script_type(Path::new(path), &head).0 {
-                ScriptType::Python => Lang::Python,
-                ScriptType::JavaScript => Lang::Js,
-                ScriptType::PowerShell | ScriptType::Batch | ScriptType::Shell => Lang::Shell,
-                _ => {
-                    file.notes.push("Unsupported script interpreter".into());
-                    return;
-                }
-            }
-        } else if matches!(
-            path,
-            "control/config"
-                | "control/postinst"
-                | "control/preinst"
-                | "control/prerm"
-                | "control/postrm"
-        ) {
-            Lang::Shell
-        } else if let Some(lang) = package_scan::language_of(path) {
-            lang
-        } else {
-            return;
-        };
+        if let Some(lang) = script_language(path, bytes, &mut file.notes) {
+            self.scan_script(file, bytes, lang);
+        }
+    }
+
+    fn scan_script(&mut self, file: &mut PayloadFile, bytes: &[u8], lang: Lang) {
         if bytes.len() > package_scan::MAX_FILE_BYTES
             || bytes.len() > package_scan::MAX_TOTAL_BYTES - self.script_bytes
         {
@@ -280,6 +260,39 @@ impl PayloadScanner {
         .into();
         self.report
     }
+}
+
+fn script_language(path: &str, bytes: &[u8], notes: &mut Vec<String>) -> Option<Lang> {
+    if bytes.starts_with(b"#!") && !bytes.starts_with(b"#![") {
+        // The first line may be the only hint for /usr/bin programs.
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+        return match detect_script_type(Path::new(path), &head).0 {
+            ScriptType::Python => Some(Lang::Python),
+            ScriptType::JavaScript => Some(Lang::Js),
+            ScriptType::PowerShell | ScriptType::Batch | ScriptType::Shell => Some(Lang::Shell),
+            _ => {
+                notes.push("Unsupported script interpreter".into());
+                None
+            }
+        };
+    }
+    match path {
+        "control/config" | "control/postinst" | "control/preinst" | "control/prerm"
+        | "control/postrm" => Some(Lang::Shell),
+        _ => package_scan::language_of(path),
+    }
+}
+
+fn is_nested_stream(mime: &str, bytes: &[u8]) -> bool {
+    matches!(
+        mime,
+        "application/zip" | "application/gzip" | "application/x-bzip2"
+    ) || bytes.starts_with(b"!<arch>\n")
+        || bytes.starts_with(b"\xfd7zXZ\0")
+        || bytes.starts_with(b"\x28\xb5\x2f\xfd")
+        || crate::tar_analysis::is_tar_header(bytes)
+        || crate::rar_analysis::rar_signature_version(bytes).is_some()
+        || crate::sevenz_analysis::has_7z_signature(bytes)
 }
 
 fn inspect_native(file: &mut PayloadFile, bytes: &[u8]) {

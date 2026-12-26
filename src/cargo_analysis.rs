@@ -193,134 +193,156 @@ fn inspect_files(
     scanner.finish()
 }
 
-/// Inspect a local gzip tarball with a Cargo package root, regardless of its
-/// filename. Inputs without a readable package manifest are rejected.
-pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
-    ensure!(
-        package_scan::sniff(path)? == Some(ContainerKind::TarGz),
-        "Expected a gzip-compressed .crate archive"
-    );
-    let loaded = package_scan::load_crate(
-        path,
-        &Selector {
-            is_manifest: manifest,
-            is_source: |_| true,
-        },
-    )?;
-    let main = package_scan::root_manifest(&loaded.files, "Cargo.toml", "", true)
-        .context("Missing Cargo.toml at the crate root")?;
-    let root = main
-        .path
-        .strip_suffix("/Cargo.toml")
-        .context("Expected a package directory in the crate")?;
-    let value =
-        parse(main.content.as_deref()).context("Unreadable, oversized or invalid Cargo.toml")?;
-    let package = value
-        .get("package")
-        .context("Missing [package] in Cargo.toml")?;
-    let name = package
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| dependencies::valid_name(s))
-        .context("Missing package name")?;
-    let version = package
-        .get("version")
-        .and_then(Value::as_str)
-        .context("Missing package version")?;
-    ensure!(Version::parse(version).is_ok(), "Invalid package version");
-    let input = InputInfo::from_loaded("crate", &loaded, Some(&main.path));
-    let mut notes = loaded.notes.clone();
-    let mut findings = package_scan::unsafe_entry_findings(&loaded);
-    notes.extend(package_scan::unsafe_entry_note(&loaded));
-    let mut paths = HashSet::new();
-    let prefix = format!("{root}/");
-    let unusual = root != format!("{name}-{version}")
-        || loaded
-            .files
-            .iter()
-            .any(|f| !f.path.starts_with(&prefix) || !paths.insert(&f.path) || f.path.len() > 4096);
-    if unusual {
-        notes.push("Unexpected crate directory, duplicate path, overlong path or file outside the package root. The last root manifest wins.".into());
+struct CrateManifest<'a> {
+    root: &'a str,
+    name: String,
+    version: String,
+    build_script: Option<String>,
+    build_path: Option<String>,
+    default_exists: bool,
+    proc_macro: bool,
+    input: InputInfo,
+}
+
+impl<'a> CrateManifest<'a> {
+    fn read(loaded: &'a LoadedPackage, inventory: &mut dependencies::Inventory) -> Result<Self> {
+        let main = package_scan::root_manifest(&loaded.files, "Cargo.toml", "", true)
+            .context("Missing Cargo.toml at the crate root")?;
+        let root = main
+            .path
+            .strip_suffix("/Cargo.toml")
+            .context("Expected a package directory in the crate")?;
+        let value = parse(main.content.as_deref())
+            .context("Unreadable, oversized or invalid Cargo.toml")?;
+        let package = value
+            .get("package")
+            .context("Missing [package] in Cargo.toml")?;
+        let name = package
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| dependencies::valid_name(s))
+            .context("Missing package name")?;
+        let version = package
+            .get("version")
+            .and_then(Value::as_str)
+            .context("Missing package version")?;
+        ensure!(Version::parse(version).is_ok(), "Invalid package version");
+        let input = InputInfo::from_loaded("crate", loaded, Some(&main.path));
+        inventory.manifest(&value, "Cargo.toml");
+        inventory
+            .matches
+            .extend(advisories::check(name, version, "Cargo.toml package"));
+        let default_exists = loaded.file(&format!("{root}/build.rs")).is_some();
+        let build_script = script(package, default_exists);
+        let build_path = build_script.as_ref().map(|p| format!("{root}/{p}"));
+
+        Ok(Self {
+            root,
+            name: name.into(),
+            version: version.into(),
+            build_script,
+            build_path,
+            default_exists,
+            proc_macro: proc_macro(&value),
+            input,
+        })
     }
-    let mut inventory = dependencies::Inventory::default();
-    inventory.manifest(&value, "Cargo.toml");
-    inventory
-        .matches
-        .extend(advisories::check(name, version, "Cargo.toml package"));
-    let default_exists = loaded.file(&format!("{root}/build.rs")).is_some();
-    let build_script = script(package, default_exists);
-    let build_path = build_script.as_ref().map(|p| format!("{root}/{p}"));
-    let missing_build = build_script
-        .as_deref()
-        .is_some_and(|s| s.is_empty() || package_scan::unsafe_path_kind(s).is_some())
-        || build_path
-            .as_ref()
-            .is_some_and(|p| loaded.file(p).is_none_or(|file| file.content.is_none()));
-    if missing_build {
-        notes.push("Declared build script is outside the package, missing or unreadable.".into());
-    }
-    let original_manifest = loaded
-        .file(&format!("{root}/Cargo.toml.orig"))
-        .and_then(|file| {
-            let Some(orig) = parse(file.content.as_deref())
-                .filter(|v| v.get("package").is_some_and(Value::is_table))
-            else {
-                inventory.incomplete = true;
-                notes.push("Cargo.toml.orig could not be parsed as a package manifest.".into());
-                return None;
-            };
-            inventory.manifest(&orig, "Cargo.toml.orig");
-            let pkg = &orig["package"];
-            let original = OriginalManifest {
-                name: pkg.get("name").and_then(Value::as_str).map(str::to_owned),
-                version: pkg
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                build_script: script(pkg, default_exists),
-                proc_macro: proc_macro(&orig),
-            };
-            if original.name.as_deref().is_some_and(|n| n != name)
-                || original.version.as_deref().is_some_and(|v| v != version)
-                || original.proc_macro != proc_macro(&value)
-                || original.build_script != build_script
-            {
-                notes.push(
-                    "Cargo.toml and Cargo.toml.orig differ in identity or compile-time targets."
-                        .into(),
-                );
-                inventory.incomplete = true;
-            }
-            Some(original)
-        });
-    if let Some(file) = loaded.file(&format!("{root}/Cargo.lock")) {
-        if !parse(file.content.as_deref())
-            .is_some_and(|lock| inventory.lockfile(&lock, (name, version)))
-        {
-            inventory.incomplete = true;
-            notes.push("Cargo.lock was unreadable or lacks the matching local package. Treat its entries as unverified.".into());
+
+    fn check_layout(&self, loaded: &LoadedPackage, notes: &mut Vec<String>) -> bool {
+        let mut paths = HashSet::new();
+        let prefix = format!("{}/", self.root);
+        let unusual = self.root != format!("{}-{}", self.name, self.version)
+            || loaded.files.iter().any(|f| {
+                !f.path.starts_with(&prefix) || !paths.insert(&f.path) || f.path.len() > 4096
+            });
+        if unusual {
+            notes.push("Unexpected crate directory, duplicate path, overlong path or file outside the package root. The last root manifest wins.".into());
         }
-    } else {
-        notes
-            .push("No Cargo.lock. Transitive and resolved dependency versions are unknown.".into());
+        let missing_build = self
+            .build_script
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || package_scan::unsafe_path_kind(s).is_some())
+            || self
+                .build_path
+                .as_ref()
+                .is_some_and(|p| loaded.file(p).is_none_or(|file| file.content.is_none()));
+        if missing_build {
+            notes.push(
+                "Declared build script is outside the package, missing or unreadable.".into(),
+            );
+        }
+
+        !unusual && !missing_build
     }
-    if inventory.incomplete {
-        notes.push("Some package metadata was inconsistent, unreadable or over a limit.".into());
+
+    fn original(
+        &self,
+        loaded: &LoadedPackage,
+        inventory: &mut dependencies::Inventory,
+        notes: &mut Vec<String>,
+    ) -> Option<OriginalManifest> {
+        let file = loaded.file(&format!("{}/Cargo.toml.orig", self.root))?;
+        let Some(orig) = parse(file.content.as_deref())
+            .filter(|v| v.get("package").is_some_and(Value::is_table))
+        else {
+            inventory.incomplete = true;
+            notes.push("Cargo.toml.orig could not be parsed as a package manifest.".into());
+            return None;
+        };
+        inventory.manifest(&orig, "Cargo.toml.orig");
+        let pkg = &orig["package"];
+        let original = OriginalManifest {
+            name: pkg.get("name").and_then(Value::as_str).map(str::to_owned),
+            version: pkg
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            build_script: script(pkg, self.default_exists),
+            proc_macro: proc_macro(&orig),
+        };
+        if original.name.as_deref().is_some_and(|n| n != self.name)
+            || original
+                .version
+                .as_deref()
+                .is_some_and(|v| v != self.version)
+            || original.proc_macro != self.proc_macro
+            || original.build_script != self.build_script
+        {
+            notes.push(
+                "Cargo.toml and Cargo.toml.orig differ in identity or compile-time targets.".into(),
+            );
+            inventory.incomplete = true;
+        }
+        Some(original)
     }
-    let proc_macro = proc_macro(&value);
-    let payload = inspect_files(&loaded, build_path.as_deref(), proc_macro, &mut findings);
-    package_scan::sort_findings(&mut findings);
-    let complete = payload.complete
-        && !loaded.listing_truncated
-        && input.incomplete_reason().is_none()
-        && !inventory.incomplete
-        && !missing_build
-        && !unusual
-        && loaded.unsafe_entries_total == 0
-        && !loaded
-            .notes
-            .iter()
-            .any(|n| n.contains("after its last gzip member"));
+
+    fn read_lock(
+        &self,
+        loaded: &LoadedPackage,
+        inventory: &mut dependencies::Inventory,
+        notes: &mut Vec<String>,
+    ) {
+        if let Some(file) = loaded.file(&format!("{}/Cargo.lock", self.root)) {
+            if !parse(file.content.as_deref())
+                .is_some_and(|lock| inventory.lockfile(&lock, (&self.name, &self.version)))
+            {
+                inventory.incomplete = true;
+                notes.push("Cargo.lock was unreadable or lacks the matching local package. Treat its entries as unverified.".into());
+            }
+        } else {
+            notes.push(
+                "No Cargo.lock. Transitive and resolved dependency versions are unknown.".into(),
+            );
+        }
+    }
+}
+
+fn risk_level(
+    findings: &[SourceFinding],
+    inventory: &dependencies::Inventory,
+    payload: &PayloadReport,
+    complete: bool,
+) -> &'static str {
     let mut risk = findings
         .first()
         .map_or(1, |f| package_scan::severity_rank(&f.severity));
@@ -339,24 +361,77 @@ pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
         "medium" => 2,
         _ => 1,
     };
-    let risk_level = match risk.max(payload_risk) {
+    match risk.max(payload_risk) {
         4 => "critical",
         3 => "high",
         2 => "medium",
         _ => "low",
-    };
+    }
+}
+
+fn scan_complete(loaded: &LoadedPackage, input: &InputInfo) -> bool {
+    !loaded.listing_truncated
+        && input.incomplete_reason().is_none()
+        && loaded.unsafe_entries_total == 0
+        && !loaded
+            .notes
+            .iter()
+            .any(|n| n.contains("after its last gzip member"))
+}
+
+fn load(path: &Path) -> Result<LoadedPackage> {
+    ensure!(
+        package_scan::sniff(path)? == Some(ContainerKind::TarGz),
+        "Expected a gzip-compressed .crate archive"
+    );
+    package_scan::load_crate(
+        path,
+        &Selector {
+            is_manifest: manifest,
+            is_source: |_| true,
+        },
+    )
+}
+
+/// Inspect a local gzip tarball with a Cargo package root, regardless of its
+/// filename. Inputs without a readable package manifest are rejected.
+pub fn analyze_cargo_package(path: &Path) -> Result<CargoAnalysis> {
+    let loaded = load(path)?;
+    let mut inventory = dependencies::Inventory::default();
+    let main = CrateManifest::read(&loaded, &mut inventory)?;
+    let mut notes = loaded.notes.clone();
+    let mut findings = package_scan::unsafe_entry_findings(&loaded);
+    notes.extend(package_scan::unsafe_entry_note(&loaded));
+    let layout_ok = main.check_layout(&loaded, &mut notes);
+    let original_manifest = main.original(&loaded, &mut inventory, &mut notes);
+    main.read_lock(&loaded, &mut inventory, &mut notes);
+    if inventory.incomplete {
+        notes.push("Some package metadata was inconsistent, unreadable or over a limit.".into());
+    }
+    let payload = inspect_files(
+        &loaded,
+        main.build_path.as_deref(),
+        main.proc_macro,
+        &mut findings,
+    );
+    package_scan::sort_findings(&mut findings);
+    let complete = payload.complete
+        && layout_ok
+        && !inventory.incomplete
+        && scan_complete(&loaded, &main.input);
+    let risk_level = risk_level(&findings, &inventory, &payload, complete);
     Ok(CargoAnalysis {
-        name: name.into(),
-        version: version.into(),
-        build_script,
-        proc_macro,
+        name: main.name,
+        version: main.version,
+        build_script: main.build_script,
+        proc_macro: main.proc_macro,
         original_manifest,
         dependencies: inventory.dependencies,
         locked_packages: inventory.locked,
         advisory_data: advisories::info(),
         vulnerabilities: inventory.matches,
         source_findings: findings,
-        input,
+        input: main.input,
         payload,
         risk_level: risk_level.into(),
         complete,

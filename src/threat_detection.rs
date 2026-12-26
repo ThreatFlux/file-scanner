@@ -259,9 +259,6 @@ pub(crate) fn analyze_threat_bytes(
     timeout: Duration,
     match_limit: Option<usize>,
 ) -> Result<ThreatAnalysis> {
-    let file_size = file_data.len() as u64;
-
-    // Scan with the compiled built-in rule set (compiled once per process)
     let rules = builtin_compiled_rules()?;
     let mut scanner = yara_x::Scanner::new(rules);
     scanner.set_timeout(timeout);
@@ -272,96 +269,90 @@ pub(crate) fn analyze_threat_bytes(
         .scan(file_data)
         .map_err(|e| anyhow::anyhow!("Built-in YARA scan failed: {e}"))?;
 
-    // Every matching rule is a real engine match: tags, metadata and the
-    // matched strings all come from the scan, not from the rule text.
-    let mut matches = Vec::new();
-    let mut evidence = Vec::new();
-    let mut threat_classifications = Vec::new();
-    let mut indicators = Vec::new();
-
     let text_file = looks_like_text(file_data);
-    for matching_rule in scan_results.matching_rules() {
-        // The built-in rules are few and small: no detail budget applies.
-        let (mut budget, mut trimmed) = (usize::MAX, false);
-        let (mut rule_match, first_offset) = convert_rule_match(
-            &matching_rule,
-            file_data,
-            true,
-            EVIDENCE_STRINGS_PER_RULE,
-            &mut budget,
-            &mut trimmed,
-        );
-        // A match on weak evidence is reported, marked, and counts for nothing.
-        let weak = weak_evidence_reason(
-            &matching_rule,
-            file_data,
-            &rule_match.tags,
-            text_file,
-            rule_match.metadata.get("severity").map(String::as_str) == Some("high"),
-        );
-        if let Some(reason) = weak {
-            rule_match
-                .metadata
-                .insert(WEAK_EVIDENCE_KEY.to_string(), "weak".to_string());
-            rule_match
-                .metadata
-                .insert("evidence_reason".to_string(), reason.to_string());
-        }
-
-        for tag in &rule_match.tags {
-            if weak.is_some() {
-                break;
-            }
-            if let Some(classification) = tag_to_classification(tag) {
-                if !threat_classifications.contains(&classification) {
-                    threat_classifications.push(classification);
-                }
-            }
-        }
-
-        let yara_match = YaraMatch {
-            rule_identifier: rule_match.rule_identifier.clone(),
-            tags: rule_match.tags.clone(),
-            metadata: rule_match.metadata.clone(),
-        };
-        if weak.is_none() {
-            if let Some(indicator) = create_threat_indicator(&yara_match) {
-                indicators.push(indicator);
-            }
-        }
-        evidence.push(RuleEvidence {
-            rule_identifier: rule_match.rule_identifier,
-            first_offset,
-            strings_total: rule_match.strings_total,
-            strings: rule_match.strings,
-        });
-        matches.push(yara_match);
-    }
-
-    let rules_evaluated = rules.iter().count();
+    let (matches, evidence): (Vec<_>, Vec<_>) = scan_results
+        .matching_rules()
+        .map(|rule| builtin_rule_evidence(&rule, file_data, text_file))
+        .unzip();
+    let (classifications, indicators) = classify_builtin_matches(&matches);
     let threat_level = level_for_matches(&matches, &indicators);
-
-    // Generate recommendations
-    let recommendations =
-        generate_recommendations(&threat_level, &matches, &threat_classifications);
+    let recommendations = generate_recommendations(&threat_level, &matches, &classifications);
 
     let scan_stats = ScanStatistics {
         scan_duration: start_time.elapsed(),
-        rules_evaluated,
+        rules_evaluated: rules.iter().count(),
         patterns_matched: matches.len(),
-        file_size_scanned: file_size,
+        file_size_scanned: file_data.len() as u64,
     };
 
     Ok(ThreatAnalysis {
         matches,
         threat_level,
-        classifications: threat_classifications,
+        classifications,
         indicators,
         scan_stats,
         recommendations,
         enhanced_analysis: None,
         evidence,
     })
+}
+
+/// Preserve the engine's match and evidence even when the strings are too
+/// weak to count toward the verdict.
+fn builtin_rule_evidence(
+    rule: &yara_x::Rule<'_, '_>,
+    data: &[u8],
+    text_file: bool,
+) -> (YaraMatch, RuleEvidence) {
+    // The built-in rules are few and small: no detail budget applies.
+    let (mut budget, mut trimmed) = (usize::MAX, false);
+    let (hit, first_offset) = convert_rule_match(
+        rule,
+        data,
+        true,
+        EVIDENCE_STRINGS_PER_RULE,
+        &mut budget,
+        &mut trimmed,
+    );
+    let mut metadata = hit.metadata;
+    let high_severity = metadata.get("severity").map(String::as_str) == Some("high");
+    if let Some(reason) = weak_evidence_reason(rule, data, &hit.tags, text_file, high_severity) {
+        metadata.insert(WEAK_EVIDENCE_KEY.to_string(), "weak".to_string());
+        metadata.insert("evidence_reason".to_string(), reason.to_string());
+    }
+    let matched = YaraMatch {
+        rule_identifier: hit.rule_identifier.clone(),
+        tags: hit.tags,
+        metadata,
+    };
+    let evidence = RuleEvidence {
+        rule_identifier: hit.rule_identifier,
+        first_offset,
+        strings_total: hit.strings_total,
+        strings: hit.strings,
+    };
+    (matched, evidence)
+}
+
+fn classify_builtin_matches(
+    matches: &[YaraMatch],
+) -> (Vec<ThreatClassification>, Vec<ThreatIndicator>) {
+    let mut classifications = Vec::new();
+    let mut indicators = Vec::new();
+    for hit in matches {
+        if hit.metadata.get(WEAK_EVIDENCE_KEY).map(String::as_str) == Some("weak") {
+            continue;
+        }
+        for class in hit.tags.iter().filter_map(|tag| tag_to_classification(tag)) {
+            if !classifications.contains(&class) {
+                classifications.push(class);
+            }
+        }
+        if let Some(indicator) = create_threat_indicator(hit) {
+            indicators.push(indicator);
+        }
+    }
+    (classifications, indicators)
 }
 
 /// Metadata key set on a built-in match that rests on weak evidence.

@@ -19,7 +19,7 @@ pub(super) struct Manifest {
     pub dependencies: BTreeMap<String, Vec<String>>,
 }
 
-pub(super) fn parse(text: &str) -> Result<Manifest> {
+fn control_fields(text: &str) -> Result<BTreeMap<String, String>> {
     ensure!(!text.contains('\0'), "NUL in control file");
     let mut fields = BTreeMap::new();
     let mut current: Option<&mut String> = None;
@@ -45,16 +45,12 @@ pub(super) fn parse(text: &str) -> Result<Manifest> {
             current = Some(slot.insert(value.trim().to_owned()));
         }
     }
-    let mut required = |key: &str| {
-        fields
-            .remove(key)
-            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(char::is_whitespace))
-            .with_context(|| format!("Missing or invalid Debian {key} field"))
-    };
-    let package = required("package")?;
-    let version = required("version")?;
-    let architecture = required("architecture")?;
-    ensure!(version.parse::<Version>().is_ok(), "Invalid Debian version");
+    Ok(fields)
+}
+
+fn dependency_groups(
+    fields: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut dependencies = BTreeMap::new();
     let mut total = 0;
     for key in [
@@ -81,6 +77,22 @@ pub(super) fn parse(text: &str) -> Result<Manifest> {
             dependencies.insert(key.to_owned(), groups);
         }
     }
+    Ok(dependencies)
+}
+
+pub(super) fn parse(text: &str) -> Result<Manifest> {
+    let mut fields = control_fields(text)?;
+    let mut required = |key: &str| {
+        fields
+            .remove(key)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(char::is_whitespace))
+            .with_context(|| format!("Missing or invalid Debian {key} field"))
+    };
+    let package = required("package")?;
+    let version = required("version")?;
+    let architecture = required("architecture")?;
+    ensure!(version.parse::<Version>().is_ok(), "Invalid Debian version");
+    let dependencies = dependency_groups(&mut fields)?;
     Ok(Manifest {
         package,
         version,

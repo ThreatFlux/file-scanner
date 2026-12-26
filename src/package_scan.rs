@@ -624,6 +624,32 @@ fn load_selected(
         )?,
         ContainerKind::Zip => list_zip(path, &mut unsafe_entries, &mut unsafe_counts)?,
     };
+    listing_notes(&mut notes, ignored, listing_truncated);
+    let mut plan = ReadPlan::select(&listed, select, all_regular, &mut notes);
+    let contents = match container {
+        ContainerKind::Directory => read_dir_files(path, &listed, &plan.want)?,
+        ContainerKind::TarGz | ContainerKind::Tar => read_tar_files(path, container, &plan.want)?,
+        ContainerKind::Zip => read_zip_files(path, &plan.want)?,
+    };
+
+    plan.account_for_unread(&listed, select, &contents, &mut notes);
+    let files = assemble_files(listed, select, contents, &unsafe_entries);
+    Ok(LoadedPackage {
+        container,
+        files,
+        notes,
+        listing_truncated,
+        files_scanned: plan.files_scanned,
+        bytes_scanned: plan.bytes_scanned,
+        files_partial: plan.files_partial,
+        files_skipped: plan.files_skipped,
+        unsafe_entries,
+        unsafe_entries_total: unsafe_counts.entries,
+        unsafe_findings_total: unsafe_counts.findings,
+    })
+}
+
+fn listing_notes(notes: &mut Vec<String>, ignored: usize, listing_truncated: bool) {
     if ignored > 0 {
         notes.push(format!(
             "ignored {ignored} macOS AppleDouble / PAX metadata entries"
@@ -636,120 +662,153 @@ fn load_selected(
             MAX_TAR_EXTENSION_TOTAL / (1024 * 1024)
         ));
     }
+}
 
-    // Decide what to read. Later entries with the same path replace earlier ones.
-    let mut last_for_path: HashMap<&str, usize> = HashMap::new();
-    for (index, entry) in listed.iter().enumerate() {
-        last_for_path.insert(entry.path.as_str(), index);
-    }
-    let mut want: HashSet<usize> = HashSet::new(); // ordinals
-    let mut manifests = 0usize;
-    let mut manifests_unread = 0usize;
-    let mut manifest_sources = 0usize;
-    let mut manifest_source_bytes = 0usize;
-    let mut sources: Vec<usize> = Vec::new();
-    for (index, entry) in listed.iter().enumerate() {
-        if last_for_path.get(entry.path.as_str()) != Some(&index) {
-            continue;
+#[derive(Default)]
+struct ReadPlan {
+    want: HashSet<usize>,
+    files_scanned: usize,
+    bytes_scanned: usize,
+    files_partial: usize,
+    files_skipped: usize,
+}
+
+impl ReadPlan {
+    fn select(
+        listed: &[Listed],
+        select: &Selector,
+        all_regular: bool,
+        notes: &mut Vec<String>,
+    ) -> Self {
+        // Decide what to read. Later entries with the same path replace earlier ones.
+        let mut last_for_path: HashMap<&str, usize> = HashMap::new();
+        for (index, entry) in listed.iter().enumerate() {
+            last_for_path.insert(entry.path.as_str(), index);
         }
-        if (select.is_manifest)(&entry.path) {
-            if entry.size <= MAX_MANIFEST_BYTES as u64 && manifests < 64 {
-                manifests += 1;
-                want.insert(entry.ordinal);
-                // A manifest that is also source (setup.py) is read and scanned
-                // like any source file: the counters must include it.
-                if (select.is_source)(&entry.path) {
-                    manifest_sources += 1;
-                    manifest_source_bytes += entry.size as usize;
+        let mut manifests = 0usize;
+        let mut plan = Self::default();
+        let mut sources: Vec<usize> = Vec::new();
+        for (index, entry) in listed.iter().enumerate() {
+            if last_for_path.get(entry.path.as_str()) != Some(&index) {
+                continue;
+            }
+            if (select.is_manifest)(&entry.path) {
+                if entry.size <= MAX_MANIFEST_BYTES as u64 && manifests < 64 {
+                    manifests += 1;
+                    plan.want.insert(entry.ordinal);
+                    // A manifest that is also source (setup.py) is read and scanned
+                    // like any source file: the counters must include it.
+                    if (select.is_source)(&entry.path) {
+                        plan.files_scanned += 1;
+                        plan.bytes_scanned += entry.size as usize;
+                    }
+                } else {
+                    plan.files_skipped += 1;
+                    notes.push(format!(
+                        "manifest {} is larger than {MAX_MANIFEST_BYTES} bytes or beyond the 64 manifests read; it was not read",
+                        entry.path
+                    ));
                 }
-            } else {
-                manifests_unread += 1;
-                notes.push(format!(
-                    "manifest {} is larger than {MAX_MANIFEST_BYTES} bytes or beyond the 64 manifests read; it was not read",
-                    entry.path
-                ));
-            }
-        } else if (select.is_source)(&entry.path) {
-            sources.push(index);
-        }
-    }
-    sources.sort_by_key(|&i| (listed[i].path.matches('/').count(), listed[i].path.clone()));
-    let mut files_scanned = manifest_sources;
-    let mut bytes_scanned = manifest_source_bytes;
-    let mut files_partial = 0usize;
-    // An unread manifest (setup.py too big to parse) is a file that was not scanned.
-    let mut files_skipped = manifests_unread;
-    for &index in &sources {
-        let entry = &listed[index];
-        let take = (entry.size as usize).min(MAX_FILE_BYTES);
-        if files_scanned >= MAX_SCANNED_FILES || bytes_scanned + take > MAX_TOTAL_BYTES {
-            files_skipped += 1;
-            continue;
-        }
-        if !all_regular && entry.size == 0 {
-            continue;
-        }
-        files_scanned += 1;
-        bytes_scanned += take;
-        if entry.size as usize > MAX_FILE_BYTES {
-            files_partial += 1;
-        }
-        want.insert(entry.ordinal);
-    }
-    if files_skipped > manifests_unread {
-        notes.push(format!(
-            "{} source files were not read: scan limit of {MAX_SCANNED_FILES} files / {} MiB reached (shallowest files are read first)",
-            files_skipped - manifests_unread,
-            MAX_TOTAL_BYTES / (1024 * 1024)
-        ));
-    }
-    if files_partial > 0 {
-        notes.push(format!(
-            "{files_partial} source files are larger than {MAX_FILE_BYTES} bytes and were scanned only in their first {MAX_FILE_BYTES} bytes"
-        ));
-    }
-
-    let mut contents = match container {
-        ContainerKind::Directory => read_dir_files(path, &listed, &want)?,
-        ContainerKind::TarGz | ContainerKind::Tar => read_tar_files(path, container, &want)?,
-        ContainerKind::Zip => read_zip_files(path, &want)?,
-    };
-
-    // The counters above were raised when files were selected. A selected file
-    // that came back without content (permission denied, removed since the
-    // listing, a damaged archive member, blocked by a security agent) was not
-    // scanned: take it out of the scanned counters and count it as not read, so
-    // coverage stays honest and the incomplete-package floor applies.
-    let mut unread: Vec<&str> = Vec::new();
-    for entry in &listed {
-        if !want.contains(&entry.ordinal) || contents.contains_key(&entry.ordinal) {
-            continue;
-        }
-        unread.push(&entry.path);
-        if (select.is_source)(&entry.path) {
-            let manifest = (select.is_manifest)(&entry.path);
-            let counted = if manifest {
-                entry.size as usize
-            } else {
-                (entry.size as usize).min(MAX_FILE_BYTES)
-            };
-            files_scanned = files_scanned.saturating_sub(1);
-            bytes_scanned = bytes_scanned.saturating_sub(counted);
-            if !manifest && entry.size as usize > MAX_FILE_BYTES {
-                files_partial = files_partial.saturating_sub(1);
+            } else if (select.is_source)(&entry.path) {
+                sources.push(index);
             }
         }
-    }
-    if let Some(first) = unread.first() {
-        files_skipped += unread.len();
-        let shown: String = first.chars().take(200).collect();
-        notes.push(format!(
-            "{} source files could not be read: {shown}{}. They are not counted as scanned; check the permissions of the package or whether something is blocking access to it, then analyze it again.",
-            unread.len(),
-            if unread.len() > 1 { " and others" } else { "" }
-        ));
+        plan.select_sources(listed, sources, all_regular, notes);
+        plan
     }
 
+    fn select_sources(
+        &mut self,
+        listed: &[Listed],
+        mut sources: Vec<usize>,
+        all_regular: bool,
+        notes: &mut Vec<String>,
+    ) {
+        sources.sort_by_key(|&i| (listed[i].path.matches('/').count(), listed[i].path.clone()));
+        let manifests_unread = self.files_skipped;
+        for &index in &sources {
+            let entry = &listed[index];
+            let take = (entry.size as usize).min(MAX_FILE_BYTES);
+            if self.files_scanned >= MAX_SCANNED_FILES
+                || self.bytes_scanned + take > MAX_TOTAL_BYTES
+            {
+                self.files_skipped += 1;
+                continue;
+            }
+            if !all_regular && entry.size == 0 {
+                continue;
+            }
+            self.files_scanned += 1;
+            self.bytes_scanned += take;
+            if entry.size as usize > MAX_FILE_BYTES {
+                self.files_partial += 1;
+            }
+            self.want.insert(entry.ordinal);
+        }
+        if self.files_skipped > manifests_unread {
+            notes.push(format!(
+                "{} source files were not read: scan limit of {MAX_SCANNED_FILES} files / {} MiB reached (shallowest files are read first)",
+                self.files_skipped - manifests_unread,
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.files_partial > 0 {
+            notes.push(format!(
+                "{} source files are larger than {MAX_FILE_BYTES} bytes and were scanned only in their first {MAX_FILE_BYTES} bytes", self.files_partial
+            ));
+        }
+    }
+
+    fn account_for_unread(
+        &mut self,
+        listed: &[Listed],
+        select: &Selector,
+        contents: &HashMap<usize, Vec<u8>>,
+        notes: &mut Vec<String>,
+    ) {
+        // The counters above were raised when files were selected. A selected file
+        // that came back without content (permission denied, removed since the
+        // listing, a damaged archive member, blocked by a security agent) was not
+        // scanned: take it out of the scanned counters and count it as not read, so
+        // coverage stays honest and the incomplete-package floor applies.
+        let mut unread: Vec<&str> = Vec::new();
+        for entry in listed {
+            if !self.want.contains(&entry.ordinal) || contents.contains_key(&entry.ordinal) {
+                continue;
+            }
+            unread.push(&entry.path);
+            if (select.is_source)(&entry.path) {
+                let manifest = (select.is_manifest)(&entry.path);
+                let counted = if manifest {
+                    entry.size as usize
+                } else {
+                    (entry.size as usize).min(MAX_FILE_BYTES)
+                };
+                self.files_scanned = self.files_scanned.saturating_sub(1);
+                self.bytes_scanned = self.bytes_scanned.saturating_sub(counted);
+                if !manifest && entry.size as usize > MAX_FILE_BYTES {
+                    self.files_partial = self.files_partial.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(first) = unread.first() {
+            self.files_skipped += unread.len();
+            let shown: String = first.chars().take(200).collect();
+            notes.push(format!(
+                "{} source files could not be read: {shown}{}. They are not counted as scanned; check the permissions of the package or whether something is blocking access to it, then analyze it again.",
+                unread.len(),
+                if unread.len() > 1 { " and others" } else { "" }
+            ));
+        }
+    }
+}
+
+fn assemble_files(
+    listed: Vec<Listed>,
+    select: &Selector,
+    mut contents: HashMap<usize, Vec<u8>>,
+    unsafe_entries: &[UnsafeEntry],
+) -> Vec<LoadedFile> {
     let mut files: Vec<LoadedFile> = listed
         .into_iter()
         .map(|entry| {
@@ -771,7 +830,7 @@ fn load_selected(
     // Links carry no content, but a package that holds one should show it in its
     // file list (unless a regular file of the same name replaces it).
     let regular: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
-    for entry in &unsafe_entries {
+    for entry in unsafe_entries {
         if matches!(entry.kind, "symlink" | "hardlink") {
             let path = normalise_entry_path(&entry.path);
             if !regular.contains(&path) {
@@ -786,19 +845,7 @@ fn load_selected(
         }
     }
 
-    Ok(LoadedPackage {
-        container,
-        files,
-        notes,
-        listing_truncated,
-        files_scanned,
-        bytes_scanned,
-        files_partial,
-        files_skipped,
-        unsafe_entries,
-        unsafe_entries_total: unsafe_counts.entries,
-        unsafe_findings_total: unsafe_counts.findings,
-    })
+    files
 }
 
 type Listing = (Vec<Listed>, bool, usize);
@@ -1056,6 +1103,16 @@ struct PaxRecords {
     size: Option<u64>,
 }
 
+fn pax_size(value: &[u8]) -> Result<u64, ()> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .ok_or(())
+}
+
 /// Pull the path, link target and size from a PAX extended header. `Err` when
 /// the data is not made only of well-formed `len key=value\n` records, or a
 /// `size` is not plain decimal digits: other tar readers parse such data
@@ -1086,15 +1143,7 @@ fn pax_records(data: &[u8]) -> Result<PaxRecords, ()> {
         } else if let Some(value) = record.strip_prefix(b"linkpath=") {
             fields.link = Some(value.to_vec());
         } else if let Some(value) = record.strip_prefix(b"size=") {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return Err(());
-            }
-            fields.size = Some(
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .ok_or(())?,
-            );
+            fields.size = Some(pax_size(value)?);
         }
         rest = &rest[len..];
     }
@@ -1165,19 +1214,12 @@ pub(crate) fn walk_tar_entries<R: Read>(
         .entries()
         .map_err(|_| anyhow::anyhow!("The file is not a readable tar archive"))?
         .raw(true);
-    let mut long_name: Option<Vec<u8>> = None;
-    let mut long_link: Option<Vec<u8>> = None;
-    let mut pax_link: Option<Vec<u8>> = None;
-    let mut pax_name: Option<Vec<u8>> = None;
-    let mut pax_size: Option<u64> = None;
-    let mut pax_headers = 0usize;
-    let mut extensions = 0usize;
-    let mut extension_bytes = 0u64;
+    let mut headers = TarHeaders::default();
     let mut ordinal = 0usize;
     for entry in entries {
         let mut entry = match entry {
             Ok(entry) => entry,
-            Err(_) if was_cut() => return Ok((pax_headers, true)),
+            Err(_) if was_cut() => return Ok((headers.pax_headers, true)),
             Err(_) => anyhow::bail!(TAR_DAMAGED),
         };
         let kind = entry.header().entry_type();
@@ -1189,126 +1231,13 @@ pub(crate) fn walk_tar_entries<R: Read>(
                 | tar::EntryType::XHeader
                 | tar::EntryType::XGlobalHeader
         ) {
-            extensions += 1;
-            if extensions > MAX_TAR_EXTENSIONS {
-                anyhow::bail!(
-                    "The tar archive has more than {MAX_TAR_EXTENSIONS} long-name or PAX header entries and was refused."
-                );
-            }
-            if size > MAX_TAR_EXTENSION_BYTES {
-                anyhow::bail!(
-                    "The tar archive has a long-name or PAX header that declares {size} bytes (limit {MAX_TAR_EXTENSION_BYTES}); it was refused instead of being read into memory."
-                );
-            }
-            extension_bytes = extension_bytes.saturating_add(size);
-            if extension_bytes > MAX_TAR_EXTENSION_TOTAL {
-                return Ok((pax_headers, true));
-            }
-            let mut data = Vec::new();
-            (&mut entry)
-                .take(size)
-                .read_to_end(&mut data)
-                .map_err(|_| anyhow::anyhow!(TAR_DAMAGED))?;
-            match kind {
-                tar::EntryType::GNULongName => {
-                    if long_name.is_some() {
-                        anyhow::bail!(
-                            "The tar archive has two GNU long-name headers in a row; other tar readers pick different names, so it was refused."
-                        );
-                    }
-                    long_name = Some(cut_at_nul(data));
-                }
-                tar::EntryType::GNULongLink => {
-                    if long_link.is_some() {
-                        anyhow::bail!("Two GNU long-link headers in a row were refused.");
-                    }
-                    long_link = Some(cut_at_nul(data));
-                }
-                tar::EntryType::XHeader => {
-                    pax_headers += 1;
-                    // Consecutive PAX headers add up: a later one replaces only the
-                    // keys it carries, as other tar readers do.
-                    let declared = pax_records(&data).map_err(|()| {
-                        anyhow::anyhow!(
-                            "The tar archive has a PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
-                        )
-                    })?;
-                    if declared.path.is_some() {
-                        pax_name = declared.path.map(cut_at_nul);
-                    }
-                    if declared.link.is_some() {
-                        pax_link = declared.link.map(cut_at_nul);
-                    }
-                    if declared.size.is_some() {
-                        pax_size = declared.size;
-                    }
-                }
-                tar::EntryType::XGlobalHeader => {
-                    pax_headers += 1;
-                    let declared = pax_records(&data).map_err(|()| {
-                        anyhow::anyhow!(
-                            "The tar archive has a global PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
-                        )
-                    })?;
-                    if declared.link.is_some() {
-                        anyhow::bail!("A global PAX link target was refused.");
-                    }
-                    if declared.path.is_some() {
-                        anyhow::bail!(
-                            "The tar archive has a global PAX header that sets a path for every entry; other tar readers name files differently from it, so it was refused."
-                        );
-                    }
-                    if declared.size.is_some() {
-                        anyhow::bail!(
-                            "The tar archive has a global PAX header that sets a size for every entry; other tar readers extract different files from it, so it was refused."
-                        );
-                    }
-                }
-                _ => {}
+            if !headers.read_extension(kind, size, &mut entry)? {
+                return Ok((headers.pax_headers, true));
             }
             continue;
         }
-        // npm, bsdtar and Python give the PAX `size` precedence over the header's.
-        // This reader walks the raw headers, so a file whose two sizes differ would
-        // be read at the wrong offset and hide the entries behind it.
-        if let Some(declared) = pax_size.take() {
-            if declared != size {
-                anyhow::bail!(
-                    "The tar archive has an entry whose PAX size ({declared}) differs from its header size ({size}); other tar readers extract different files from it, so it was refused."
-                );
-            }
-        }
-        // A PAX path and a GNU long name on one entry: which one wins differs
-        // between readers, and no packer writes both.
-        if pax_name.is_some() && long_name.is_some() {
-            anyhow::bail!(
-                "The tar archive has an entry with both a PAX path and a GNU long name; other tar readers pick different names, so it was refused."
-            );
-        }
-        let raw_name = cut_at_nul(
-            pax_name
-                .take()
-                .or_else(|| long_name.take())
-                .unwrap_or_else(|| entry.path_bytes().into_owned()),
-        );
-        long_name = None;
-        // Directories, links and devices have no data in npm's tar, bsdtar and
-        // Python, but this raw reader would skip `size` bytes and so hide the
-        // entries inside them. A regular entry whose resolved name ends in a slash
-        // is a directory to them and the same.
-        if size > 0 && (!kind.is_file() || raw_name.ends_with(b"/")) {
-            anyhow::bail!(
-                "The tar archive has a directory, link or device entry that declares {size} bytes of data; other tar readers extract different files from it, so it was refused."
-            );
-        }
-        if pax_link.is_some() && long_link.is_some() {
-            anyhow::bail!("Ambiguous PAX and GNU link targets on one entry were refused.");
-        }
-        let link = pax_link
-            .take()
-            .or_else(|| long_link.take())
-            .or_else(|| entry.link_name_bytes().map(std::borrow::Cow::into_owned))
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let raw_name = headers.resolve_name(kind, size, &entry)?;
+        let link = headers.resolve_link(&entry)?;
         let item = TarItem {
             ordinal,
             path: String::from_utf8_lossy(&raw_name).into_owned(),
@@ -1323,7 +1252,167 @@ pub(crate) fn walk_tar_entries<R: Read>(
             break;
         }
     }
-    Ok((pax_headers, was_cut()))
+    Ok((headers.pax_headers, was_cut()))
+}
+
+#[derive(Default)]
+struct TarHeaders {
+    long_name: Option<Vec<u8>>,
+    long_link: Option<Vec<u8>>,
+    pax: PaxRecords,
+    pax_headers: usize,
+    extensions: usize,
+    extension_bytes: u64,
+}
+
+impl TarHeaders {
+    fn read_extension(
+        &mut self,
+        kind: tar::EntryType,
+        size: u64,
+        entry: &mut dyn Read,
+    ) -> Result<bool> {
+        self.extensions += 1;
+        if self.extensions > MAX_TAR_EXTENSIONS {
+            anyhow::bail!(
+                "The tar archive has more than {MAX_TAR_EXTENSIONS} long-name or PAX header entries and was refused."
+            );
+        }
+        if size > MAX_TAR_EXTENSION_BYTES {
+            anyhow::bail!(
+                "The tar archive has a long-name or PAX header that declares {size} bytes (limit {MAX_TAR_EXTENSION_BYTES}); it was refused instead of being read into memory."
+            );
+        }
+        self.extension_bytes = self.extension_bytes.saturating_add(size);
+        if self.extension_bytes > MAX_TAR_EXTENSION_TOTAL {
+            return Ok(false);
+        }
+        let mut data = Vec::new();
+        entry
+            .take(size)
+            .read_to_end(&mut data)
+            .map_err(|_| anyhow::anyhow!(TAR_DAMAGED))?;
+        match kind {
+            tar::EntryType::GNULongName => {
+                if self.long_name.is_some() {
+                    anyhow::bail!(
+                        "The tar archive has two GNU long-name headers in a row; other tar readers pick different names, so it was refused."
+                    );
+                }
+                self.long_name = Some(cut_at_nul(data));
+            }
+            tar::EntryType::GNULongLink => {
+                if self.long_link.is_some() {
+                    anyhow::bail!("Two GNU long-link headers in a row were refused.");
+                }
+                self.long_link = Some(cut_at_nul(data));
+            }
+            tar::EntryType::XHeader => self.update_pax(&data)?,
+            tar::EntryType::XGlobalHeader => self.global_pax(&data)?,
+            _ => unreachable!("only extension headers are dispatched"),
+        }
+        Ok(true)
+    }
+
+    fn update_pax(&mut self, data: &[u8]) -> Result<()> {
+        self.pax_headers += 1;
+        // Consecutive PAX headers add up: a later one replaces only the
+        // keys it carries, as other tar readers do.
+        let declared = pax_records(data).map_err(|()| {
+            anyhow::anyhow!(
+                "The tar archive has a PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
+            )
+        })?;
+        if declared.path.is_some() {
+            self.pax.path = declared.path.map(cut_at_nul);
+        }
+        if declared.link.is_some() {
+            self.pax.link = declared.link.map(cut_at_nul);
+        }
+        if declared.size.is_some() {
+            self.pax.size = declared.size;
+        }
+        Ok(())
+    }
+
+    fn global_pax(&mut self, data: &[u8]) -> Result<()> {
+        self.pax_headers += 1;
+        let declared = pax_records(data).map_err(|()| {
+            anyhow::anyhow!(
+                "The tar archive has a global PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
+            )
+        })?;
+        if declared.link.is_some() {
+            anyhow::bail!("A global PAX link target was refused.");
+        }
+        if declared.path.is_some() {
+            anyhow::bail!(
+                "The tar archive has a global PAX header that sets a path for every entry; other tar readers name files differently from it, so it was refused."
+            );
+        }
+        if declared.size.is_some() {
+            anyhow::bail!(
+                "The tar archive has a global PAX header that sets a size for every entry; other tar readers extract different files from it, so it was refused."
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_name<R: Read>(
+        &mut self,
+        kind: tar::EntryType,
+        size: u64,
+        entry: &tar::Entry<'_, R>,
+    ) -> Result<Vec<u8>> {
+        // npm, bsdtar and Python give the PAX `size` precedence over the header's.
+        // This reader walks the raw headers, so a file whose two sizes differ would
+        // be read at the wrong offset and hide the entries behind it.
+        if let Some(declared) = self.pax.size.take() {
+            if declared != size {
+                anyhow::bail!(
+                    "The tar archive has an entry whose PAX size ({declared}) differs from its header size ({size}); other tar readers extract different files from it, so it was refused."
+                );
+            }
+        }
+        // A PAX path and a GNU long name on one entry: which one wins differs
+        // between readers, and no packer writes both.
+        if self.pax.path.is_some() && self.long_name.is_some() {
+            anyhow::bail!(
+                "The tar archive has an entry with both a PAX path and a GNU long name; other tar readers pick different names, so it was refused."
+            );
+        }
+        let raw_name = cut_at_nul(
+            self.pax
+                .path
+                .take()
+                .or_else(|| self.long_name.take())
+                .unwrap_or_else(|| entry.path_bytes().into_owned()),
+        );
+        // Directories, links and devices have no data in npm's tar, bsdtar and
+        // Python, but this raw reader would skip `size` bytes and so hide the
+        // entries inside them. A regular entry whose resolved name ends in a slash
+        // is a directory to them and the same.
+        if size > 0 && (!kind.is_file() || raw_name.ends_with(b"/")) {
+            anyhow::bail!(
+                "The tar archive has a directory, link or device entry that declares {size} bytes of data; other tar readers extract different files from it, so it was refused."
+            );
+        }
+        Ok(raw_name)
+    }
+
+    fn resolve_link<R: Read>(&mut self, entry: &tar::Entry<'_, R>) -> Result<Option<String>> {
+        if self.pax.link.is_some() && self.long_link.is_some() {
+            anyhow::bail!("Ambiguous PAX and GNU link targets on one entry were refused.");
+        }
+        let link = self
+            .pax
+            .link
+            .take()
+            .or_else(|| self.long_link.take())
+            .or_else(|| entry.link_name_bytes().map(std::borrow::Cow::into_owned))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        Ok(link)
+    }
 }
 
 fn list_tar(

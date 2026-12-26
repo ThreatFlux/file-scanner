@@ -107,6 +107,36 @@ pub(crate) fn deb_members(path: &Path) -> Result<Vec<(String, u64)>> {
     Ok(members)
 }
 
+#[derive(Default)]
+struct MemberOrder {
+    control_seen: bool,
+    data_seen: bool,
+    extra: usize,
+}
+
+impl MemberOrder {
+    fn accept(&mut self, name: &str) -> Result<()> {
+        if name.starts_with("control.tar") {
+            ensure!(!self.control_seen, "Duplicate or misplaced control archive");
+            self.control_seen = true;
+        } else if name.starts_with("data.tar") {
+            ensure!(
+                self.control_seen && !self.data_seen,
+                "Duplicate or misplaced data archive"
+            );
+            self.data_seen = true;
+        } else {
+            ensure!(
+                name != "debian-binary" && (name.starts_with('_') || self.data_seen),
+                "Unexpected ar member before a required Debian archive"
+            );
+            self.extra += 1;
+            ensure!(self.extra <= 128, "Too many additional ar members");
+        }
+        Ok(())
+    }
+}
+
 /// Validate dpkg member order and boundaries before invoking the visitor.
 fn visit_members(
     path: &Path,
@@ -125,9 +155,7 @@ fn visit_members(
     file.seek(SeekFrom::Start(68))?;
     visit("debian-binary", (&mut file).take(4))?;
     let mut offset = 72;
-    let mut control_seen = false;
-    let mut data_seen = false;
-    let mut extra = 0;
+    let mut order = MemberOrder::default();
     while offset < metadata.len() {
         let mut header = [0; 60];
         file.seek(SeekFrom::Start(offset))?;
@@ -139,28 +167,11 @@ fn visit_members(
             size + size % 2 <= metadata.len().saturating_sub(offset),
             "Truncated ar member or padding"
         );
-        let member = (&mut file).take(size);
-        if name.starts_with("control.tar") {
-            ensure!(!control_seen, "Duplicate or misplaced control archive");
-            control_seen = true;
-        } else if name.starts_with("data.tar") {
-            ensure!(
-                control_seen && !data_seen,
-                "Duplicate or misplaced data archive"
-            );
-            data_seen = true;
-        } else {
-            ensure!(
-                name != "debian-binary" && (name.starts_with('_') || data_seen),
-                "Unexpected ar member before a required Debian archive"
-            );
-            extra += 1;
-            ensure!(extra <= 128, "Too many additional ar members");
-        }
-        visit(name, member)?;
+        order.accept(name)?;
+        visit(name, (&mut file).take(size))?;
         offset += size + size % 2;
     }
-    ensure!(data_seen, "Missing mandatory Debian archive");
+    ensure!(order.data_seen, "Missing mandatory Debian archive");
     Ok(())
 }
 
@@ -275,39 +286,53 @@ impl Scan {
             self.flag("Sensitive system path", &path);
         }
         if item.kind.is_symlink() || item.kind.is_hard_link() {
-            self.links += 1;
-            if control
-                || item.link.as_deref().is_none_or(|target| {
-                    escapes_root(&normalized, target, item.kind.is_hard_link())
-                })
-            {
-                self.flag("Control link or link outside package root", &path);
-            }
-            return Ok(());
-        }
-        if !item.kind.is_file() {
+            self.inspect_link(&item, control, &normalized, &path);
+        } else if item.kind.is_file() {
+            self.regular_file(item, control, &normalized, &path)?;
+        } else {
             self.flag("Special file", &path);
             self.scanner.skip(&path, "Special entry was not read");
-            return Ok(());
         }
+        Ok(())
+    }
+
+    fn inspect_link(&mut self, item: &TarItem<'_>, control: bool, normalized: &str, path: &str) {
+        self.links += 1;
+        if control
+            || item
+                .link
+                .as_deref()
+                .is_none_or(|target| escapes_root(normalized, target, item.kind.is_hard_link()))
+        {
+            self.flag("Control link or link outside package root", path);
+        }
+    }
+
+    fn regular_file(
+        &mut self,
+        item: TarItem<'_>,
+        control: bool,
+        normalized: &str,
+        path: &str,
+    ) -> Result<()> {
         let mode = item.mode.context("Invalid file mode in Debian tar")?;
         if mode & 0o6000 != 0 {
-            self.flag("Setuid or setgid file", &path);
+            self.flag("Setuid or setgid file", path);
         }
         if mode & 0o002 != 0 {
-            self.flag("World-writable file", &path);
+            self.flag("World-writable file", path);
         }
         if control
             && matches!(
-                normalized.as_str(),
+                normalized,
                 "preinst" | "postinst" | "prerm" | "postrm" | "config"
             )
         {
             ensure!(
-                !self.scripts.contains(&normalized),
+                !self.scripts.iter().any(|script| script == normalized),
                 "Duplicate Debian maintainer script"
             );
-            self.scripts.push(normalized.clone());
+            self.scripts.push(normalized.to_owned());
         }
         let is_manifest = control && normalized == "control";
         if is_manifest {
@@ -317,12 +342,16 @@ impl Scan {
                 "Oversized Debian control file"
             );
         }
+        self.scan_contents(item, path, is_manifest)
+    }
+
+    fn scan_contents(&mut self, item: TarItem<'_>, path: &str, is_manifest: bool) -> Result<()> {
         let scan_file = self.files < MAX_PAYLOAD_FILES
             && item.size <= MAX_PAYLOAD_FILE_BYTES as u64
             && item.size <= (MAX_PAYLOAD_BYTES - self.bytes) as u64;
         if !scan_file {
             self.scanner
-                .skip(&path, "Debian file exceeds a payload scanning limit");
+                .skip(path, "Debian file exceeds a payload scanning limit");
             if !is_manifest {
                 return Ok(());
             }
@@ -336,7 +365,7 @@ impl Scan {
         if scan_file {
             self.bytes += bytes.len();
             self.files += 1;
-            self.scanner.scan(&path, &bytes);
+            self.scanner.scan(path, &bytes);
         }
         if is_manifest {
             self.control =

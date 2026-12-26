@@ -326,7 +326,8 @@ Notes:
 4. **Compare and search.** `compare_files` for two files; `search_strings` and `string_details` to hunt a string
    across files.
 5. **Specialist tools** by file kind: `analyze_document` (PDF, Office), `analyze_script`, `inspect_archive`,
-   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`. The overview names the right one.
+   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`,
+   `analyze_cargo_package`. The overview names the right one.
 6. **Detection.** `llm_analyze_file` gives a compact digest and a draft YARA rule. `yara_scan_file` tests a rule.
 7. **Housekeeping.** `cache_status` shows what is cached. `cache_clear` forgets it.
 
@@ -1329,7 +1330,7 @@ paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the fu
 | Argument | Meaning |
 | --- | --- |
 | `package_path` (required) | Absolute path to a local package under the server's file grants. |
-| `section` | `summary` (default), `files`, `findings`, `dependencies`, `vulnerabilities`, or `locked_packages` (Cargo only). |
+| `section` | `summary`, `files`, `findings`, `dependencies`, `vulnerabilities`, or `locked_packages` (Cargo only). |
 | `offset`, `limit`, `max_output_bytes` | Use `next_offset` for the next page. The usual output budget applies. |
 
 Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes

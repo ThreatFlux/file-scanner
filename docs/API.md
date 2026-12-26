@@ -41,7 +41,7 @@ All modules are public. The ones most programs need:
 | `binary_parser`, `entropy_analysis`, `threat_detection`, `behavioral_analysis` | The analyses behind the CLI flags. |
 | `deb_analysis` | `analyze_deb_package(&Path)` returns a `Result<DebAnalysis>` for a local Debian binary package. |
 | `cargo_analysis` | `analyze_cargo_package(&Path)` returns a `Result<CargoAnalysis>` for a local Rust crate. |
-| `package_payload` | `PayloadScanner` applies bounded checks to complete in-memory files. Call `finish()` for a `PayloadReport`. |
+| `package_payload` | `PayloadScanner` checks complete files in memory. Call `finish()` for a `PayloadReport`. |
 | `npm_analysis` | `analyze_npm_package(&Path)`. |
 | `python_analysis` | `analyze_python_package`. |
 | `java_analysis` | Java archive and class file analysis. |

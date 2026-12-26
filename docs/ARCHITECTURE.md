@@ -18,7 +18,8 @@ The binary runs in one of these modes, chosen by the first argument:
 | Invocation | Code |
 |------------|------|
 | `file-scanner <file> [flags]` | `main.rs` builds a `FileMetadata` and runs the analyses the flags ask for. |
-| `llm-analyze`, `yara-scan`, `analyze-npm`, `analyze-python`, `analyze-java`, `analyze-deb`, `analyze-crate` | Handlers in `main.rs`. |
+| `llm-analyze`, `yara-scan`, `analyze-npm`, `analyze-python`, `analyze-java` | Handlers in `main.rs`. |
+| `analyze-deb`, `analyze-crate` | Offline package scanners in `deb_analysis.rs` and `cargo_analysis.rs`. |
 | `mcp-stdio`, `mcp-http`, `mcp-sse` | `McpTransportServer` in `src/mcp_transport.rs`. |
 
 ## Source layout

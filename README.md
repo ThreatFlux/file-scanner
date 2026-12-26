@@ -33,7 +33,7 @@ AI assistants call as a set of tools.
   encryption indicators
 - **Documents, scripts, archives**: PDF and Office macro triage, shell, PowerShell, JavaScript, Python, batch and
   VBScript analysis, and zip, tar, RAR and 7z listing with risk flags
-- **Packages**: offline checks of Debian, Rust Cargo, npm and Python packages and Java archives (JAR, WAR, EAR, AAR, APK)
+- **Packages**: offline checks of Debian, Cargo, npm and Python packages and Java archives (JAR, WAR, EAR, AAR, APK)
 - **YARA**: scan files and directories with your own rules or the built-in set
 - **MCP server**: 19 tools over stdio and Streamable HTTP, built to give an overview first and paged detail on
   request. See [docs/MCP.md](docs/MCP.md)

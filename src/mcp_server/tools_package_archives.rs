@@ -139,33 +139,7 @@ impl FileScannerMcp {
         let result = self
             .state
             .run_blocking(package.tool(), move || {
-                let input = Snapshot::capture(admission)?;
-                let cache = state.section_cache();
-                let (full, status) = if let Some(hit) = cache.get(&input.sha256, package.key()) {
-                    (hit, "hit")
-                } else {
-                    let report = package
-                        .scan(&input.data)
-                        .map_err(|e| format!("Package analysis failed: {e:#}"))?;
-                    if report["payload"]["retryable"] == false {
-                        cache.put(&input.sha256, package.key(), &report);
-                    }
-                    (Arc::new(report), "miss")
-                };
-                input.verify_source()?;
-                let mut value = view(&full, &request, package);
-                value["sha256"] = input.sha256.clone().into();
-                value["cache"] = status.into();
-                if let Some(total) = value["total"].as_u64() {
-                    fit_rows(
-                        &mut value,
-                        "items",
-                        budget.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES),
-                        request.offset.unwrap_or_default(),
-                        total as usize,
-                    );
-                }
-                Ok::<_, String>(respond(value, budget))
+                build_reply(&state, admission, package, &request, budget)
             })
             .await;
         match result {
@@ -188,51 +162,7 @@ fn view(full: &Value, request: &Request, package: Package) -> Value {
         Section::Dependencies => &full["dependencies"],
         Section::LockedPackages => &full["locked_packages"],
         Section::Vulnerabilities => &full["vulnerabilities"],
-        Section::Summary => {
-            let mut counts = json!({});
-            let mut steps = Vec::new();
-            for (key, rows) in [
-                ("files", &payload["files"]),
-                ("findings", findings),
-                ("dependencies", &full["dependencies"]),
-                ("locked_packages", &full["locked_packages"]),
-                ("vulnerabilities", &full["vulnerabilities"]),
-            ] {
-                if let Some(items) = rows.as_array() {
-                    counts[key] = items.len().into();
-                    if !items.is_empty() {
-                        steps.push(json!({
-                            "tool": package.tool(),
-                            "arguments": {"package_path": request.package_path, "section":key},
-                        }));
-                    }
-                }
-            }
-            return json!({
-                "section": section,
-                "package": full.get("package").or_else(|| full.get("name")),
-                "version": full["version"],
-                "architecture": full["architecture"],
-                "source": full["source"],
-                "maintainer": full["maintainer"],
-                "description": full["description"].as_str().map(|text| crate::archive_analysis::capped_text(text, 512)),
-                "build_script": full["build_script"],
-                "proc_macro": full["proc_macro"],
-                "original_manifest": full["original_manifest"],
-                "maintainer_scripts": full["maintainer_scripts"],
-                "risk_level": full["risk_level"],
-                "complete": full["complete"],
-                "notes": full["notes"],
-                "retryable": payload["retryable"],
-                "payload_notes": payload["notes"],
-                "payload_risk": payload["risk_level"],
-                "skipped_files": payload["skipped_files"],
-                "scanned_bytes": payload["scanned_bytes"],
-                "advisory_data": full["advisory_data"],
-                "counts": counts,
-                "next_steps": steps,
-            });
-        }
+        Section::Summary => return summary(full, request, package, findings),
     };
     let mut value = page(
         selected.as_array().map_or(&[][..], Vec::as_slice),
@@ -244,4 +174,87 @@ fn view(full: &Value, request: &Request, package: Package) -> Value {
     value["risk_level"] = full["risk_level"].clone();
     value["retryable"] = payload["retryable"].clone();
     value
+}
+
+fn build_reply(
+    state: &super::ServerState,
+    admission: Admission,
+    package: Package,
+    request: &Request,
+    budget: usize,
+) -> Result<CallToolResult, String> {
+    let input = Snapshot::capture(admission)?;
+    let cache = state.section_cache();
+    let (full, status) = if let Some(hit) = cache.get(&input.sha256, package.key()) {
+        (hit, "hit")
+    } else {
+        let report = package
+            .scan(&input.data)
+            .map_err(|e| format!("Package analysis failed: {e:#}"))?;
+        if report["payload"]["retryable"] == false {
+            cache.put(&input.sha256, package.key(), &report);
+        }
+        (Arc::new(report), "miss")
+    };
+    input.verify_source()?;
+    let mut value = view(&full, request, package);
+    value["sha256"] = input.sha256.clone().into();
+    value["cache"] = status.into();
+    if let Some(total) = value["total"].as_u64() {
+        fit_rows(
+            &mut value,
+            "items",
+            budget.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES),
+            request.offset.unwrap_or_default(),
+            total as usize,
+        );
+    }
+    Ok(respond(value, budget))
+}
+
+fn summary(full: &Value, request: &Request, package: Package, findings: &Value) -> Value {
+    let payload = &full["payload"];
+    let mut counts = json!({});
+    let mut steps = Vec::new();
+    for (key, rows) in [
+        ("files", &payload["files"]),
+        ("findings", findings),
+        ("dependencies", &full["dependencies"]),
+        ("locked_packages", &full["locked_packages"]),
+        ("vulnerabilities", &full["vulnerabilities"]),
+    ] {
+        if let Some(items) = rows.as_array() {
+            counts[key] = items.len().into();
+            if !items.is_empty() {
+                steps.push(json!({
+                    "tool": package.tool(),
+                    "arguments": {"package_path": request.package_path, "section": key},
+                }));
+            }
+        }
+    }
+    json!({
+        "section": Section::Summary,
+        "package": full.get("package").or_else(|| full.get("name")),
+        "version": full["version"],
+        "architecture": full["architecture"],
+        "source": full["source"],
+        "maintainer": full["maintainer"],
+        "description": full["description"].as_str().map(|text| crate::archive_analysis::capped_text(text, 512)),
+        "build_script": full["build_script"],
+        "proc_macro": full["proc_macro"],
+        "original_manifest": full["original_manifest"],
+        "maintainer_scripts": full["maintainer_scripts"],
+        "risk_level": full["risk_level"],
+        "complete": full["complete"],
+        "notes": full["notes"],
+        "retryable": payload["retryable"],
+        "payload_notes": payload["notes"],
+        "payload_risk": payload["risk_level"],
+        "skipped_files": payload["skipped_files"],
+        "scanned_bytes": payload["scanned_bytes"],
+        "advisory_data": full["advisory_data"],
+        "counts": counts,
+        "next_steps": steps,
+    })
 }

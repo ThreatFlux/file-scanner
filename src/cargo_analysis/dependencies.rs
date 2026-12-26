@@ -78,23 +78,68 @@ fn lock_source(source: Option<&str>) -> &'static str {
     }
 }
 
+fn malformed_spec(alias: &str, name: &str, requirement: Option<&str>, spec: &Value) -> bool {
+    !valid_name(alias)
+        || !valid_name(name)
+        || requirement.is_some_and(|s| VersionReq::parse(s).is_err())
+        || [
+            "git",
+            "path",
+            "registry",
+            "registry-index",
+            "version",
+            "package",
+            "rev",
+        ]
+        .iter()
+        .any(|key| {
+            spec.get(*key)
+                .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        })
+        || spec
+            .get("workspace")
+            .is_some_and(|v| v.as_bool() != Some(true))
+}
+
+fn dependency_source(spec: &Value, concerns: &mut Vec<&'static str>) -> &'static str {
+    if spec.get("git").is_some() {
+        if spec.get("rev").is_none() {
+            concerns.push("git dependency without a revision");
+        }
+        "git"
+    } else if spec.get("path").is_some() {
+        "path"
+    } else if spec.get("workspace").is_some() {
+        "workspace"
+    } else if spec.get("registry").is_some() || spec.get("registry-index").is_some() {
+        concerns.push("alternative registry");
+        "other"
+    } else {
+        "crates.io"
+    }
+}
+
+fn valid_package_fields(pkg: &Value, manifest: &str) -> bool {
+    // The original manifest may inherit its version from the workspace.
+    let name = pkg
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(valid_name);
+    let version = pkg.get("version").is_some_and(|v| {
+        v.as_str().is_some_and(|s| Version::parse(s).is_ok())
+            || (manifest == "Cargo.toml.orig"
+                && v.get("workspace").and_then(Value::as_bool) == Some(true))
+    });
+    let build = pkg
+        .get("build")
+        .is_none_or(|v| v.as_bool().is_some() || v.as_str().is_some_and(|s| !s.is_empty()));
+    name && version && build
+}
+
 impl Inventory {
     pub fn manifest(&mut self, value: &Value, manifest: &'static str) {
-        // Only validate metadata we consume. In a pre-normalization manifest
-        // the version may be inherited from the parent workspace.
         if let Some(pkg) = value.get("package") {
-            self.incomplete |= !pkg
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(valid_name)
-                || !pkg.get("version").is_some_and(|v| {
-                    v.as_str().is_some_and(|s| Version::parse(s).is_ok())
-                        || (manifest == "Cargo.toml.orig"
-                            && v.get("workspace").and_then(Value::as_bool) == Some(true))
-                })
-                || pkg
-                    .get("build")
-                    .is_some_and(|v| v.as_bool().is_none() && v.as_str().is_none_or(str::is_empty));
+            self.incomplete |= !valid_package_fields(pkg, manifest);
         }
         if let Some(lib) = value.get("lib") {
             self.incomplete |= !lib.is_table()
@@ -138,83 +183,59 @@ impl Inventory {
                     self.incomplete = true;
                     return;
                 }
-                let name = spec.get("package").and_then(Value::as_str).unwrap_or(alias);
-                let requirement = spec
-                    .as_str()
-                    .or_else(|| spec.get("version").and_then(Value::as_str));
-                let malformed = !valid_name(alias)
-                    || !valid_name(name)
-                    || requirement.is_some_and(|s| VersionReq::parse(s).is_err())
-                    || [
-                        "git",
-                        "path",
-                        "registry",
-                        "registry-index",
-                        "version",
-                        "package",
-                        "rev",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        spec.get(*key)
-                            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
-                    })
-                    || spec
-                        .get("workspace")
-                        .is_some_and(|v| v.as_bool() != Some(true));
-                self.incomplete |= malformed;
-                let mut concerns = Vec::new();
-                let source = if spec.get("git").is_some() {
-                    if spec.get("rev").is_none() {
-                        concerns.push("git dependency without a revision");
-                    }
-                    "git"
-                } else if spec.get("path").is_some() {
-                    "path"
-                } else if spec.get("workspace").is_some() {
-                    "workspace"
-                } else if spec.get("registry").is_some() || spec.get("registry-index").is_some() {
-                    concerns.push("alternative registry");
-                    "other"
-                } else {
-                    if requirement.is_none() {
-                        self.incomplete = true;
-                    }
-                    "crates.io"
-                };
-                if requirement.is_some_and(|r| r.trim() == "*") {
-                    concerns.push("unrestricted version");
-                }
-                let possible_typo_of = similar(name);
-                if possible_typo_of.is_some() {
-                    concerns.push("one edit from a common crate name");
-                }
-                // Published Cargo.toml controls resolution. Never treat the
-                // original manifest or a compatible version range as a pin.
-                if !malformed && source == "crates.io" && manifest == "Cargo.toml" {
-                    if let Some(pin) = requirement.and_then(|s| s.trim().strip_prefix('=')) {
-                        self.matches.extend(advisories::check(
-                            name,
-                            pin.trim(),
-                            "exact Cargo.toml pin",
-                        ));
-                    }
-                }
-                if target.is_some_and(|s| s.len() > 256) {
-                    self.incomplete = true;
-                }
-                self.dependencies.push(CargoDependency {
-                    manifest,
-                    section,
-                    target: target.map(|s| s.chars().take(256).collect()),
-                    name: name.into(),
-                    alias: (alias != name).then(|| alias.clone()),
-                    requirement: requirement.map(str::to_owned),
-                    source,
-                    possible_typo_of,
-                    concerns,
-                });
+                self.dependency(alias, spec, manifest, section, target);
             }
+        }
+    }
+
+    fn dependency(
+        &mut self,
+        alias: &str,
+        spec: &Value,
+        manifest: &'static str,
+        section: &'static str,
+        target: Option<&str>,
+    ) {
+        let name = spec.get("package").and_then(Value::as_str).unwrap_or(alias);
+        let requirement = spec
+            .as_str()
+            .or_else(|| spec.get("version").and_then(Value::as_str));
+        let malformed = malformed_spec(alias, name, requirement, spec);
+        let mut concerns = Vec::new();
+        let source = dependency_source(spec, &mut concerns);
+        self.incomplete |= malformed || (source == "crates.io" && requirement.is_none());
+        if requirement.is_some_and(|r| r.trim() == "*") {
+            concerns.push("unrestricted version");
+        }
+        let possible_typo_of = similar(name);
+        if possible_typo_of.is_some() {
+            concerns.push("one edit from a common crate name");
+        }
+        if !malformed && source == "crates.io" && manifest == "Cargo.toml" {
+            self.check_pin(name, requirement);
+        }
+        if target.is_some_and(|s| s.len() > 256) {
+            self.incomplete = true;
+        }
+        self.dependencies.push(CargoDependency {
+            manifest,
+            section,
+            target: target.map(|s| s.chars().take(256).collect()),
+            name: name.into(),
+            alias: (alias != name).then(|| alias.to_owned()),
+            requirement: requirement.map(str::to_owned),
+            source,
+            possible_typo_of,
+            concerns,
+        });
+    }
+
+    // Published Cargo.toml controls resolution. Never treat a compatible
+    // version range or the original manifest as a pin.
+    fn check_pin(&mut self, name: &str, requirement: Option<&str>) {
+        if let Some(pin) = requirement.and_then(|s| s.trim().strip_prefix('=')) {
+            self.matches
+                .extend(advisories::check(name, pin.trim(), "exact Cargo.toml pin"));
         }
     }
 
