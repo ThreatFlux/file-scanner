@@ -22,7 +22,7 @@ use crate::{
     mcp_server::{
         output::strip_nulls, paths::Expect, tools_formats::detect_file_kind, FileScannerMcp,
     },
-    strings::{extract_strings, ExtractedStrings},
+    strings::{scan_rule_strings, ExtractedStrings},
 };
 
 /// `token_limit` when the caller names none (characters of compact JSON).
@@ -502,8 +502,28 @@ impl FileScannerMcp {
             .await
             .map_err(|e| format!("{e:#}"))?;
 
-        let strings = extract_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
-        let key_strings = self.extract_key_strings(&strings, request.max_strings.unwrap_or(50));
+        let key_strings = {
+            let scan = scan_rule_strings(&path, min_string_len).map_err(|e| format!("{e:#}"))?;
+            let limit = request.max_strings.unwrap_or(50);
+            // Rule suggestions must reference literal bytes. Do not generate
+            // conditions from a redaction marker or a decoded wide string.
+            let ranked = scan
+                .highlights
+                .iter()
+                .filter(|row| {
+                    row.encoding == crate::strings::StringEncoding::Ascii
+                        && row.value != "[redacted assignment]"
+                        && row.value.len() <= 100
+                })
+                .map(|row| row.value.clone());
+            let fallback = self.extract_key_strings(&scan.to_extracted(), limit);
+            let mut seen = std::collections::HashSet::new();
+            ranked
+                .chain(fallback)
+                .filter(|value| seen.insert(value.clone()))
+                .take(limit)
+                .collect()
+        };
         let hex_patterns = self.extract_hex_patterns(&path, pattern_size)?;
 
         let mut notes = Vec::new();
@@ -643,6 +663,9 @@ impl FileScannerMcp {
             .interesting_strings
             .iter()
             .filter_map(|s| {
+                if crate::strings::contains_credentials(&s.value) {
+                    return None;
+                }
                 let text = key_text(&s.value, 100)?;
                 Some((category_rank(&s.category), s.offset, text))
             })
@@ -660,7 +683,10 @@ impl FileScannerMcp {
             if key_strings.len() >= max_count {
                 break;
             }
-            if (8..=100).contains(&s.len()) && seen.insert(s.as_str()) {
+            if (8..=100).contains(&s.len())
+                && !crate::strings::contains_credentials(s)
+                && seen.insert(s.as_str())
+            {
                 key_strings.push(s.clone());
             }
         }

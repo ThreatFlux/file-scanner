@@ -2420,3 +2420,673 @@ async fn the_budget_never_shortens_a_path_in_a_next_step() {
         }
     }
 }
+
+#[tokio::test]
+async fn profiles_keep_identity_and_assessment_at_the_minimum_budget() {
+    let h = Harness::new().await;
+    let path = sample("c_advanced_binary");
+    for profile in ["quick", "triage", "deep", "forensic"] {
+        let (v, size) = h
+            .ok(
+                "analyze_file",
+                json!({
+                    "file_path": path, "profile": profile, "max_output_bytes": 4000,
+                }),
+            )
+            .await;
+        assert!(size <= 4000);
+        assert_eq!(v["profile"], profile, "{v}");
+        assert!(v["identity"].is_object(), "{v}");
+        assert!(v["entropy"]["overall"].is_number(), "{v}");
+        assert_eq!(v["trust"]["release_status"], "not_checked");
+        assert!(v["assessment"]["reasons"].is_array());
+        match profile {
+            "quick" => assert!(v.get("threats").is_none()),
+            "triage" => assert!(v["threats"]["rules_evaluated"].is_number(), "{v}"),
+            _ => assert!(v["enhanced_threats"]["rules_evaluated"].is_number(), "{v}"),
+        }
+    }
+    let error = h
+        .err(
+            "analyze_file",
+            json!({"file_path":path,"profile":"quick","all":true}),
+        )
+        .await;
+    assert!(error.contains("explicit sections"));
+    let error = h
+        .err(
+            "analyze_file",
+            json!({"file_path":path,"expected_sha256":"abc"}),
+        )
+        .await;
+    assert!(error.contains("64 hexadecimal"));
+}
+
+#[tokio::test]
+async fn an_operator_catalog_and_an_expected_digest_are_independent_evidence() {
+    use file_scanner::mcp_server::provenance::ReleaseCatalog;
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir);
+    let hash = file_scanner::hash::calculate_sha256_only(&path)
+        .await
+        .unwrap();
+    let entry = json!({"repository":"owner/repo", "tag":"v1", "asset":"mixed.bin",
+                        "asset_sha256":hash, "sha256":hash});
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, json!([entry, entry]).to_string()).unwrap();
+    assert!(ReleaseCatalog::load(&catalog).is_err());
+    std::fs::write(&catalog, json!([entry]).to_string()).unwrap();
+    let h = Harness::with_config(|c| c.releases = ReleaseCatalog::load(&catalog).unwrap()).await;
+    let (v, _) = h
+        .ok(
+            "analyze_file",
+            json!({
+                "file_path":path, "profile":"triage", "expected_sha256":"0".repeat(64)
+            }),
+        )
+        .await;
+    assert_eq!(v["trust"]["release_status"], "matched");
+    assert_eq!(v["trust"]["expected_sha256_match"], false);
+    assert_eq!(v["assessment"]["verdict"], "review");
+    std::fs::write(&path, b"different").unwrap();
+    let (other, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    assert_eq!(other["trust"]["release_status"], "no_catalog_match");
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn review_profile_and_retry_links_preserve_an_alias_for_native_bytes() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join(std::ffi::OsStr::from_bytes(b"input-\xff"));
+    let alias = dir.path().join("alias");
+    std::fs::copy(sample("c_advanced_binary"), &file).unwrap();
+    symlink(&file, &alias).unwrap();
+    let h = Harness::with_config(|c| c.allow_files.push(alias.clone())).await;
+    let (profile, _) = h
+        .ok(
+            "analyze_file",
+            json!({"file_path":alias,"profile":"triage"}),
+        )
+        .await;
+    let args = &profile["next_steps"][0]["arguments"];
+    assert_eq!(args["file_path"], json!(alias));
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], profile["sha256"]);
+    let (empty, _) = h
+        .ok(
+            "search_strings",
+            json!({"file_path":alias,"query":"unmatched-for-retry"}),
+        )
+        .await;
+    let retry = &empty["next_steps"][0]["arguments"];
+    assert_eq!(retry["file_path"], json!(alias));
+    let (retry_rows, _) = h.ok("query_analysis", retry.clone()).await;
+    assert_eq!(retry_rows["sha256"], profile["sha256"]);
+}
+
+#[tokio::test]
+async fn a_single_file_grant_never_becomes_a_directory_grant() {
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir).canonicalize().unwrap();
+    let sibling = dir.path().join("other");
+    std::fs::copy(&path, &sibling).unwrap();
+    let h = Harness::with_config(|c| c.allow_files.push(path.clone())).await;
+    h.ok("analyze_file", json!({"file_path":path})).await;
+    for tool in ["analyze_file", "search_strings", "query_analysis"] {
+        let mut args = json!({"file_path":sibling});
+        if tool == "search_strings" {
+            args["query"] = "evil".into();
+        }
+        if tool == "query_analysis" {
+            args["section"] = "strings".into();
+        }
+        assert!(h.err(tool, args).await.contains("outside"));
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let child = path.join("inside");
+    std::fs::write(&child, b"denied").unwrap();
+    for denied in [&path, &child] {
+        assert!(h
+            .err("analyze_file", json!({"file_path":denied}))
+            .await
+            .contains("outside"));
+    }
+}
+
+#[tokio::test]
+async fn string_tools_accept_the_same_patterns_and_recover_from_empty_results() {
+    let h = Harness::new().await;
+    let dir = TempDir::new().unwrap();
+    let path = strings_file(&dir);
+    for tool in ["query_analysis", "search_strings"] {
+        for pattern in [
+            json!({"query":"evil[.]example","regex":true,"category":"network"}),
+            json!({"regex":"evil[.]example","category":"URL","encoding":"ascii"}),
+            json!({"filter":"Wide text","encoding":"utf16le","min_length":4}),
+        ] {
+            let mut args = pattern;
+            args["file_path"] = json!(path);
+            if tool == "query_analysis" {
+                args["section"] = "strings".into();
+            }
+            let (v, _) = h.ok(tool, args).await;
+            assert_eq!(v["total"], 1, "{tool} {v}");
+        }
+        let mut args = json!({"file_path":path,"filter":"does not exist"});
+        if tool == "query_analysis" {
+            args["section"] = "strings".into();
+        }
+        let (empty, _) = h.ok(tool, args.clone()).await;
+        assert_eq!(empty["total"], 0);
+        let step = &empty["next_steps"][0];
+        assert_eq!(step["arguments"]["expected_sha256"], empty["sha256"]);
+        let (retry, _) = h
+            .ok(step["tool"].as_str().unwrap(), step["arguments"].clone())
+            .await;
+        assert!(
+            retry["items"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "{retry}"
+        );
+        args["query"] = "different".into();
+        assert!(h.err(tool, args).await.contains("aliases"));
+    }
+    let (rows, _) = h
+        .ok(
+            "query_analysis",
+            json!({
+                "file_path":path, "section":"strings", "list":"highlights"
+            }),
+        )
+        .await;
+    assert_eq!(
+        rows["items"][0]["value"],
+        "http://evil.example.com/payload.bin"
+    );
+}
+
+#[tokio::test]
+async fn evidence_review_utf16be_agrees_with_and_without_a_filter() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wide");
+    std::fs::write(&path, b"\0A\0B\0C\0D").unwrap();
+    for filtered_first in [false, true] {
+        let h = Harness::new().await;
+        for (i, filtered) in [filtered_first, !filtered_first, filtered_first]
+            .into_iter()
+            .enumerate()
+        {
+            let mut args = json!({"file_path":path, "query":"ABCD"});
+            if filtered {
+                args["encoding"] = "utf16be".into();
+            }
+            let (page, _) = h.ok("search_strings", args).await;
+            assert_eq!(page["total"], 1, "{page}");
+            assert_eq!(page["items"][0]["encoding"], "utf16be");
+            assert_eq!(page["items"][0]["offset"], 0);
+            assert_eq!(page["items"][0]["value"], "ABCD");
+            assert_eq!(page["cache"], if i == 0 { "miss" } else { "hit" });
+        }
+    }
+}
+
+#[tokio::test]
+async fn encoding_followup_excludes_other_encodings_of_the_same_text() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mixed");
+    std::fs::write(&path, b"ABCD\xff\0A\0B\0C\0D").unwrap();
+    let h = Harness::new().await;
+    for encoding in ["ascii", "utf16be"] {
+        let (page, _) = h
+            .ok(
+                "search_strings",
+                json!({"file_path":path, "query":"ABCD", "encoding":encoding}),
+            )
+            .await;
+        let args = &page["next_steps"][0]["arguments"];
+        let (rows, _) = h.ok("query_analysis", args.clone()).await;
+        assert_eq!(rows["total"], 1, "{rows}");
+        assert_eq!(args["encoding"], encoding);
+        assert_eq!(rows["items"][0]["offset"], page["items"][0]["offset"]);
+    }
+}
+
+#[tokio::test]
+async fn evidence_review_string_link_preserves_the_minimum() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("short");
+    std::fs::write(&path, b"ab\0cd").unwrap();
+    let h = Harness::new().await;
+    let (overview, _) = h
+        .ok(
+            "analyze_file",
+            json!({
+                "file_path":path, "profile":"quick", "min_string_length":2
+            }),
+        )
+        .await;
+    let args = &overview["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["arguments"]["section"] == "strings")
+        .unwrap()["arguments"];
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["total"], 2, "{rows}");
+    assert_eq!(rows["cache"], "hit");
+    assert_eq!(args["expected_sha256"], overview["sha256"]);
+    assert_eq!(args["min_string_length"], 2);
+}
+
+#[tokio::test]
+async fn evidence_review_first_offset_precedes_the_retained_pattern_sample() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("urls");
+    let body = format!("https://example.org\n{}", "http://example.com\n".repeat(10));
+    std::fs::write(&path, body).unwrap();
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        let (profile, _) = h
+            .ok("analyze_file", json!({"file_path":path,"profile":"triage"}))
+            .await;
+        let network = profile["threats"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["rule"] == "network_communication")
+            .unwrap();
+        assert_eq!(network["matches"], 11);
+        assert_eq!(network["first_offset"], 0, "{network}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_review_forensic_distinguishes_request_reuse_from_cache_hits() {
+    let path = sample("c_advanced_binary");
+    for cache_enabled in [true, false] {
+        let h = Harness::with_config(|c| c.cache_enabled = cache_enabled).await;
+        for expected in ["miss", if cache_enabled { "hit" } else { "miss" }] {
+            let (report, _) = h
+                .ok(
+                    "analyze_file",
+                    json!({"file_path":path,"profile":"forensic"}),
+                )
+                .await;
+            assert_eq!(report["cache"], expected);
+            if !cache_enabled {
+                assert!(report["cache_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--no-cache"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn profile_evidence_steps_replay_against_the_cached_rule_scan() {
+    let h = Harness::new().await;
+    let path = sample("c_advanced_binary");
+    for profile in ["triage", "deep"] {
+        let (result, _) = h
+            .ok("analyze_file", json!({"file_path":path, "profile":profile}))
+            .await;
+        let mut linked = 0;
+        for step in result["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["tool"] == "query_analysis")
+        {
+            assert_eq!(
+                step["arguments"]["expected_sha256"], result["sha256"],
+                "{step}"
+            );
+            linked += 1;
+        }
+        assert!(linked > 1);
+        let step = &result["next_steps"][0];
+        let args = &step["arguments"];
+        assert!(
+            matches!(args["list"].as_str(), Some("evidence" | "engine_evidence")),
+            "{step}"
+        );
+        let (rows, _) = h.ok("query_analysis", args.clone()).await;
+        assert_eq!(rows["cache"], "hit");
+        assert!(rows["items"][0]["rule_identifier"].is_string(), "{rows}");
+        assert!(rows["items"][0]["strings_total"].is_number(), "{rows}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_import_replay_rejects_a_parser_change_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("sample.bin");
+    let archive = dir.path().join("sample.jar");
+    std::fs::copy(sample("c_advanced_binary"), &original).unwrap();
+    let h = Harness::with_config(|c| c.allow_roots.push(dir.path().to_path_buf())).await;
+    let (profile, _) = h
+        .ok(
+            "analyze_file",
+            json!({"file_path":original, "profile":"triage"}),
+        )
+        .await;
+    let args = profile["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["arguments"]["list"] == "imports")
+        .expect("fixture has imports")["arguments"]
+        .clone();
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], profile["sha256"]);
+    std::fs::rename(&original, &archive).unwrap();
+    symlink(&archive, &original).unwrap();
+    let error = h.err("query_analysis", args.clone()).await;
+    assert!(error.contains("expected_parser_class"), "{error}");
+    assert_eq!(args["expected_parser_class"], "content");
+    assert_eq!(args["expected_sha256"], profile["sha256"]);
+}
+
+#[tokio::test]
+async fn review_evidence_is_bound_to_the_original_digest() {
+    let h = Harness::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample");
+    std::fs::copy(sample("c_advanced_binary"), &path).unwrap();
+    let (report, _) = h
+        .ok("analyze_file", json!({"file_path":path,"profile":"triage"}))
+        .await;
+    let args = report["next_steps"][0]["arguments"].clone();
+    assert_eq!(args["expected_sha256"], report["sha256"]);
+    let (rows, _) = h.ok("query_analysis", args.clone()).await;
+    assert_eq!(rows["sha256"], report["sha256"]);
+    std::fs::write(&path, "replacement").unwrap();
+    assert!(h
+        .err("query_analysis", args)
+        .await
+        .contains("expected_sha256"));
+}
+
+#[tokio::test]
+async fn review_manifest_grants_do_not_expand_to_package_trees() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("private.js"), b"unrelated sibling").unwrap();
+    for (tool, manifest, body) in [
+        (
+            "analyze_npm_package",
+            "package.json",
+            r#"{"name":"demo","version":"1.0.0"}"#,
+        ),
+        (
+            "analyze_python_package",
+            "pyproject.toml",
+            "[project]\nname='demo'\nversion='1.0.0'",
+        ),
+        (
+            "analyze_python_package",
+            "setup.py",
+            "from setuptools import setup\nsetup()",
+        ),
+        (
+            "analyze_python_package",
+            "setup.cfg",
+            "[metadata]\nname=demo\nversion=1.0.0",
+        ),
+    ] {
+        let path = dir.path().join(manifest);
+        std::fs::write(&path, body).unwrap();
+        let path = path.canonicalize().unwrap();
+        let h = Harness::with_config(|c| c.allow_files.push(path.clone())).await;
+        h.ok("analyze_file", json!({"file_path": path})).await;
+        let error = h.err(tool, json!({"package_path":path})).await;
+        assert!(error.contains("outside"), "{error}");
+        assert!(!error.contains("private.js"));
+    }
+}
+
+#[tokio::test]
+async fn review_automatic_excerpts_and_rules_exclude_assignment_values() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("strings");
+    let h = Harness::new().await;
+    std::fs::write(&path, b"password=$ tool auth private-token\0token=https://secret.example.org/hidden\0plain marker value\0").unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let excerpts = overview["interesting_strings"].to_string();
+    assert!(
+        !excerpts.contains("private-token") && !excerpts.contains("secret.example.org"),
+        "{excerpts}"
+    );
+    std::fs::write(&path, b"password=hunter2\0plain marker value\0").unwrap();
+    let (digest, _) = h
+        .ok(
+            "llm_analyze_file",
+            json!({"file_path":path,"max_strings":1}),
+        )
+        .await;
+    assert_eq!(digest["key_strings"], json!(["plain marker value"]));
+}
+
+#[tokio::test]
+async fn ranked_evidence_only_suggests_literal_ascii_rule_strings() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let url = "https://example.org/a";
+    let mut data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    data.resize(60, 0);
+    data.extend_from_slice(url.as_bytes());
+    data.extend_from_slice(b"\0go1.27.1\0\0");
+    data.extend(
+        "https://wide.example.org"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    std::fs::write(&path, &data).unwrap();
+    for max in [1, 8] {
+        let (digest, _) = h
+            .ok(
+                "llm_analyze_file",
+                json!({"file_path":path,"max_strings":max}),
+            )
+            .await;
+        let keys = digest["key_strings"].as_array().unwrap();
+        assert_eq!(keys[0], url);
+        for key in keys {
+            let literal = key.as_str().unwrap().as_bytes();
+            assert!(
+                data.windows(literal.len()).any(|bytes| bytes == literal),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_token_metrics_remain_available_to_the_model() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let metrics = ["token_count=5", "max_token_length: 64"];
+    std::fs::write(&path, metrics.join("\0")).unwrap();
+    let args = json!({"file_path": path});
+    let (digest, _) = h.ok("llm_analyze_file", args.clone()).await;
+    assert_eq!(digest["key_strings"], json!(metrics));
+    let (overview, _) = h.ok("analyze_file", args).await;
+    assert!(!overview["interesting_strings"]
+        .to_string()
+        .contains("[redacted assignment]"));
+}
+
+#[tokio::test]
+async fn review_yara_skips_assignments_and_url_userinfo_before_extracting_literals() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let public = "https://public.test/path";
+    let rows = [
+        "secret_key=fixture-value",
+        r#"{"API_KEY_ID": "https://private.test/hidden"}"#,
+        "https://user:private@example.org/path",
+        public,
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path": path, "sections": ["yara_indicators"]});
+    for expected in ["miss", "hit"] {
+        let (indicators, _) = h.ok("analyze_file", args.clone()).await;
+        assert_eq!(indicators["cache"], expected);
+        assert_eq!(
+            indicators["yara_indicators"]["unique_strings"],
+            json!([public])
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_round_compound_secrets_remain_in_raw_evidence_only() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let rows = [
+        "secret_key=fixture-value",
+        "AWS_SECRET_ACCESS_KEY=fixture-value",
+        "API_KEY_ID=fixture-value",
+        r#"{"secret_key": "https://private.test/hidden"}"#,
+        r#"'API_KEY_ID' = 'curl --private'"#,
+        "API_KEY_ID",
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path":path});
+    let (overview, _) = h.ok("analyze_file", args.clone()).await;
+    let (digest, _) = h.ok("llm_analyze_file", args).await;
+    for value in ["private", "fixture-value"] {
+        assert!(!overview["interesting_strings"].to_string().contains(value));
+        assert!(!digest["key_strings"].to_string().contains(value));
+    }
+    assert_eq!(digest["key_strings"], json!(["API_KEY_ID"]));
+    let (raw, _) = h
+        .ok(
+            "query_analysis",
+            json!({"file_path":path,"section":"strings","list":"strings"}),
+        )
+        .await;
+    for (i, expected) in rows.iter().enumerate() {
+        assert_eq!(raw["items"][i]["value"], *expected);
+    }
+}
+
+#[tokio::test]
+async fn review_safeguard_quoted_keys_hide_values_but_keep_raw_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let command = "curl -V";
+    let rows = [
+        r#"{"password":"curl --private"}"#,
+        r#"'API_KEY' = 'demo-only'"#,
+        r#"{"token": "https://private.test/path"}"#,
+        r#"{"secret": "fixture-value"}"#,
+        command,
+    ];
+    std::fs::write(&path, rows.join("\0")).unwrap();
+    let args = json!({"file_path":path});
+    let (overview, _) = h.ok("analyze_file", args.clone()).await;
+    let (digest, _) = h.ok("llm_analyze_file", args).await;
+    let highlights = overview["interesting_strings"].to_string();
+    assert!(highlights.contains(command), "{highlights}");
+    assert!(!highlights.contains("private"), "{highlights}");
+    assert_eq!(digest["key_strings"], json!([command]));
+    let (raw, _) = h
+        .ok(
+            "query_analysis",
+            json!({"file_path":path,"section":"strings","list":"strings"}),
+        )
+        .await;
+    assert_eq!(raw["items"][0]["value"], rows[0]);
+}
+
+#[tokio::test]
+async fn url_userinfo_is_neither_a_host_nor_a_rule_string() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sample");
+    let h = Harness::new().await;
+    let safe = "https://[2001:db8::1]:8443/path";
+    std::fs::write(
+        &path,
+        format!("https://user.name:private-value@example.org/path\0HTTP://other.name@demo.org\0{safe}\0"),
+    )
+    .unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let (page, _) = h
+        .ok(
+            "query_analysis",
+            json!({
+                "file_path":path,"section":"strings","list":"highlights"
+            }),
+        )
+        .await;
+    let (digest, _) = h.ok("llm_analyze_file", json!({"file_path":path})).await;
+    assert_eq!(digest["key_strings"], json!([safe]));
+    assert_eq!(overview["interesting_strings"][0]["value"], safe);
+    assert_eq!(page["items"], overview["interesting_strings"]);
+    assert_eq!(page["total"], 1);
+}
+
+#[tokio::test]
+async fn signature_verification_stays_local_to_each_scanner() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fixture");
+    std::fs::write(&path, b"sample text").unwrap();
+    let args = json!({"file_path":path,"sections":["signatures"]});
+    for expected in ["miss", "hit"] {
+        let server = Harness::with_config(|c| {
+            c.cache_dir = dir.path().join("cache");
+            c.section_disk_max_bytes = 1024 * 1024;
+        })
+        .await;
+        let (portable, _) = server
+            .ok(
+                "analyze_file",
+                json!({"file_path":path,"sections":["strings"]}),
+            )
+            .await;
+        assert_eq!(portable["cache"], expected);
+        let (cold, _) = server.ok("analyze_file", args.clone()).await;
+        let (warm, _) = server.ok("analyze_file", args.clone()).await;
+        assert_eq!(cold["cache"], "miss");
+        assert_eq!(warm["cache"], "hit");
+    }
+}
+
+#[tokio::test]
+async fn review_ranks_local_and_ip_endpoints_and_filters_tracker_labels() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("strings");
+    let h = Harness::new().await;
+    std::fs::write(
+        &path,
+        b"http://127.0.0.1:8080/app\0http://localhost/path\0plain marker value\0",
+    )
+    .unwrap();
+    let (overview, _) = h.ok("analyze_file", json!({"file_path":path})).await;
+    let excerpts = overview["interesting_strings"].to_string();
+    assert!(
+        excerpts.contains("127.0.0.1:8080/app") && excerpts.contains("localhost/path"),
+        "{excerpts}"
+    );
+    for category in ["generic", "file_string"] {
+        let request = json!({"file_path":path,"category":category,"query":"plain marker"});
+        let (indexed, _) = h.ok("search_strings", request.clone()).await;
+        let mut args = request;
+        args["encoding"] = "ascii".into();
+        let (rescanned, _) = h.ok("search_strings", args).await;
+        assert_eq!(indexed["total"], 1);
+        assert_eq!(rescanned["total"], indexed["total"], "{category}");
+    }
+}

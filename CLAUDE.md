@@ -263,8 +263,8 @@ Design rules every tool follows:
   totals) stay global.
 - The threats, enhanced_threats and package section keys carry a revision, so ratings stored by an earlier build are
   recomputed. `binary_info` and `yara_indicators` keys carry a name class (`java-archive`, `java-class`, `content`),
-  `taint` is keyed per path, and the `signatures` section is never cached while a `.sig` or `.asc` side file exists
-  (`signatures:r2` otherwise).
+  `taint` is keyed per path, and the `signatures` section stays in the scanner's memory only. A `.sig` or `.asc`
+  side file disables signature caching altogether.
 - `POST /cache/clear` takes the scope as `?scope=` or a JSON body `{"scope": ...}`; a bad body or conflicting scopes
   is a 400 and clears nothing. With `--allow-root`, library callers of the `FileScannerMcp` methods get the same
   path policy as the tools (`ServerState::path_policy()`).

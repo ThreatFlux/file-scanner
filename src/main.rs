@@ -173,12 +173,20 @@ struct Args {
 /// subcommands).
 #[derive(clap::Args, Debug)]
 struct ScopeArgs {
-    /// Directory the tools may read; repeatable. When any is set, every tool path
-    /// must resolve (symlinks and `..` included) to a location under one of them.
-    /// Without this option the environment variable FILE_SCANNER_ALLOWED_ROOTS
-    /// (`:`-separated) is used; with neither, every readable path is allowed.
+    /// Directory the tools may read. Repeatable and additive with --allow-file.
+    /// With neither scope flag, use FILE_SCANNER_ALLOWED_ROOTS if configured.
+    /// Otherwise every readable path is allowed.
     #[arg(long = "allow-root", value_name = "DIR")]
     allow_root: Vec<PathBuf>,
+    /// Grant a single existing regular file without granting its parent. Repeatable.
+    #[arg(long, value_name = "FILE")]
+    allow_file: Vec<PathBuf>,
+    /// Require explicit, canonical grants. Reject redirected paths on later launches.
+    #[arg(long)]
+    require_canonical_scope: bool,
+    /// Operator-supplied JSON catalog of release SHA-256 digests for offline comparison.
+    #[arg(long, value_name = "FILE")]
+    release_catalog: Option<PathBuf>,
     /// Directory for cached results (private, mode 0700). Default: the user's cache
     /// directory; environment variable FILE_SCANNER_CACHE_DIR
     #[arg(long = "cache-dir", value_name = "DIR")]
@@ -186,6 +194,9 @@ struct ScopeArgs {
     /// Turn result caching off: nothing is stored or served from a cache
     #[arg(long = "no-cache")]
     no_cache: bool,
+    /// Require a dedicated, empty and writable FILE_SCANNER_SNAPSHOT_DIR before startup.
+    #[arg(long)]
+    require_empty_snapshot_dir: bool,
     /// Where analyses run. `none` (the default): inside the server process.
     /// `bwrap` (Linux): the metadata section of analyze_file runs in a
     /// bubblewrap sandbox and every other analysis is refused; the server does
@@ -259,35 +270,67 @@ impl HttpArgs {
     }
 }
 
-/// The server state for the command line: `--allow-root` wins over the environment.
-/// `--isolation bwrap` verifies and probes the sandbox first; a failure is a
-/// typed error before any transport starts, never a fall back to `none`.
-async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
+impl ScopeArgs {
+    /// The installer records canonical paths. A later launch must never
+    /// silently grant the target of a new symlink, even in a parent directory.
+    fn registered_scope(&self) -> Result<Option<Vec<PathBuf>>> {
+        if !self.require_canonical_scope {
+            return Ok(None);
+        }
+        // The sandbox owns separate directory handles. Checking the ordinary
+        // path policy cannot attest which directories those handles refer to.
+        anyhow::ensure!(
+            self.isolation != isolation::IsolationProfile::Bwrap,
+            "--require-canonical-scope cannot verify --isolation bwrap roots. \
+             Use manual registration with --isolation bwrap and a trusted --allow-root."
+        );
+        anyhow::ensure!(
+            !self.allow_root.is_empty() || !self.allow_file.is_empty(),
+            "--require-canonical-scope requires an explicit --allow-root or --allow-file"
+        );
+        let mut expected = Vec::new();
+        for path in self.allow_root.iter().chain(&self.allow_file) {
+            let resolved = path.canonicalize()?;
+            // Rust may add a verbatim Windows prefix to a normal absolute path.
+            anyhow::ensure!(
+                path.is_absolute() && dunce::simplified(path) == dunce::simplified(&resolved),
+                "Registered scope changed at {}. Verify the path before reinstalling.",
+                path.display()
+            );
+            expected.push(resolved);
+        }
+        anyhow::ensure!(
+            self.allow_root.iter().all(|root| root.is_dir()),
+            "A registered --allow-root is no longer a directory"
+        );
+        Ok(Some(expected))
+    }
+}
+
+async fn configure_isolation(
+    config: &mut mcp_server::StateConfig,
+    isolation: isolation::IsolationProfile,
+    memory_mb: Option<u32>,
+    timeout_seconds: Option<u32>,
+) -> Result<()> {
     const MIB: u64 = 1024 * 1024;
-    let mut config = mcp_server::StateConfig::from_env();
-    if !scope.allow_root.is_empty() {
-        config.allow_roots = scope.allow_root;
-    }
-    if let Some(dir) = scope.cache_dir {
-        config.cache_dir = dir;
-    }
-    config.cache_enabled = !scope.no_cache;
-    match scope.isolation {
+    match isolation {
         isolation::IsolationProfile::None => {
-            if scope.analysis_memory_mb.is_some() || scope.analysis_timeout_seconds.is_some() {
+            if memory_mb.is_some() || timeout_seconds.is_some() {
                 anyhow::bail!("analysis memory and deadline settings require --isolation bwrap");
             }
         }
         isolation::IsolationProfile::Bwrap => {
+            anyhow::ensure!(
+                config.allow_files.is_empty(),
+                "--isolation bwrap requires directory roots and does not support --allow-file"
+            );
             // The roots are opened now; every file is later opened beneath them.
-            let memory_bytes = scope
-                .analysis_memory_mb
-                .map_or(isolation::DEFAULT_MEMORY_BYTES, |mb| u64::from(mb) * MIB);
-            let deadline = scope
-                .analysis_timeout_seconds
-                .map_or(isolation::DEFAULT_DEADLINE, |seconds| {
-                    std::time::Duration::from_secs(u64::from(seconds))
-                });
+            let memory_bytes =
+                memory_mb.map_or(isolation::DEFAULT_MEMORY_BYTES, |mb| u64::from(mb) * MIB);
+            let deadline = timeout_seconds.map_or(isolation::DEFAULT_DEADLINE, |seconds| {
+                std::time::Duration::from_secs(u64::from(seconds))
+            });
             let sandbox = isolation::Sandbox::detect_running_with_limits(
                 &config.allow_roots,
                 deadline,
@@ -305,7 +348,82 @@ async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
             config.sandbox = Some(std::sync::Arc::new(sandbox));
         }
     }
-    Ok(McpTransportServer::with_config(config))
+    Ok(())
+}
+
+/// A Kubernetes emptyDir can outlive a container. Refuse stale storage
+/// before opening a listener, without reading or removing any old copies.
+fn check_startup_dir(configured: Option<&std::ffi::OsStr>) -> Result<()> {
+    use std::io::Write;
+    let path = std::path::Path::new(configured.ok_or_else(|| {
+        anyhow::anyhow!("--require-empty-snapshot-dir needs FILE_SCANNER_SNAPSHOT_DIR")
+    })?);
+    anyhow::ensure!(
+        path.is_absolute() && path.symlink_metadata()?.is_dir(),
+        "FILE_SCANNER_SNAPSHOT_DIR must be an absolute directory"
+    );
+    anyhow::ensure!(
+        path.read_dir()?.next().transpose()?.is_none(),
+        "FILE_SCANNER_SNAPSHOT_DIR is not empty. Check for active users or abandoned copies before restarting."
+    );
+    // Probe the same operations as capture. This tests writability, not
+    // whether the filesystem will have space for a particular input.
+    let probe = tempfile::Builder::new()
+        .prefix("file-scanner-startup-")
+        .tempdir_in(path)?;
+    let mut file = std::fs::File::create_new(probe.path().join("probe"))?;
+    file.write_all(b"1")?;
+    file.sync_all()?;
+    drop(file);
+    probe.close()?;
+    Ok(())
+}
+
+/// Explicit command-line grants take precedence over the environment.
+/// `--isolation bwrap` verifies and probes the sandbox first; a failure is a
+/// typed error before any transport starts, never a fall back to `none`.
+async fn mcp_server_for(scope: ScopeArgs) -> Result<McpTransportServer> {
+    let expected = scope.registered_scope()?;
+    if scope.require_empty_snapshot_dir {
+        check_startup_dir(std::env::var_os("FILE_SCANNER_SNAPSHOT_DIR").as_deref())?;
+    }
+    let mut config = mcp_server::StateConfig::from_env();
+    if !scope.allow_root.is_empty() || !scope.allow_file.is_empty() {
+        config.allow_roots = scope.allow_root;
+    }
+    for file in scope.allow_file {
+        let canonical = file.canonicalize()?;
+        anyhow::ensure!(
+            canonical.is_file(),
+            "--allow-file requires a regular file: {}",
+            file.display()
+        );
+        config.allow_files.push(canonical);
+    }
+    if let Some(path) = scope.release_catalog {
+        config.releases = mcp_server::provenance::ReleaseCatalog::load(&path)?;
+    }
+    if let Some(dir) = scope.cache_dir {
+        config.cache_dir = dir;
+    }
+    config.cache_enabled = !scope.no_cache;
+    configure_isolation(
+        &mut config,
+        scope.isolation,
+        scope.analysis_memory_mb,
+        scope.analysis_timeout_seconds,
+    )
+    .await?;
+    let server = McpTransportServer::with_config(config);
+    // Check the policy actually installed, including any further resolution
+    // during construction. No transport has started yet.
+    if let Some(paths) = expected {
+        anyhow::ensure!(
+            server.handler().state().allowed_roots() == paths,
+            "Registered scope changed during startup. Verify the paths and retry."
+        );
+    }
+    Ok(server)
 }
 
 #[derive(Subcommand, Debug)]
@@ -783,4 +901,143 @@ async fn handle_java_analysis(file_path: PathBuf) -> Result<()> {
 
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_preflight_leaves_abandoned_samples_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let configured = Some(path.as_os_str());
+        assert!(check_startup_dir(None).is_err());
+        assert!(check_startup_dir(Some(std::ffi::OsStr::new("."))).is_err());
+        check_startup_dir(configured).unwrap();
+        assert!(path.read_dir().unwrap().next().is_none());
+        let stale = path.join("file-scanner-snapshot-42-stale");
+        std::fs::create_dir(&stale).unwrap();
+        let sample = stale.join("copy");
+        std::fs::write(&sample, b"sample").unwrap();
+        let error = check_startup_dir(configured).unwrap_err();
+        assert!(error.to_string().contains("not empty"));
+        assert_eq!(std::fs::read(sample).unwrap(), b"sample");
+    }
+
+    #[tokio::test]
+    async fn registered_scope_refuses_separately_opened_sandbox_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let args = Args::try_parse_from([
+            "file-scanner",
+            "mcp-stdio",
+            "--require-canonical-scope",
+            "--allow-root",
+            root.to_str().unwrap(),
+            "--isolation",
+            "bwrap",
+        ])
+        .unwrap();
+        let Some(Commands::McpStdio { scope }) = args.command else {
+            panic!("expected stdio")
+        };
+        let Err(error) = mcp_server_for(scope).await else {
+            panic!("accepted unverified sandbox roots")
+        };
+        assert!(error.to_string().contains("--require-canonical-scope"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_scope_rejects_redirects_on_later_launches() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let allowed = root.join("allowed");
+        let other = root.join("other");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = allowed.join("sample");
+        let sibling = other.join("sample");
+        std::fs::write(&file, b"permitted").unwrap();
+        std::fs::write(&sibling, b"private").unwrap();
+        let scope = |flag: &str, path: &std::path::Path| {
+            let args = Args::try_parse_from([
+                "file-scanner",
+                "mcp-stdio",
+                "--require-canonical-scope",
+                flag,
+                path.to_str().unwrap(),
+                "--isolation",
+                "none",
+            ])
+            .unwrap();
+            let Some(Commands::McpStdio { scope }) = args.command else {
+                panic!("expected stdio")
+            };
+            scope
+        };
+        let file_grant = || scope("--allow-file", &file);
+        let root_grant = || scope("--allow-root", &allowed);
+        mcp_server_for(file_grant()).await.unwrap();
+        mcp_server_for(root_grant()).await.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&sibling, &file).unwrap();
+        assert!(mcp_server_for(file_grant()).await.is_err());
+        std::fs::rename(&allowed, root.join("original")).unwrap();
+        symlink(&other, &allowed).unwrap();
+        for grant in [file_grant(), root_grant()] {
+            let Err(error) = mcp_server_for(grant).await else {
+                panic!("accepted a redirect")
+            };
+            assert!(error.to_string().contains("Registered scope changed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_cli_file_grants_do_not_expose_the_catalog_or_accept_directory_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("sample");
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(&sample, b"data").unwrap();
+        let digest = "a".repeat(64);
+        let entries = serde_json::json!([{
+            "repository":"example/app", "tag":"v1", "asset":"sample",
+            "asset_sha256":digest, "sha256":digest
+        }]);
+        std::fs::write(&catalog, entries.to_string()).unwrap();
+        let scope = |input: &std::path::Path, isolation: &str| {
+            let args = Args::try_parse_from([
+                "file-scanner",
+                "mcp-stdio",
+                "--allow-file",
+                input.to_str().unwrap(),
+                "--release-catalog",
+                catalog.to_str().unwrap(),
+                "--isolation",
+                isolation,
+                "--no-cache",
+            ])
+            .unwrap();
+            let Some(Commands::McpStdio { scope }) = args.command else {
+                panic!("expected stdio")
+            };
+            scope
+        };
+        let server = mcp_server_for(scope(&sample, "none")).await.unwrap();
+        let state = server.handler().state();
+        assert!(state.path_is_visible(sample.to_str().unwrap()));
+        assert!(!state.path_is_visible(catalog.to_str().unwrap()));
+        assert_eq!(state.config().releases.lookup(&digest).unwrap().tag, "v1");
+        for (input, isolation, message) in [
+            (dir.path(), "none", "requires a regular file"),
+            (sample.as_path(), "bwrap", "does not support --allow-file"),
+        ] {
+            let Err(error) = mcp_server_for(scope(input, isolation)).await else {
+                panic!("unexpectedly allowed {input:?} with {isolation}");
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
 }

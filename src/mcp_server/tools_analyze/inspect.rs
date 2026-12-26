@@ -17,10 +17,10 @@ use super::{
     sections::{plan, with_arch, Ctx, Engine, Failure, Options},
 };
 use crate::{
-    hexdump::{generate_hex_dump, HexDumpOptions},
+    hexdump::{hex_dump_from_file, HexDumpOptions},
     mcp_server::{
         output::{fit_rows, page, parse_request, render, respond_text, tool_error, DEFAULT_LIMIT},
-        paths::Expect,
+        snapshot::Admission,
         FileScannerMcp,
     },
 };
@@ -194,37 +194,28 @@ impl FileScannerMcp {
                  page with next_offset."
             ));
         }
-        let path = match self
-            .state
-            .resolve_path(&request.file_path, "File", Expect::File)
-        {
-            Ok(path) => path,
+        let admitted = match Admission::new(&self.state.path_policy(), &request.file_path) {
+            Ok(admitted) => admitted,
             Err(message) => return tool_error(message),
         };
-        let size = match std::fs::metadata(&path) {
-            Ok(meta) => meta.len(),
-            Err(error) => {
-                return tool_error(format!("Cannot read {}: {error}", request.file_path));
-            }
-        };
-        let (start, note) = match hex_start(request.offset.unwrap_or(0), size) {
-            Ok(start) => start,
-            Err(message) => return tool_error(message),
-        };
-        let file_path = path.to_string_lossy().into_owned();
         let outcome = self
             .state
             .run_blocking("read_hex", move || {
-                let dump = generate_hex_dump(
-                    &path,
-                    HexDumpOptions {
-                        offset: start,
-                        length: Some(length),
-                        bytes_per_line: 16,
-                        max_lines: None,
-                    },
-                )
-                .map_err(|e| format!("Cannot read {file_path}: {e:#}"))?;
+                let (file_path, (dump, note)) = admitted.read_checked(|file, size| {
+                    let (start, note) = hex_start(request.offset.unwrap_or(0), size)?;
+                    let dump = hex_dump_from_file(
+                        file,
+                        size,
+                        HexDumpOptions {
+                            offset: start,
+                            length: Some(length),
+                            bytes_per_line: 16,
+                            max_lines: None,
+                        },
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok((dump, note))
+                })?;
                 let end = dump.offset + dump.length as u64;
                 let lines: Vec<String> = dump
                     .lines
@@ -1236,16 +1227,16 @@ impl FileScannerMcp {
                 return tool_error(message);
             }
         }
-        let (path, sha256, _size, mtime_ns) =
-            match identify(self, &request.file_path, Expect::File).await {
-                Ok(identity) => identity,
-                Err(error) => return *error,
-            };
+        let input = match identify(self, &request.file_path).await {
+            Ok(identity) => identity,
+            Err(error) => return *error,
+        };
         let state = std::sync::Arc::clone(&self.state);
         let runtime = tokio::runtime::Handle::current();
-        let file_path = path.to_string_lossy().into_owned();
+        let mtime_ns = super::mtime_ns_of(&input.stat);
+        let file_path = input.display.clone();
         let arch = super::sections::resolve_arch(
-            &path,
+            &input.data,
             super::sections::arch_option(request.arch.as_deref()),
         );
         let outcome = self
@@ -1255,9 +1246,8 @@ impl FileScannerMcp {
                     arch: arch.clone(),
                     ..Options::default()
                 };
-                let ctx = Ctx::new(&path, &runtime, options.clone(), Some(state.path_policy()));
-                let mut engine =
-                    Engine::new(state.section_cache(), &sha256, ctx, state.cache_enabled());
+                let ctx = Ctx::new(&input, &runtime, options.clone(), state.path_policy());
+                let mut engine = Engine::new(state.section_cache(), ctx, state.cache_enabled());
                 super::sections::check_arch(&mut engine, &options, &file_path, mtime_ns)?;
                 let planned = plan("disassembly", &options, &file_path, mtime_ns);
                 let section = engine.load(&planned).map_err(|failure| match failure {
@@ -1391,6 +1381,41 @@ impl FileScannerMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Queue the read after authorization so the race needs no sleeps.
+    #[tokio::test]
+    async fn review_hex_rejects_a_replaced_exact_file_while_queued() {
+        use crate::mcp_server::{ServerState, StateConfig};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, b"first").unwrap();
+        let server =
+            FileScannerMcp::with_state(std::sync::Arc::new(ServerState::new(StateConfig {
+                allow_files: vec![path.clone()],
+                max_concurrent_analyses: 1,
+                ..StateConfig::default()
+            })));
+        let args = json!({"file_path": path, "offset": -5});
+        let slot = server.state.analysis_slot().await.unwrap();
+        let mut read = std::pin::pin!(server.run_read_hex(args.as_object().unwrap().clone()));
+        assert!(read
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        std::fs::rename(&path, dir.path().join("saved")).unwrap();
+        std::fs::write(&path, b"other bytes").unwrap();
+        drop(slot);
+        let result = read.await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(result.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("changed before opening"));
+    }
 
     /// A name that is not found carries only the analyzer's notes about the
     /// function table being cut, each separated and the last closed.

@@ -86,6 +86,9 @@ pub struct ThreatAnalysis {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleEvidence {
     pub rule_identifier: String,
+    /// Earliest matching byte across patterns, before limiting retained strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_offset: Option<u64>,
     /// Every string match the rule produced, listed or not.
     pub strings_total: usize,
     pub strings: Vec<YaraStringMatch>,
@@ -265,7 +268,7 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
     for matching_rule in scan_results.matching_rules() {
         // The built-in rules are few and small: no detail budget applies.
         let (mut budget, mut trimmed) = (usize::MAX, false);
-        let mut rule_match = convert_rule_match(
+        let (mut rule_match, first_offset) = convert_rule_match(
             &matching_rule,
             &file_data,
             true,
@@ -313,6 +316,7 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
         }
         evidence.push(RuleEvidence {
             rule_identifier: rule_match.rule_identifier,
+            first_offset,
             strings_total: rule_match.strings_total,
             strings: rule_match.strings,
         });
@@ -833,6 +837,7 @@ fn merge_engine_result(
         });
         let mut seen: HashSet<(u64, usize)> = HashSet::new();
         let mut strings = Vec::new();
+        let mut first_offset = None;
         for s in &engine_match.strings {
             // A value that is only the rule's own name says nothing.
             if s.value.as_deref() == Some(engine_match.rule_identifier.as_str()) {
@@ -841,6 +846,7 @@ fn merge_engine_result(
             if !seen.insert((s.offset, s.length)) {
                 continue;
             }
+            first_offset = Some(first_offset.map_or(s.offset, |first: u64| first.min(s.offset)));
             let (mut value, mut hex) = (s.value.clone(), None);
             if let Some(data) = data {
                 let start = usize::try_from(s.offset).unwrap_or(usize::MAX);
@@ -861,6 +867,7 @@ fn merge_engine_result(
         }
         engine_evidence.push(RuleEvidence {
             rule_identifier: engine_match.rule_identifier.clone(),
+            first_offset,
             strings_total: engine_match.strings.len(),
             strings,
         });
@@ -2003,14 +2010,15 @@ fn scan_single_file(
             trimmed = true;
             continue;
         }
-        matches.push(convert_rule_match(
+        let (matched, _) = convert_rule_match(
             &matching_rule,
             &file_data,
             options.detailed_matches,
             options.max_matches_per_rule,
             &mut budget,
             &mut trimmed,
-        ));
+        );
+        matches.push(matched);
     }
     if rules_total == 0 {
         return Ok(None);
@@ -2038,7 +2046,7 @@ fn convert_rule_match(
     max_strings: usize,
     budget: &mut usize,
     trimmed: &mut bool,
-) -> YaraRuleMatch {
+) -> (YaraRuleMatch, Option<u64>) {
     let identifier = matching_rule.identifier().to_string();
     *budget = budget.saturating_sub(identifier.len() + 128);
     let mut rule_match = YaraRuleMatch {
@@ -2080,15 +2088,18 @@ fn convert_rule_match(
         rule_match.metadata.insert(key.to_string(), text);
     }
 
+    let mut first_offset = None;
     for pattern in matching_rule.patterns() {
         for pattern_match in pattern.matches() {
             rule_match.strings_total += 1;
+            let range = pattern_match.range();
+            let offset = range.start as u64;
+            first_offset = Some(first_offset.map_or(offset, |first: u64| first.min(offset)));
             if !detailed || rule_match.strings.len() >= max_strings {
                 continue;
             }
             // A string costs at most the identifier, 64 shown bytes (as hex
             // that is 3 characters each) and the fixed overhead.
-            let range = pattern_match.range();
             let end = range.end.min(file_data.len());
             let start = range.start.min(end);
             let identifier = pattern.identifier();
@@ -2106,14 +2117,14 @@ fn convert_rule_match(
             );
             rule_match.strings.push(YaraStringMatch {
                 identifier: identifier.to_string(),
-                offset: range.start as u64,
+                offset,
                 length: range.len(),
                 value,
                 hex,
             });
         }
     }
-    rule_match
+    (rule_match, first_offset)
 }
 
 /// Text for printable UTF-8, hex for anything else (first 64 bytes).

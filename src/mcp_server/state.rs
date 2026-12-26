@@ -56,8 +56,12 @@ pub struct StateConfig {
     pub cache_max_bytes: u64,
     /// Byte bound of the section files on disk (0: sections stay in memory).
     pub section_disk_max_bytes: u64,
-    /// Directories every tool path must be under (empty: no limit).
+    /// Allowed directory trees. Access is unrestricted only if both grant lists are empty.
     pub allow_roots: Vec<PathBuf>,
+    /// Individual file paths explicitly granted by the operator.
+    pub allow_files: Vec<PathBuf>,
+    /// Operator-provided reference digests, independent of any tool input.
+    pub releases: super::provenance::ReleaseCatalog,
     /// Byte bound of the section cache.
     pub section_cache_max_bytes: usize,
     /// Entry bound of the section cache.
@@ -78,6 +82,8 @@ impl Default for StateConfig {
             cache_max_bytes: DEFAULT_MAX_TOTAL_BYTES,
             section_disk_max_bytes: 0,
             allow_roots: Vec::new(),
+            allow_files: Vec::new(),
+            releases: super::provenance::ReleaseCatalog::default(),
             section_cache_max_bytes: SECTION_CACHE_MAX_BYTES,
             section_cache_max_entries: SECTION_CACHE_MAX_ENTRIES,
             max_concurrent_analyses: std::thread::available_parallelism()
@@ -435,8 +441,8 @@ impl DiskTier {
 /// inserted dropped, and [`PutOutcome::evicted_same_file`] names them. A small
 /// bounded map of parsed values (the "hot" map) sits in front of the store; a
 /// value bigger than the hot bound is parsed for the caller and not kept
-/// parsed. With [`SectionCache::with_disk`] every value is also written under
-/// the cache directory and survives restarts.
+/// parsed. With [`SectionCache::with_disk`] portable results survive restarts.
+/// Signature verification depends on the scanner's local tools and trust store.
 pub struct SectionCache {
     inner: Mutex<Inner>,
     max_bytes: usize,
@@ -542,7 +548,7 @@ impl SectionCache {
         }
     }
 
-    /// Also keep every value on disk under `dir`, at most `max_disk_bytes`
+    /// Also keep portable values on disk under `dir`, at most `max_disk_bytes`
     /// of files. The directory is prepared on first use; if it is unusable
     /// the cache stays in memory.
     #[must_use]
@@ -555,6 +561,14 @@ impl SectionCache {
             });
         }
         self
+    }
+
+    // Both reads and writes must bypass disk. A previous build or another
+    // scanner with different verification tools may have populated it.
+    fn disk_for(&self, section_key: &str) -> Option<&DiskTier> {
+        self.disk
+            .as_ref()
+            .filter(|_| section_key.split(':').next() != Some("signatures"))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -587,7 +601,7 @@ impl SectionCache {
                 return Some((Arc::clone(&slot.data), slot.text_bytes));
             }
         }
-        let (packed, text_bytes) = self.disk.as_ref()?.get(sha256, section_key)?;
+        let (packed, text_bytes) = self.disk_for(section_key)?.get(sha256, section_key)?;
         let data: Arc<[u8]> = Arc::from(packed);
         if data.len() <= self.max_bytes {
             let mut inner = self.lock();
@@ -722,7 +736,7 @@ impl SectionCache {
             return not_kept;
         };
         drop(text);
-        let (on_disk, mut evicted_same_file) = match &self.disk {
+        let (on_disk, mut evicted_same_file) = match self.disk_for(section_key) {
             Some(disk) => disk.put(sha256, section_key, &packed, text_bytes),
             None => (false, Vec::new()),
         };
@@ -874,7 +888,7 @@ impl ServerState {
     /// the string tracker are built on first use (or by [`Self::warm_up`]), so
     /// constructing a state needs no Tokio runtime.
     pub fn new(config: StateConfig) -> Self {
-        let policy = PathPolicy::new(config.allow_roots.clone());
+        let policy = PathPolicy::new(config.allow_roots.clone()).with_files(&config.allow_files);
         let config_slots = config.max_concurrent_analyses.max(1);
         let cache_dir = Arc::new(CacheDir::new(config.cache_dir.clone()));
         let section_cache = Arc::new(if config.cache_enabled {
@@ -1084,9 +1098,8 @@ impl ServerState {
                 resolved
             }
         };
-        roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+        self.policy
+            .is_inside_a_root(&canonical)
             .then(|| canonical.to_string_lossy().into_owned())
     }
 
@@ -1275,8 +1288,12 @@ impl ServerState {
     /// directories it never enters (`node_modules`, `.git` and the like) are
     /// left out (see [`PathPolicy::check_tree_skipping`]).
     pub fn check_package_tree(&self, dir: &std::path::Path) -> Result<(), String> {
+        // A manifest expands to its entire parent, even for library calls.
+        // Authorize that derived target before walking, fingerprinting or
+        // consulting a cached package. An exact file grant cannot cover it.
+        let target = self.policy.package_target(dir)?;
         self.policy
-            .check_tree_skipping(dir, true, crate::package_scan::SKIPPED_DIRS)
+            .check_tree_skipping(&target, true, crate::package_scan::SKIPPED_DIRS)
     }
 
     /// Run blocking work off the async workers; a panic becomes an error text
@@ -1336,9 +1353,7 @@ impl ServerState {
             let tracker = self.string_tracker();
             let cache = self.section_cache_handle();
             let path = raw_path.to_string();
-            let resolved = self
-                .resolve_path(raw_path, "File", super::paths::Expect::File)
-                .ok();
+            let resolved = super::snapshot::Admission::new(&self.policy, raw_path).ok();
             let hash = sha256.to_string();
             match self
                 .run_blocking("string tracking", move || {
@@ -1347,7 +1362,11 @@ impl ServerState {
                     super::tools_services::track_analyzed_strings(
                         &cache,
                         &tracker,
-                        resolved.as_deref(),
+                        resolved
+                            .and_then(|admission| {
+                                super::snapshot::Snapshot::capture(admission).ok()
+                            })
+                            .as_ref(),
                         &path,
                         &hash,
                         &strings,
@@ -1455,7 +1474,7 @@ const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 /// identity lives in memory only, so no stored entry of an older build exists.
 /// When anything differs the file is hashed again, which is always correct.
 #[derive(Debug, Clone)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     len: u64,
     modified: SystemTime,
     /// Last status change (Unix `ctime`), or the creation time elsewhere.
@@ -1467,12 +1486,12 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn stat(path: &Path) -> Option<Self> {
+    pub(super) fn stat(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         Self::from_metadata(&meta)
     }
 
-    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         let (inode, device, changed) = {
             use std::os::unix::fs::MetadataExt;
@@ -1499,12 +1518,26 @@ impl FileIdentity {
         })
     }
 
-    fn matches(&self, now: &Self) -> bool {
+    /// Compare two observations within the same request. Cache reuse also
+    /// requires the time window below because filesystem clocks can be coarse.
+    pub(super) fn same_version(&self, now: &Self) -> bool {
         self.len == now.len
             && self.modified == now.modified
             && self.changed == now.changed
             && self.inode == now.inode
             && self.device == now.device
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
+        if Self::stat(path).is_some_and(|current| self.same_version(&current)) {
+            Ok(())
+        } else {
+            Err("The file changed during analysis. Retry with a stable copy.".into())
+        }
+    }
+
+    fn matches(&self, now: &Self) -> bool {
+        self.same_version(now)
             && self
                 .modified
                 .max(self.changed)
@@ -1690,6 +1723,28 @@ mod tests {
         let b2 = cache.get("h", "b").unwrap();
         assert!(!Arc::ptr_eq(&b1, &b2));
         assert_eq!(*b1, *b2);
+    }
+
+    #[test]
+    fn old_disk_signature_entries_never_reach_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SectionCache::default()
+            .with_disk(Arc::new(CacheDir::new(dir.path().join("c"))), 1 << 20);
+        let key = "signatures:r4:snapshot1";
+        let stale = r#"{"verification_status":"Valid"}"#;
+        let disk = cache.disk.as_ref().unwrap();
+        assert!(
+            disk.put("sha1", key, &compress(stale).unwrap(), stale.len())
+                .0
+        );
+        assert!(cache.get("sha1", key).is_none());
+        assert!(cache.get_text("sha1", key).is_none());
+        assert!(
+            cache
+                .put("sha2", key, &json!({"verification_status": "Unknown"}))
+                .kept
+        );
+        assert!(disk.get("sha2", key).is_none());
     }
 
     #[test]

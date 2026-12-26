@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -19,6 +19,42 @@ pub struct HexLine {
     pub hex_bytes: String,
     pub ascii_repr: String,
     pub raw_bytes: Vec<u8>,
+}
+
+impl HexLine {
+    fn from_chunk(offset: u64, chunk: &[u8], bytes_per_line: usize) -> Self {
+        let hex_bytes = chunk
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // Pad hex representation to align ASCII
+        let padded_hex = if chunk.len() < bytes_per_line {
+            let padding_needed = (bytes_per_line - chunk.len()) * 3;
+            format!("{}{}", hex_bytes, " ".repeat(padding_needed))
+        } else {
+            hex_bytes
+        };
+
+        let ascii_repr = chunk
+            .iter()
+            .map(|&b| {
+                if (32..=126).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+
+        Self {
+            offset,
+            hex_bytes: padded_hex,
+            ascii_repr,
+            raw_bytes: chunk.to_vec(),
+        }
+    }
 }
 
 pub struct HexDumpOptions {
@@ -43,9 +79,18 @@ pub fn generate_hex_dump(path: &Path, options: HexDumpOptions) -> Result<HexDump
     if options.bytes_per_line == 0 {
         anyhow::bail!("bytes_per_line must be at least 1");
     }
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let file_size = file.metadata()?.len();
+    hex_dump_from_file(file, file_size, options)
+}
 
+/// Read from the same file that supplied the size, without reopening its path.
+pub(crate) fn hex_dump_from_file(
+    mut file: File,
+    file_size: u64,
+    options: HexDumpOptions,
+) -> Result<HexDump> {
+    debug_assert!(options.bytes_per_line > 0);
     file.seek(SeekFrom::Start(options.offset))?;
 
     let max_bytes = match (options.length, options.max_lines) {
@@ -63,47 +108,18 @@ pub fn generate_hex_dump(path: &Path, options: HexDumpOptions) -> Result<HexDump
     // `take` bounds the read, so an oversized `length` never allocates more
     // than the file holds, and a short read from the OS cannot cut the dump.
     let mut buffer = Vec::new();
-    BufReader::new(file)
-        .take(bytes_to_read)
-        .read_to_end(&mut buffer)?;
+    file.take(bytes_to_read).read_to_end(&mut buffer)?;
     let actual_read = buffer.len();
 
     let mut lines = Vec::new();
     let mut current_offset = options.offset;
 
     for chunk in buffer.chunks(options.bytes_per_line) {
-        let hex_bytes = chunk
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // Pad hex representation to align ASCII
-        let padded_hex = if chunk.len() < options.bytes_per_line {
-            let padding_needed = (options.bytes_per_line - chunk.len()) * 3;
-            format!("{}{}", hex_bytes, " ".repeat(padding_needed))
-        } else {
-            hex_bytes
-        };
-
-        let ascii_repr = chunk
-            .iter()
-            .map(|&b| {
-                if (32..=126).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-
-        lines.push(HexLine {
-            offset: current_offset,
-            hex_bytes: padded_hex,
-            ascii_repr,
-            raw_bytes: chunk.to_vec(),
-        });
-
+        lines.push(HexLine::from_chunk(
+            current_offset,
+            chunk,
+            options.bytes_per_line,
+        ));
         current_offset += chunk.len() as u64;
     }
 

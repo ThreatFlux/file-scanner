@@ -21,20 +21,30 @@ pub enum Expect {
 pub struct PathPolicy {
     /// Canonical directories every path must be under. Empty means no limit.
     allow_roots: Vec<PathBuf>,
+    /// Directory grants come first, followed by exact file grants. Existing
+    /// callers check roots().is_empty() to decide whether to filter caches.
+    directory_count: usize,
     /// Home directory for `~`; the environment's when `None`.
     home: Option<PathBuf>,
+}
+
+// Preserve native bytes even when a UTF-8 grant resolves through a symlink.
+fn normalize_grant(path: PathBuf) -> PathBuf {
+    let expanded = path
+        .strip_prefix("~")
+        .ok()
+        .and_then(|rest| expand_tilde("~").ok().map(|home| home.join(rest)))
+        .unwrap_or(path);
+    std::fs::canonicalize(&expanded).unwrap_or(expanded)
 }
 
 impl PathPolicy {
     /// A policy limited to `roots` (empty: unrestricted). Roots are canonicalized
     /// when they exist; a root that does not exist yet is kept as written.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        let allow_roots = roots
-            .into_iter()
-            .map(|root| expand_tilde(&root.to_string_lossy()).unwrap_or(root))
-            .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
-            .collect();
+        let allow_roots: Vec<_> = roots.into_iter().map(normalize_grant).collect();
         Self {
+            directory_count: allow_roots.len(),
             allow_roots,
             home: None,
         }
@@ -47,7 +57,15 @@ impl PathPolicy {
         self
     }
 
-    /// The configured roots.
+    pub(crate) fn with_files(mut self, files: &[PathBuf]) -> Self {
+        // Library callers may pass relative paths. A failed grant must remain
+        // restrictive, so never drop the last entry on a resolution error.
+        self.allow_roots
+            .extend(files.iter().cloned().map(normalize_grant));
+        self
+    }
+
+    /// All configured grants, including exact file paths.
     pub fn roots(&self) -> &[PathBuf] {
         &self.allow_roots
     }
@@ -58,6 +76,17 @@ impl PathPolicy {
     /// On success the returned path is ready to open: `~` is expanded and, when
     /// roots are configured, the path is canonical and inside a root.
     pub fn resolve(&self, raw: &str, noun: &str, expect: Expect) -> Result<PathBuf, String> {
+        self.resolve_with_stat(raw, noun, expect)
+            .map(|(path, _)| path)
+    }
+
+    /// Preserve the identity seen by the policy before any asynchronous wait.
+    pub(super) fn resolve_with_stat(
+        &self,
+        raw: &str,
+        noun: &str,
+        expect: Expect,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
         if raw.trim().is_empty() {
             return Err(format!(
                 "{noun} path is empty. Pass the absolute path of the {}.",
@@ -69,7 +98,28 @@ impl PathPolicy {
             ));
         }
         let expanded = expand_tilde_with(raw, self.home.as_deref())?;
+        self.resolve_expanded(expanded, raw, noun, expect)
+    }
 
+    /// A derived package target is already expanded and can contain bytes
+    /// that cannot be represented in the original JSON request.
+    pub(super) fn package_target(&self, path: &Path) -> Result<PathBuf, String> {
+        self.resolve_expanded(
+            path.to_owned(),
+            &path.to_string_lossy(),
+            "Package",
+            Expect::FileOrDir,
+        )
+        .map(|(path, _)| path)
+    }
+
+    fn resolve_expanded(
+        &self,
+        expanded: PathBuf,
+        raw: &str,
+        noun: &str,
+        expect: Expect,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
         let metadata = match std::fs::metadata(&expanded) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -101,7 +151,7 @@ impl PathPolicy {
         };
 
         check_kind(raw, &metadata, expect)?;
-        Ok(resolved)
+        Ok((resolved, metadata))
     }
 
     /// Check what a directory argument contains, before a tool reads it.
@@ -234,10 +284,10 @@ impl PathPolicy {
         }
     }
 
-    fn is_inside_a_root(&self, canonical: &Path) -> bool {
-        self.allow_roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+    pub(crate) fn is_inside_a_root(&self, canonical: &Path) -> bool {
+        let (directories, files) = self.allow_roots.split_at(self.directory_count);
+        directories.iter().any(|root| canonical.starts_with(root))
+            || (files.iter().any(|file| canonical == file) && canonical.is_file())
     }
 
     /// Whether a path that does not exist could sit under a root: its nearest
@@ -275,7 +325,8 @@ impl PathPolicy {
     fn outside_error(&self, raw: &str) -> String {
         format!(
             "Path {raw} is outside the directories this server may read ({}). Pass a path under \
-             one of them, or start the server with --allow-root <dir> to allow another.",
+             one of them, or ask the operator to grant just this file with --allow-file <file> \
+             or another directory with --allow-root <dir>.",
             self.roots_text()
         )
     }
@@ -432,6 +483,15 @@ mod tests {
             .resolve(&fifo.to_string_lossy(), "File", Expect::File)
             .unwrap_err();
         assert!(error.contains("named pipe"), "{error}");
+    }
+
+    #[test]
+    fn file_only_policy_resolves_relative_grants_and_stays_restricted() {
+        let policy = PathPolicy::default().with_files(&[PathBuf::from("Cargo.toml")]);
+        assert!(policy.resolve("Cargo.toml", "File", Expect::File).is_ok());
+        assert!(policy.resolve("src/lib.rs", "File", Expect::File).is_err());
+        let policy = PathPolicy::default().with_files(&[PathBuf::from("nonexistent-file")]);
+        assert!(policy.resolve("Cargo.toml", "File", Expect::File).is_err());
     }
 
     #[test]
@@ -661,6 +721,64 @@ mod tests {
     fn a_relative_tilde_without_home_is_an_error_that_names_the_fix() {
         let error = expand_tilde_with("~/x", Some(Path::new("relative-home"))).unwrap_err();
         assert!(error.contains("Pass an absolute path"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_grants_preserve_native_symlink_targets() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(std::ffi::OsStr::from_bytes(b"native-\xff"));
+        // Even a missing grant must not authorize its lossy UTF-8 spelling.
+        // APFS rejects the raw filename, while Linux can test the symlink too.
+        let other = dir.path().join("native-�");
+        std::fs::write(&other, "other").unwrap();
+        let policy = PathPolicy::default().with_files(std::slice::from_ref(&file));
+        assert_eq!(policy.roots(), std::slice::from_ref(&file));
+        assert!(policy
+            .resolve(other.to_str().unwrap(), "File", Expect::File)
+            .is_err());
+        if let Err(error) = std::fs::write(&file, "sample") {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            return;
+        }
+        let link = dir.path().join("alias");
+        symlink(&file, &link).unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let policy = PathPolicy::default().with_files(std::slice::from_ref(&canonical));
+        assert_eq!(
+            policy
+                .resolve(link.to_str().unwrap(), "File", Expect::File)
+                .unwrap(),
+            canonical
+        );
+        assert!(policy
+            .resolve(other.to_str().unwrap(), "File", Expect::File)
+            .is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_package_authorization_never_substitutes_a_lossy_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let native = base.join(std::ffi::OsStr::from_bytes(b"package-\xff"));
+        let other = base.join("package-�");
+        std::fs::create_dir(&other).unwrap();
+        let policy = PathPolicy::new([other]);
+        assert!(policy.package_target(&native).is_err());
+        if let Err(error) = std::fs::create_dir(&native) {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+            return;
+        }
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&native, &alias).unwrap();
+        let policy = PathPolicy::new([alias.clone()]);
+        let resolved = policy
+            .resolve(alias.to_str().unwrap(), "Package", Expect::FileOrDir)
+            .unwrap();
+        assert_eq!(policy.package_target(&resolved).unwrap(), native);
     }
 
     #[test]

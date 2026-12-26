@@ -192,6 +192,16 @@ pub fn verify_signature_with(
     path: &Path,
     resolve: &dyn Fn(&Path) -> SideFile,
 ) -> Result<SignatureInfo> {
+    verify_signature_at(path, path, resolve)
+}
+
+/// Read sample bytes from the snapshot and look up detached signatures
+/// beside the original file under the caller's policy.
+pub(crate) fn verify_signature_at(
+    path: &Path,
+    source: &Path,
+    resolve: &dyn Fn(&Path) -> SideFile,
+) -> Result<SignatureInfo> {
     // Try different signature verification methods based on the platform and file type
     // Checks that could not run (missing external tool) are remembered so the
     // final answer can say "not checked" instead of "no signature found".
@@ -203,7 +213,7 @@ pub fn verify_signature_with(
     }
 
     // Check for GPG signatures
-    let (side_file, refused, unreadable) = pick_side_file_full(path, resolve);
+    let (side_file, refused, unreadable) = pick_side_file_full(source, resolve);
     if let Some(side_file) = &side_file {
         if let Ok(gpg_info) = run_gpg_verify(path, "gpg", side_file) {
             return Ok(gpg_info);
@@ -218,69 +228,57 @@ pub fn verify_signature_with(
     }
     not_checked.extend(unreadable);
 
-    // Check for macOS code signatures (only for Mach-O binaries)
-    if let Ok(mut reader) = FileReader::open(path) {
-        if let Some(found) = macho_code_signature(&mut reader) {
-            if cfg!(target_os = "macos") && tool_available("codesign") {
-                if let Ok(codesign_info) = check_macos_codesign(path) {
-                    return Ok(codesign_info);
-                }
-                if !found.present {
-                    // The load commands were never inspected: say so instead of
-                    // claiming a command exists.
-                    if let Some(problem) = found.problem {
-                        not_checked.push(problem);
-                    }
-                } else {
-                    return Ok(SignatureInfo {
-                        is_signed: false,
-                        signature_type: Some("Mach-O code signature".to_string()),
-                        signer: None,
-                        timestamp: None,
-                        certificate_chain: Vec::new(),
-                        verification_status: format!(
-                            "Code signature load command present but codesign could not read it (damaged or stripped signature){}",
-                            found.problem.map_or(String::new(), |p| format!(": {p}"))
-                        ),
-                    });
-                }
-            } else if found.present {
-                // The load commands prove a signature blob exists even when we
-                // cannot run the verifier.
-                return Ok(SignatureInfo {
-                    is_signed: true,
-                    signature_type: Some("Mach-O code signature".to_string()),
-                    signer: None,
-                    timestamp: None,
-                    certificate_chain: Vec::new(),
-                    verification_status: "Present, not verified (codesign is not available)"
-                        .to_string(),
-                });
-            } else if let Some(problem) = found.problem {
-                not_checked.push(problem);
-            }
-        }
+    if let Some(info) = verify_macho(path, path != source, &mut not_checked) {
+        return Ok(info);
     }
-
-    if !not_checked.is_empty() {
-        return Ok(SignatureInfo {
-            is_signed: false,
-            signature_type: None,
-            signer: None,
-            timestamp: None,
-            certificate_chain: Vec::new(),
-            verification_status: format!("Not checked: {}", not_checked.join("; ")),
-        });
-    }
-
-    // No signature found
     Ok(SignatureInfo {
         is_signed: false,
         signature_type: None,
         signer: None,
         timestamp: None,
         certificate_chain: Vec::new(),
-        verification_status: "No signature found".to_string(),
+        verification_status: if not_checked.is_empty() {
+            "No signature found".to_string()
+        } else {
+            format!("Not checked: {}", not_checked.join("; "))
+        },
+    })
+}
+
+/// Load commands can establish the presence of a signature even when
+/// codesign is unavailable. Keep an inspection failure distinct from absence.
+fn verify_macho(
+    path: &Path,
+    isolated: bool,
+    not_checked: &mut Vec<String>,
+) -> Option<SignatureInfo> {
+    let mut reader = FileReader::open(path).ok()?;
+    let found = macho_code_signature(&mut reader)?;
+    let can_verify = cfg!(target_os = "macos") && tool_available("codesign");
+    if can_verify {
+        if let Ok(info) = check_macos_codesign(path, isolated) {
+            return Some(info);
+        }
+    }
+    if !found.present {
+        not_checked.extend(found.problem);
+        return None;
+    }
+    let verification_status = if can_verify {
+        format!(
+            "Code signature load command present but codesign could not read it (damaged or stripped signature){}",
+            found.problem.map_or(String::new(), |p| format!(": {p}"))
+        )
+    } else {
+        "Present, not verified (codesign is not available)".to_string()
+    };
+    Some(SignatureInfo {
+        is_signed: !can_verify,
+        signature_type: Some("Mach-O code signature".to_string()),
+        signer: None,
+        timestamp: None,
+        certificate_chain: Vec::new(),
+        verification_status,
     })
 }
 
@@ -564,7 +562,10 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
         {
             let stderr = String::from_utf8_lossy(&output.stderr);
 
-            if stderr.contains("Good signature") {
+            let rejected = stderr
+                .lines()
+                .find(|line| line.trim_start().starts_with("gpg: BAD signature"));
+            if rejected.is_none() && output.status.success() && stderr.contains("Good signature") {
                 return Ok(SignatureInfo {
                     is_signed: true,
                     signature_type: Some("GPG".to_string()),
@@ -574,7 +575,10 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
                     verification_status: "Valid".to_string(),
                 });
             }
-            let first = stderr.lines().next().unwrap_or("no output").trim();
+            let first = rejected
+                .or_else(|| stderr.lines().next())
+                .unwrap_or("no output")
+                .trim();
             return Ok(SignatureInfo {
                 is_signed: false,
                 signature_type: Some("GPG".to_string()),
@@ -589,78 +593,83 @@ fn run_gpg_verify(path: &Path, program: &str, sig_file: &Path) -> Result<Signatu
     anyhow::bail!("No GPG signature found")
 }
 
-fn check_macos_codesign(path: &Path) -> Result<SignatureInfo> {
-    if let Ok(output) = Command::new("codesign")
+pub(crate) const MACOS_BUNDLE_UNAVAILABLE: &str =
+    "Not verified: app bundle metadata or resources unavailable in the isolated copy.";
+
+/// Interpret only the diagnostic following the exact path, never text inside
+/// the file name. The copy contains no Info.plist or sealed app resources.
+fn missing_bundle_context(path: &Path, diagnostic: &[u8]) -> bool {
+    let Some(reason) = diagnostic
+        .strip_prefix(path.as_os_str().as_encoded_bytes())
+        .and_then(|rest| rest.strip_prefix(b": "))
+    else {
+        return false;
+    };
+    reason.starts_with(b"invalid Info.plist")
+        || reason.starts_with(b"code has no resources but signature indicates they must be present")
+        || reason.starts_with(b"a sealed resource is missing or invalid")
+}
+
+fn codesign_details(stderr: &str, adhoc: bool) -> SignatureInfo {
+    // codesign prints only subject names, with the leaf signer first.
+    let certificate_chain: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("Authority="))
+        .map(|subject| CertificateInfo {
+            subject: subject.to_owned(),
+            issuer: String::new(),
+            serial_number: String::new(),
+            not_before: String::new(),
+            not_after: String::new(),
+        })
+        .collect();
+    let kind = if adhoc {
+        "Apple ad-hoc signature"
+    } else {
+        "Apple Code Signature"
+    };
+    SignatureInfo {
+        is_signed: true,
+        signature_type: Some(kind.to_owned()),
+        signer: certificate_chain.first().map(|leaf| leaf.subject.clone()),
+        timestamp: stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("Timestamp="))
+            .map(str::to_owned),
+        certificate_chain,
+        verification_status: "Unknown".to_string(),
+    }
+}
+
+fn check_macos_codesign(path: &Path, isolated: bool) -> Result<SignatureInfo> {
+    let output = Command::new("codesign")
         .arg("-dv")
         .arg("--verbose=4")
         .arg(path)
+        .output()?;
+    anyhow::ensure!(output.status.success(), "No macOS code signature found");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let adhoc = stderr.lines().any(|line| line.trim() == "Signature=adhoc");
+    let mut info = codesign_details(&stderr, adhoc);
+    if let Ok(verification) = Command::new("codesign")
+        .env("LC_ALL", "C")
+        .arg("--verify")
+        .arg("--deep")
+        .arg("--strict")
+        .arg(path)
         .output()
     {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        if output.status.success() {
-            let mut info = SignatureInfo {
-                is_signed: true,
-                signature_type: Some("Apple Code Signature".to_string()),
-                signer: None,
-                timestamp: None,
-                certificate_chain: Vec::new(),
-                verification_status: "Unknown".to_string(),
-            };
-
-            // Parse authorities: the first is the leaf signer, the rest the chain
-            let authorities: Vec<&str> = stderr
-                .lines()
-                .filter_map(|l| l.strip_prefix("Authority="))
-                .collect();
-            info.signer = authorities.first().map(|a| (*a).to_string());
-            // codesign prints only subject names, so the other fields stay empty
-            info.certificate_chain = authorities
-                .iter()
-                .map(|a| CertificateInfo {
-                    subject: (*a).to_string(),
-                    issuer: String::new(),
-                    serial_number: String::new(),
-                    not_before: String::new(),
-                    not_after: String::new(),
-                })
-                .collect();
-
-            // Ad-hoc signatures carry no identity: they prove integrity only
-            let adhoc = stderr.lines().any(|l| l.trim() == "Signature=adhoc");
-            if adhoc {
-                info.signature_type = Some("Apple ad-hoc signature".to_string());
+        info.verification_status = match (verification.status.success(), adhoc) {
+            (true, true) => "Valid (ad-hoc: no signing identity, not a trusted publisher)",
+            (true, false) => "Valid",
+            (false, _) if isolated && missing_bundle_context(path, &verification.stderr) => {
+                MACOS_BUNDLE_UNAVAILABLE
             }
-
-            // Parse timestamp
-            if let Some(ts_line) = stderr.lines().find(|l| l.starts_with("Timestamp=")) {
-                info.timestamp = Some(ts_line.replace("Timestamp=", ""));
-            }
-
-            // Verify signature
-            if let Ok(verify_output) = Command::new("codesign")
-                .arg("--verify")
-                .arg("--deep")
-                .arg("--strict")
-                .arg(path)
-                .output()
-            {
-                info.verification_status = if verify_output.status.success() {
-                    if adhoc {
-                        "Valid (ad-hoc: no signing identity, not a trusted publisher)".to_string()
-                    } else {
-                        "Valid".to_string()
-                    }
-                } else {
-                    "Invalid".to_string()
-                };
-            }
-
-            return Ok(info);
+            (false, _) => "Invalid",
         }
+        .to_owned();
     }
-
-    anyhow::bail!("No macOS code signature found")
+    Ok(info)
 }
 
 fn extract_signer_from_output(output: &str) -> Option<String> {
@@ -1056,6 +1065,24 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn review_multiline_gpg_rejection_is_preserved() {
+        let dir = TempDir::new().unwrap();
+        let stub = stub_gpg(
+            dir.path(),
+            "gpg: Signature made Mon 01 Jan 2024\ngpg: BAD signature from someone",
+        );
+        let info = run_gpg_verify(
+            &dir.path().join("sample"),
+            stub.to_str().unwrap(),
+            &dir.path().join("sample.asc"),
+        )
+        .unwrap();
+        assert!(!info.is_signed);
+        assert!(info.verification_status.contains("BAD signature"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn rejected_detached_sig_is_reported_as_present_not_verified() {
         let (temp_dir, _f) = create_test_file(b"x").unwrap();
         let bare = temp_dir.path().join("sample.bin");
@@ -1150,12 +1177,48 @@ mod tests {
     }
 
     #[test]
+    fn codesign_metadata_alone_never_establishes_validity() {
+        let details = codesign_details("Authority=Leaf\nAuthority=Issuer\nTimestamp=Jan 1", false);
+        assert_eq!(details.signer.as_deref(), Some("Leaf"));
+        assert_eq!(details.certificate_chain[1].subject, "Issuer");
+        assert_eq!(details.timestamp.as_deref(), Some("Jan 1"));
+        assert_eq!(details.verification_status, "Unknown");
+        let adhoc = codesign_details("Signature=adhoc", true);
+        assert!(adhoc.signer.is_none());
+        assert_eq!(
+            adhoc.signature_type.as_deref(),
+            Some("Apple ad-hoc signature")
+        );
+    }
+
+    #[test]
+    fn bundle_diagnostics_do_not_hide_other_signature_failures() {
+        let path = Path::new("Fixture");
+        assert!(missing_bundle_context(
+            path,
+            b"Fixture: invalid Info.plist (plist or signature have been modified)\n"
+        ));
+        assert!(missing_bundle_context(
+            path,
+            b"Fixture: code has no resources but signature indicates they must be present"
+        ));
+        assert!(!missing_bundle_context(
+            path,
+            b"Fixture: invalid signature (code or signature have been modified)"
+        ));
+        assert!(!missing_bundle_context(
+            Path::new("Fixture: invalid Info.plist"),
+            b"Fixture: invalid Info.plist: invalid signature"
+        ));
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn test_check_macos_codesign() {
         let content = b"Test binary content";
         let (_temp_dir, file_path) = create_test_file(content).unwrap();
 
-        let result = check_macos_codesign(&file_path);
+        let result = check_macos_codesign(&file_path, false);
         // Should fail because test file is not a proper macOS binary
         assert!(result.is_err());
     }

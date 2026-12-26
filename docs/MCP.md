@@ -70,6 +70,83 @@ your shell, so a bare `file-scanner` may not be found. Find the path with `comma
 `cargo install` puts the binary at `~/.cargo/bin/file-scanner`; replace `~` with your home directory in JSON files,
 which do not expand it.
 
+### Codex
+
+From this checkout, use Python 3.9+, the repository's Rust toolchain and the Codex CLI on PATH.
+
+```bash
+python3 scripts/install-mcp.py --allow-root "$PWD"
+```
+
+The installer builds the locked release for the Rust host architecture, checks the stdio handshake, all
+17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
+copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
+arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
+safe. Choose a different `--name` for a parallel installation. A matching entry keeps its settings by default.
+
+With `--replace` the installer checks both `codex mcp get --json` and the saved entry in
+`$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`) before and after replacement.
+A relative `CODEX_HOME` is interpreted from the checkout root for both the saved file and the Codex CLI.
+For this option use Python 3.11+ or install `tomli` on Python 3.9 or 3.10. Settings such as `required`
+can be absent from both CLI views. Any saved key beyond `command`, `args` and optional `enabled = true`
+prevents replacement. The installer accepts an enabled direct stdio scanner using this binary or a verified
+previous build in the same installation directory. Only plain registrations and the scope and catalog
+options managed by the installer qualify. Custom tool filters, timeouts, environment settings, working
+directories, other transports and wrappers require manual registration or a separate `--name`.
+Avoid concurrent configuration edits. The Codex write and readback are separate operations. If interrupted
+or verification fails after the write, inspect the entry before use. There is no automatic rollback.
+
+- `--binary target/release/file-scanner` uses an existing trusted build. `--verify-only` skips installation
+  and registration. Building from source still creates Cargo artifacts.
+- Registration requires an explicit scope, including when replacing a saved entry. Use `--allow-root "$PWD"`
+  for the current directory or `--allow-file "$HOME/Downloads/sample"` for one download. Grants are additive.
+  With no explicit scope, `--verify-only` uses a disposable sample.
+- The installer saves canonical paths with `--require-canonical-scope`. If a saved path or one of its parents
+  later points elsewhere, the server refuses to start. Verify the destination before reinstalling.
+  Existing registrations need an explicit reinstall with `--replace` to gain this check.
+  Replacing the contents at the same canonical path is permitted.
+  npm and Python manifest scans read sibling files and require a directory grant covering the package.
+  The scanner rechecks the file version and digest before reporting a provenance comparison. If the
+  file changes during analysis, retry with a stable copy.
+- Scope flags override `FILE_SCANNER_ALLOWED_ROOTS`. Bare server commands with neither flags nor that
+  environment variable allow all readable paths.
+- For Linux metadata-only isolation, register the server manually with a trusted directory. The installer
+  uses analysis tools that this mode refuses and leaves registrations with isolation settings intact,
+  including on `--replace`. The sandbox opens its own directory handles, so this mode cannot use
+  `--require-canonical-scope` or exact file grants. Keep the root and its parents under operator control.
+
+```bash
+codex mcp add scanner-isolated -- /absolute/path/to/file-scanner mcp-stdio --isolation bwrap --allow-root /data
+```
+
+#### Offline release matching
+
+Select an upstream repository, release tag, asset and archive member yourself. This example creates a
+new JSON catalog without installing anything.
+
+```bash
+python3 scripts/install-mcp.py --catalog-only releases.json \
+  --github-release cli/cli v2.89.0 gh_2.89.0_macOS_amd64.zip gh_2.89.0_macOS_amd64/bin/gh
+file-scanner mcp-stdio --allow-file /absolute/path/to/gh --release-catalog releases.json
+```
+
+Omit `--catalog-only releases.json` and supply your scope flags to provision a catalog during installation.
+Repeat `--github-release` to add references. To reuse an existing catalog without network access, pass
+`--release-catalog releases.json` to the installer in place of `--github-release`. When provisioning
+references, the installer reads GitHub's published asset SHA-256 over HTTPS.
+For ZIP and tar archives it checks the download against that digest before hashing the selected regular
+member. The installer never creates files named by archive entries. Before parsing tar metadata it stages
+the entire expanded stream in a temporary file, limited to 512 MiB including headers, skipped entries and
+padding. Allow space for both the downloaded asset and expanded tar during catalog creation.
+Use `-` for an unarchived asset to use its published digest directly.
+Missing digests, duplicate file hashes, ambiguous members and oversized downloads fail verification.
+
+The server loads this operator-controlled JSON array once at startup (4 MiB maximum). Each row has
+`repository`, `tag`, `asset`, `asset_sha256`, optional `member`, and `sha256` for the exact file.
+Keep the catalog outside untrusted directories. Matching is offline. The scanner never selects a release
+based on claims inside a file, and this feature sends no samples, paths or scanned digests to GitHub.
+The catalog is only as trustworthy as its source. A release match establishes byte equality only.
+
 ### Claude Code
 
 Add a stdio server:
@@ -337,6 +414,7 @@ If the byte budget cuts a page, `returned` and `next_offset` describe the rows a
 Most answers say where they came from. `hit` means a stored result was used; `miss` means the analysis ran now and
 was stored. `partial` means some of the requested sections were stored and some were computed, or, for
 `disassemble`, that code outside the stored window was decoded again.
+Reusing a section from the overview within the same request does not count as a cache hit.
 Under `--no-cache` nothing is stored and every call recomputes. Answers still carry `cache: "miss"`
 (`search_strings` with `file_path`: `miss_not_cached`); `analyze_file`, `query_analysis` and `disassemble` add a
 `cache_note` that says the section cache is off, the other tools do not. `cache_status` reports `enabled: false`.
@@ -412,11 +490,46 @@ still names `int64` and `double` for some route fields.)
 
 ### analyze_file
 
-Start here. Triage overview of a file or directory.
+Start here for a triage overview of a file or directory.
+
+For a single file, `analyze_file`, `query_analysis`, `disassemble`, `compare_files` and file-scoped
+`search_strings` hash the bytes as they make a private temporary copy. Readers and rescans use that copy.
+Allow space in the server's temporary directory for the files being analyzed concurrently, including
+both inputs to a comparison. The default limit across all live copies in one process is 4 GiB.
+Set `FILE_SCANNER_SNAPSHOT_MAX_BYTES` to a positive byte count to fit your temporary filesystem.
+The server rejects a request that would exceed the limit before writing that copy. The limit applies
+even on cache hits and with `--no-cache`. It covers the logical bytes of the inputs. Filesystem overhead
+and other processes require separate capacity. The server removes copies after each request.
+If a single input exceeds the limit, provision more space and raise the limit before restarting.
+When other scans occupy the space, retry after they finish. For comparisons, both files must fit at once.
+
+Set `FILE_SCANNER_SNAPSHOT_DIR` to the absolute path of an existing private, writable directory to
+isolate these copies from other workloads. Otherwise the server uses the system temporary directory.
+For services, use a dedicated volume with a quota and a lifecycle tied to the service instance. For
+example, use a per-container tmpfs that the runtime discards when the container stops. Size it for
+all scanners sharing it and leave room for filesystem overhead. A full or read-only directory prevents
+new scans even when results are cached.
+
+A forced termination can leave partial or complete samples on persistent storage. Treat those files as
+sensitive. Before restarting, stop all scanners using the dedicated directory, verify ownership and remove
+only their abandoned `file-scanner-snapshot-<pid>-*` directories. The process counter covers live copies
+only. The scanner never deletes other processes' files at startup.
+
+For a dedicated volume, `--require-empty-snapshot-dir` refuses startup unless `FILE_SCANNER_SNAPSHOT_DIR`
+points to an empty writable directory. The check runs once before the transport starts. In Kubernetes,
+replace the Pod if a previous container left files on its volume. See the [deployment guide](../DEPLOYMENT_GUIDE.md).
+
+On macOS the private copy contains only the executable. If `codesign` needs the original app's
+`Info.plist` or sealed resources, the signature remains unverified. Check the complete app separately.
+
+For virtual files that report a size of zero, save the contents to a regular file first. A detected change to the
+source can require a retry. The isolated metadata worker continues to use its admitted file descriptor.
 
 | Argument | Notes |
 | --- | --- |
 | `file_path`* | Absolute path of a file, or of a directory (triage table). |
+| `profile` | Choose `quick`, `triage`, `deep`, `forensic`. One file only. Omit explicit sections. |
+| `expected_sha256` | Optional 64-digit hexadecimal digest of the file itself, independent of the operator catalog. |
 | `sections` | Names to run (listed below the table). |
 | `all` | Run every section; return summaries only. |
 | Boolean flags | The same section names as flags (`symbols: true`) are accepted too. |
@@ -430,7 +543,35 @@ Section names: `metadata`, `hashes`, `strings`, `hex_dump`, `binary_info`, `sign
 `vulnerabilities`, `code_quality`, `dependencies`, `entropy`, `disassembly`, `call_graph`, `threats`,
 `enhanced_threats`, `behavioral`, `taint`, `yara_indicators`.
 
-With no section named, the answer is the overview:
+#### Analysis profiles
+
+| Profile | What it runs |
+| --- | --- |
+| `quick` | Overview with signature, entropy, available build metadata and ranked strings. No threat rules. |
+| `triage` | Quick plus built-in threat rules, sorted findings, severity, reasons and first matching offsets. |
+| `deep` | Overview plus enhanced threat detection, dependency analysis, behavioral patterns and YARA indicators. |
+| `forensic` | All 19 sections with counts, findings and errors. Use `query_analysis` to inspect rows. |
+
+```json
+{"name":"analyze_file","arguments":{"file_path":"/samples/app","profile":"triage"}}
+```
+
+The overview's `identity` can include an embedded inline Go 1.18+ build record, command basename,
+module, repository, version and revision. Treat these as claims. Other files fall back to format data.
+`trust` reports signer and verification status separately, the optional expected digest comparison,
+and `release_status` (`matched`, `no_catalog_match` or `not_checked`). Named sections without a profile
+report any requested digest comparison at the top level. See [offline release matching](#offline-release-matching).
+
+`assessment` gives a qualitative confidence and reasons. Review mismatches, invalid signatures,
+unexplained high entropy, suspicious behavior and rule findings even on a signed release.
+`unassessed` indicates no threat scan. `incomplete` flags failed checks or partial rule coverage.
+A high-confidence `likely_benign` assessment requires a clean rule result, a verified signature and an
+exact catalog match. Uncorroborated engine matches remain visible and limit confidence. Static inspection
+cannot prove safety or establish that an embedded command ever ran. `entropy.explained_regions` describes
+structurally recognized data such as Mach-O signatures. Signature layout checks are independent of
+cryptographic signature verification. `profile_note` lists details omitted to fit a small output budget.
+
+With no profile or section named, the answer is the overview:
 
 ```json
 {
@@ -498,11 +639,11 @@ The `signatures` section (also the `signature` entry of the overview and the sec
 what is present and verifies a detached GPG signature when `gpg` is installed. For a good signature, `signer` is the
 text between the first and the last double quote of gpg's `Good signature from` line, for example
 `t <t@example.invalid>` (a name that contains a double quote keeps it; a line with no quotes is used as it is).
-While `<file>.sig` or `<file>.asc` exists beside the file, the section is computed on every call and never cached, so
-adding, changing or removing the side file changes the answer at once, also after a restart; with no side file, the
-answer `No signature found` is stored under the section key `signatures:r2`, so answers of earlier builds are not
-served. A side file is read only when it is safe to read; otherwise `is_signed` is false and `verification_status`
-says why, and gpg is not run:
+While `<file>.sig` or `<file>.asc` exists beside the file, each call checks the signature again.
+Without side files, the scanner caches the result only in memory. Each server checks signatures with
+its own tools and trust store, even when several servers share a disk cache. Restart the scanner after
+changing verification tools or trust settings. If a side file cannot be read safely, `is_signed` is false
+and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
@@ -539,10 +680,16 @@ and for it the `arch` check does not apply; `disassemble` still lists its functi
 ### query_analysis
 
 Page and filter the lists inside one section of a file. Runs the section if it is not cached.
+Each page includes the file's `sha256`. Evidence links from a profile supply that digest automatically.
+Import links also carry the filename classification used to parse the original copy. Keep both
+arguments when paging. If an alias points to identical bytes with a different parser classification,
+run `analyze_file` again to refresh the report.
 
 | Argument | Notes |
 | --- | --- |
 | `file_path`*, `section`* | One of the sections above except `hashes`, `metadata`, `hex_dump`, `signatures`. |
+| `expected_sha256` | Optional SHA-256 from the original analysis. The query fails if the file bytes have changed. |
+| `expected_parser_class` | Optional. Use the import link’s value of `content`, `java-archive` or `java-class`. |
 | `list` | List inside the section; default is its main list. The answer names `available_lists`. |
 | `filter` | Case-insensitive substring; with `regex: true`, a regular expression. On `threats` and `enhanced_threats` rows it also searches the metadata values. |
 | `category` | Strings: `URL`, `IP Address`, ... Vulnerabilities: category or severity. Threats: `metadata.category`. |
@@ -551,12 +698,40 @@ Page and filter the lists inside one section of a file. Runs the section if it i
 | `detail` | Return raw rows instead of compact ones. |
 | `arch` | Universal Mach-O slice, as for `analyze_file`. Unknown: error. |
 
-Lists by section: `strings`; `binary_info` (sections, imports, exports); `symbols` (functions, imports, exports,
+For ranked strings, pass `section: "strings"` and `list: "highlights"`. The default list remains in file order.
+Highlights select bounded excerpts, including individual indicators in long printable runs. They retain
+one occurrence of each value per encoding, so the same text can have separate ASCII and UTF-16 offsets.
+Rule suggestions rank literal ASCII bytes independently so decoded UTF-16 cannot displace a rule string.
+Offsets refer to the start of the excerpt in bytes. An assignment may be shown as `[redacted assignment]`.
+Ranked URLs preserve the original spelling of validated ASCII and Punycode hosts, IP addresses and ports.
+A DNS root dot before a port or path is retained.
+Long paths may be shortened. An endpoint is omitted if the full host and port do not fit.
+Highlights, LLM key strings and YARA `unique_strings` omit printable runs containing URL user information,
+such as a username before the host. Rule strings must match literal bytes, so the scanner cannot substitute
+a rewritten URL. LLM and YARA lists also omit recognized credential assignments, including quoted and
+compound keys such as `secret_key` and `API_KEY_ID`. Unassigned names and metrics such as `token_count=5`
+and `max_token_length: 64` remain available. Raw rows may contain credentials.
+
+```json
+{"name":"query_analysis","arguments":{"file_path":"/samples/app","section":"strings","list":"highlights","limit":10}}
+```
+
+Both string tools accept `query` or `filter`, a regex string or `regex: true` alongside the text, and
+`min_length` or `min_string_length`. Concrete labels such as `URL` and families such as `network` work on
+both. Empty filtered file results suggest a runnable follow-up. To combine a separate literal and regex use
+`search_strings`.
+
+Lists by section: `strings` (strings, highlights); `binary_info` (sections, imports, exports);
+`symbols` (functions, imports, exports,
 global_variables, cross_references); `control_flow` (functions); `vulnerabilities`; `code_quality` (functions,
 quality_issues); `dependencies` (dependencies, compliance_issues); `entropy` (sections, high_entropy_regions);
 `disassembly` (functions, instructions, suspicious_patterns); `call_graph` (functions, edges,
 unreachable_functions); `taint` (flows, vulnerabilities, sources, sinks, sanitizers); `threats` and
-`enhanced_threats` (matches, indicators); `behavioral` (findings, plus each group); `yara_indicators`.
+`enhanced_threats` (matches, indicators, evidence). For `enhanced_threats`, `engine_matches` and
+`engine_evidence` also expose unmerged results. Set `detail: true` for matched strings and offsets.
+For each rule, `first_offset` is the earliest matching byte across patterns, even when the retained
+sample of matched strings omits that occurrence.
+Other lists include `behavioral` (findings, plus each group) and `yara_indicators`.
 
 ```json
 {
@@ -739,7 +914,9 @@ x86_64 slice of `/bin/ls`).
 
 ### read_hex
 
-Raw bytes as a hex dump.
+Raw bytes as a hex dump. The worker checks the opened file against the identity authorized for this request.
+It uses the same handle for the file size and byte range, then rechecks the source before returning the result.
+A change detected while the request waits or reads requires a retry. This tool makes no full-file copy.
 
 | Argument | Notes |
 | --- | --- |
@@ -785,12 +962,13 @@ Identical SHA-256 returns a short `{"identical": true}`.
 ### search_strings
 
 Search the strings of one file, or of every file indexed in this session. At least one of `query`, `regex`,
-`category`, `min_entropy` or `suspicious_only` is required: the tool never lists every string.
+`category`, `encoding`, `min_entropy` or `suspicious_only` is required.
 
 | Argument | Notes |
 | --- | --- |
-| `query` | Case-insensitive substring. |
-| `regex` | Regular expression (Rust syntax). |
+| `query`, `filter` | Aliases for a case-insensitive substring. |
+| `regex` | Rust pattern or `true` to use the query as a pattern. |
+| `encoding` | With `file_path`, choose `ascii`, `utf16le` or `utf16be`. |
 | `file_path` | One file. Omit to search every string indexed this session. |
 | `category` | For example `network`, `command`, `execution`, `crypto`, `path`, `credential`. |
 | `min_entropy`, `suspicious_only` | Entropy floor; only strings flagged suspicious. |
@@ -814,13 +992,16 @@ files you have not touched are not searched. `next_steps` are `{tool, arguments,
 the first string and, in session scope, the same search on one file. With `--allow-root` the session search lists
 only strings of files inside a root.
 
-A file is known to the index by its SHA-256. The remembered hash of a path is reused only while the file is the same
-file: on Unix its length, modification time, change time, device and inode must all match, so a file rewritten in
-place with the same length and its modification time put back is hashed again, and so is a file after `chmod`, `chown`
-or a new hard link (an unchanged file is still answered from the remembered hash). On Windows the check uses length,
-write time and creation time, so a same-length rewrite with the write time set back is not detected there.
+The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
+including searches that reuse an existing index or rescan to match a particular encoding.
+Both scans recognize printable ASCII in UTF-16LE and UTF-16BE. When two interpretations overlap,
+the longer run wins. Ties favor little endian. Profile links preserve the chosen minimum string length.
 
-Limits: indexing a file stops at 200,000 strings or 32 MiB of text, and says so.
+Indexing stops at 200,000 strings, 32 MiB of text or 256 MiB of input. Targeted searches of a truncated
+index on files up to 256 MiB, and searches with an encoding filter, rescan with the full string scanner
+and set `rescanned`. That scanner reads at most 512 MiB and retains up to 50,000 plain and 50,000
+categorized matches. A result beyond the index may be absent from `string_details`. Follow the suggested
+`query_analysis` step to see individual occurrences.
 
 ### string_details
 
@@ -1593,6 +1774,10 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | Option | Commands | Meaning |
 | --- | --- | --- |
 | `--allow-root <DIR>` | all | Directory the tools may read. Repeatable. |
+| `--allow-file <FILE>` | all | Grant an existing regular file without its siblings. Repeatable. |
+| `--require-empty-snapshot-dir` | all | Check the dedicated snapshot directory before starting the server. |
+| `--require-canonical-scope` | all | Reject redirected grants at startup. Incompatible with `bwrap`. |
+| `--release-catalog <FILE>` | all | Startup catalog for offline release digest matching. |
 | `--cache-dir <DIR>` | all | Cache directory (created with mode 0700). |
 | `--no-cache` | all | Keep no section cache or analysis history, in memory or on disk. |
 | `--isolation <PROFILE>` | all | Where analyses run; `none` (default) is in-process. See below. |
@@ -1638,7 +1823,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 
 | Variable | Meaning |
 | --- | --- |
-| `FILE_SCANNER_ALLOWED_ROOTS` | `:`-separated allow-roots, used when no `--allow-root` is given. |
+| `FILE_SCANNER_ALLOWED_ROOTS` | Directory grants separated by `:` (`;` on Windows), used without scope flags. |
 | `FILE_SCANNER_AUTH_TOKEN` | The bearer token. Prefer it to `--auth-token`: command lines are visible to other users. |
 | `FILE_SCANNER_CACHE_DIR` | Cache directory, used when no `--cache-dir` is given. |
 | `FILE_SCANNER_CACHE_DISK_MB` | Section cache disk budget in MiB (default 1,024); the history gets a quarter of it. |
@@ -1798,7 +1983,12 @@ When `mcp-http` is stopped with Ctrl-C or SIGTERM it ends open streams and exits
 The server waits up to 5 seconds for calls that are still running and answers them. A call still running after that
 gets no answer: the server writes one line to stderr (`file-scanner: input closed and a call was still running after
 5 s; exiting without its answer`) and exits 0. A one-shot piped session therefore
-works for calls that take a few seconds; for longer ones keep stdin open until the answer arrives.
+works for calls that take a few seconds. For longer ones keep stdin open until the answer arrives.
+
+Before exiting, stdio allows up to two additional seconds to remove its private copies, even when a worker
+is still running. Cleanup uses the directories registered by this process. It never searches by name or PID.
+If removal fails or times out, the server warns on stderr. Check the dedicated directory for sensitive data
+before restarting. A forced kill or power loss can bypass cleanup entirely.
 
 ## The cache
 
@@ -1811,11 +2001,12 @@ The server keeps two kinds of results, so drill-down calls do not repeat work.
   served from an old entry. The sections whose ratings depend on the scanner's rules (`threats`, `enhanced_threats`,
   and the package sections) carry a revision in their key: a result stored by an earlier build with older rules is
   recomputed, not served. Some keys carry more: `binary_info` and `yara_indicators` add a name class (`java-archive`,
-  `java-class` or `content`), `taint` the file path, the signatures section `signatures:r2`, and the package
+  `java-class` or `content`), `taint` the file path, and the package
   sections `package:npm:v5` and `package:python:v5` (see [analyze_file](#analyze_file) and
   [analyze_npm_package](#analyze_npm_package)). A call after an upgrade can therefore report `cache: miss` once. A
-  package directory is cached only when the whole tree was keyed, and a signatures section is not cached while a
-  `.sig` or `.asc` file sits beside the file.
+  package directory is cached only when the whole tree was keyed. A signature result stays in memory only
+  and is never cached when a `.sig` or `.asc` file sits beside the file. The first overview after restart
+  may therefore report `cache: partial` even if the disk cache has all other sections.
 - **Analysis history.** One record per `analyze_file` and `yara_scan_file` call (arguments, hash, time), used by
   `cache_status` and the REST `/cache/*` routes. Results over 4 MiB are replaced by a size note. The total is bounded
   (256 MiB by default), and only the newest 100 rows are kept per file content (130 `analyze_file` calls on one file

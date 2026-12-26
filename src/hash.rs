@@ -25,7 +25,7 @@ pub struct Hashes {
     pub blake3: String,
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let mut output = String::with_capacity(bytes.len() * 2);

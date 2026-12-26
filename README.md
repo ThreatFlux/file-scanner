@@ -108,6 +108,16 @@ file-scanner file.bin --format yaml
 
 ### MCP server
 
+From this checkout, install and verify a native Codex server with access to one directory.
+
+```bash
+python3 scripts/install-mcp.py --allow-root "$PWD"
+```
+
+Registration requires an explicit directory or file grant. Use `--allow-file /absolute/path` for one file.
+Use `--verify-only` to test without changing Codex.
+The [Codex guide](docs/MCP.md#codex) covers profiles, ranked strings and offline release matching.
+
 ```bash
 # stdio: the client starts the server as a child process
 claude mcp add file-scanner -- /absolute/path/to/file-scanner mcp-stdio
@@ -116,7 +126,7 @@ claude mcp add file-scanner -- /absolute/path/to/file-scanner mcp-stdio
 file-scanner mcp-http --port 3000
 ```
 
-Setup for Claude Code, Claude Desktop, Cursor and VS Code, the tool reference, worked examples, the security model
+Setup for Codex, Claude Code, Claude Desktop, Cursor and VS Code, the tool reference, worked examples, the security model
 and the limits are in [docs/MCP.md](docs/MCP.md). The HTTP server has no token by default: if you expose it, set
 `--auth-token` and `--allow-root` (see [Docker](#docker) and the guide).
 
@@ -145,8 +155,9 @@ directory cannot be read. At a small `max_output_bytes` a step is kept whole or 
 `/next_steps` in `truncated.cut`); its path is never shortened.
 
 `analyze_script` keeps the first 2,000 findings of a whole file; `line_from` and `line_to` scan a range of lines to
-reach the rest. `mcp-stdio` exits 0 when stdin closes (after up to 5 seconds for calls that are still running) and on
-SIGINT or SIGTERM. With `--allow-root`, the cache and string tools show only entries of files inside a root; counts
+reach the rest. `mcp-stdio` exits 0 when stdin closes or on SIGINT or SIGTERM. After stdin closes it allows up
+to five seconds for replies. Before exiting it allows up to two more seconds to clean up private copies.
+With `--allow-root`, the cache and string tools show only entries of files inside a root. Counts
 and sizes stay global (see [docs/MCP.md](docs/MCP.md#the-cache)).
 
 ## Example CLI output
