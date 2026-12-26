@@ -225,6 +225,8 @@ async fn an_older_client_initializes_lists_and_calls_a_tool() {
     for name in [
         "analyze_file",
         "analyze_java_file",
+        "analyze_cargo_package",
+        "analyze_deb_package",
         "analyze_npm_package",
         "analyze_python_package",
         "llm_analyze_file",
@@ -667,6 +669,8 @@ async fn rest_tools_list_and_call_go_through_the_tool_router() {
         "llm_analyze_file",
         "yara_scan_file",
         "analyze_java_file",
+        "analyze_cargo_package",
+        "analyze_deb_package",
         "analyze_npm_package",
         "analyze_python_package",
     ] {

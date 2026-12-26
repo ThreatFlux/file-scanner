@@ -162,6 +162,8 @@ pub enum ArchiveType {
     TarGz,
     TarBz2,
     TarXz,
+    Debian,
+    CargoCrate,
     Unknown,
 }
 
@@ -1278,7 +1280,9 @@ pub(crate) fn finish_analysis(
             KEYWORD_SCAN_BYTES >> 10
         ));
     }
-    let compressed = !matches!(archive_type, ArchiveType::Tar);
+    // A .deb stores its members verbatim in ar. Compression inside a member
+    // is accounted for by the package reader.
+    let compressed = !matches!(archive_type, ArchiveType::Tar | ArchiveType::Debian);
     let mut security_analysis = perform_security_analysis(&entries, &metadata, compressed)?;
     if security_analysis.zip_bomb_indicators.is_potential_bomb {
         mark_bomb_entries(&mut entries, compressed);
@@ -1465,9 +1469,14 @@ fn determine_file_type(file_name: &str, _path: &str) -> FileType {
     {
         FileType::Document
     } else if lower_name.ends_with(".zip")
+        || lower_name.ends_with(".deb")
+        || lower_name.ends_with(".crate")
         || lower_name.ends_with(".rar")
         || lower_name.ends_with(".7z")
         || lower_name.ends_with(".tar")
+        || lower_name.ends_with(".tar.xz")
+        || lower_name.ends_with(".tar.zst")
+        || lower_name.ends_with(".tar.lzma")
         || lower_name.ends_with(".gz")
         || lower_name.ends_with(".bz2")
     {
@@ -1566,6 +1575,10 @@ fn detect_archive_type(file_name: &str) -> ArchiveType {
 
     if lower_name.ends_with(".zip") {
         ArchiveType::Zip
+    } else if lower_name.ends_with(".deb") {
+        ArchiveType::Debian
+    } else if lower_name.ends_with(".crate") {
+        ArchiveType::CargoCrate
     } else if lower_name.ends_with(".rar") {
         ArchiveType::Rar
     } else if lower_name.ends_with(".7z") {
@@ -1887,6 +1900,9 @@ mod tests {
 
     #[test]
     fn test_file_type_detection() {
+        for name in ["control.tar.xz", "data.tar.zst", "data.tar.lzma"] {
+            assert!(matches!(determine_file_type(name, name), FileType::Archive));
+        }
         assert!(matches!(
             determine_file_type("test.exe", "test.exe"),
             FileType::Executable
@@ -1949,6 +1965,32 @@ mod tests {
             analysis.security_analysis.overall_risk,
             RiskLevel::Low
         ));
+    }
+
+    #[test]
+    fn nested_packages_are_listed_as_uninspected_archives() {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let file = NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(file.reopen().unwrap());
+        for name in ["dir/example.DEB", "library-1.0.0.crate", "other.crate.txt"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        }
+        zip.finish().unwrap();
+        let report = analyze_zip(file.path()).unwrap();
+        assert_eq!(report.nested_archives.len(), 2);
+        assert!(report
+            .nested_archives
+            .iter()
+            .any(|entry| matches!(entry.archive_type, ArchiveType::Debian)));
+        assert!(report
+            .nested_archives
+            .iter()
+            .any(|entry| matches!(entry.archive_type, ArchiveType::CargoCrate)));
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.starts_with(NESTED_NOT_OPENED)));
     }
 
     #[test]

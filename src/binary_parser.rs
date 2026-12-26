@@ -390,7 +390,7 @@ fn parse_binary_buffer(path: &Path, buffer: Vec<u8>) -> Result<BinaryInfo> {
 }
 
 /// Parse a thin native image (ELF, PE or Mach-O).
-fn parse_native_buffer(buffer: &[u8]) -> Result<BinaryInfo> {
+pub(crate) fn parse_native_buffer(buffer: &[u8]) -> Result<BinaryInfo> {
     let mut info = parse_native_image(buffer)?;
     if matches!(info.format.as_str(), "ELF" | "PE" | "Mach-O") {
         if let Some(build) = build_info::read_go_build(buffer) {

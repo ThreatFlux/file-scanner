@@ -1,0 +1,247 @@
+//! Offline analysis of single-file packages. Cache only content-derived data.
+//! Every page is bound to an admitted snapshot, even on a cache hit.
+
+use super::{
+    output::{
+        fit_rows, input_schema_with_budget, page, parse_request, respond, tool_error,
+        DEFAULT_LIMIT, MAX_OUTPUT_BYTES, MIN_OUTPUT_BYTES,
+    },
+    snapshot::{Admission, Snapshot},
+    FileScannerMcp,
+};
+use rmcp::{
+    model::{CallToolResult, JsonObject},
+    schemars, tool, tool_router, ErrorData,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Section {
+    #[default]
+    Summary,
+    Files,
+    Findings,
+    Dependencies,
+    Vulnerabilities,
+    LockedPackages,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    /// Absolute path to one local package file.
+    package_path: String,
+    /// Summary by default. Use locked_packages only for Cargo.lock.
+    section: Option<Section>,
+    /// Zero-based position in the requested list.
+    offset: Option<usize>,
+    /// Maximum rows to return.
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Package {
+    Deb,
+    Cargo,
+}
+
+impl Package {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Deb => "analyze_deb_package",
+            Self::Cargo => "analyze_cargo_package",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Deb => "package:deb:v1",
+            Self::Cargo => "package:cargo:v1",
+        }
+    }
+
+    fn scan(self, path: &std::path::Path) -> anyhow::Result<Value> {
+        match self {
+            Self::Deb => {
+                let report = crate::deb_analysis::analyze_deb_package(path)?;
+                // One row per relationship, so long Depends fields are pageable.
+                let mut value = serde_json::to_value(&report)?;
+                let mut relationships = Vec::new();
+                for (field, entries) in report.dependencies {
+                    for entry in entries {
+                        relationships.push(json!({"field": field, "relationship": entry}));
+                    }
+                }
+                value["dependencies"] = relationships.into();
+                Ok(value)
+            }
+            Self::Cargo => Ok(serde_json::to_value(
+                crate::cargo_analysis::analyze_cargo_package(path)?,
+            )?),
+        }
+    }
+}
+
+#[tool_router(router = package_archives_router, vis = "pub(crate)")]
+impl FileScannerMcp {
+    #[tool(
+        name = "analyze_deb_package",
+        title = "Analyze Debian package",
+        description = "Inspect a local .deb offline. Read control metadata, dependencies, maintainer scripts, installed files and a limited set of Debian advisories. Nothing is installed or run. Check complete and notes. Page files for YARA, hashes, entropy and native binary details.",
+        input_schema = input_schema_with_budget::<Request>(),
+        annotations(title = "Analyze Debian package", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn analyze_deb_package_tool(
+        &self,
+        args: JsonObject,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.archive_package_call(Package::Deb, args).await)
+    }
+
+    #[tool(
+        name = "analyze_cargo_package",
+        title = "Analyze Cargo package",
+        description = "Inspect a local Rust .crate offline. Check manifests, build scripts, proc macros, dependencies, Cargo.lock, Rust source and a limited set of RustSec advisories. Nothing is built or run. Check complete and notes. Page files for YARA, hashes, entropy and native binary details.",
+        input_schema = input_schema_with_budget::<Request>(),
+        annotations(title = "Analyze Cargo package", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn analyze_cargo_package_tool(
+        &self,
+        args: JsonObject,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.archive_package_call(Package::Cargo, args).await)
+    }
+}
+
+impl FileScannerMcp {
+    async fn archive_package_call(&self, package: Package, args: JsonObject) -> CallToolResult {
+        if let Some(refused) = self.isolation_refusal(package.tool(), &args) {
+            return refused;
+        }
+        let (request, budget, _) = match parse_request::<Request>(args) {
+            Ok(parsed) => parsed,
+            Err(message) => return tool_error(message),
+        };
+        if matches!(
+            (package, request.section),
+            (Package::Deb, Some(Section::LockedPackages))
+        ) {
+            return tool_error("locked_packages is only available for Cargo packages");
+        }
+        let admission = match Admission::new(&self.state.path_policy(), &request.package_path) {
+            Ok(value) => value,
+            Err(message) => return tool_error(message),
+        };
+        let state = Arc::clone(&self.state);
+        let result = self
+            .state
+            .run_blocking(package.tool(), move || {
+                let input = Snapshot::capture(admission)?;
+                let cache = state.section_cache();
+                let (full, status) = if let Some(hit) = cache.get(&input.sha256, package.key()) {
+                    (hit, "hit")
+                } else {
+                    let report = package
+                        .scan(&input.data)
+                        .map_err(|e| format!("Package analysis failed: {e:#}"))?;
+                    if report["payload"]["retryable"] == false {
+                        cache.put(&input.sha256, package.key(), &report);
+                    }
+                    (Arc::new(report), "miss")
+                };
+                input.verify_source()?;
+                let mut value = view(&full, &request, package);
+                value["sha256"] = input.sha256.clone().into();
+                value["cache"] = status.into();
+                if let Some(total) = value["total"].as_u64() {
+                    fit_rows(
+                        &mut value,
+                        "items",
+                        budget.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES),
+                        request.offset.unwrap_or_default(),
+                        total as usize,
+                    );
+                }
+                Ok::<_, String>(respond(value, budget))
+            })
+            .await;
+        match result {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(message)) | Err(message) => tool_error(message),
+        }
+    }
+}
+
+fn view(full: &Value, request: &Request, package: Package) -> Value {
+    let section = request.section.unwrap_or_default();
+    let payload = &full["payload"];
+    let findings = match package {
+        Package::Deb => &full["findings"],
+        Package::Cargo => &full["source_findings"],
+    };
+    let selected = match section {
+        Section::Files => &payload["files"],
+        Section::Findings => findings,
+        Section::Dependencies => &full["dependencies"],
+        Section::LockedPackages => &full["locked_packages"],
+        Section::Vulnerabilities => &full["vulnerabilities"],
+        Section::Summary => {
+            let mut counts = json!({});
+            let mut steps = Vec::new();
+            for (key, rows) in [
+                ("files", &payload["files"]),
+                ("findings", findings),
+                ("dependencies", &full["dependencies"]),
+                ("locked_packages", &full["locked_packages"]),
+                ("vulnerabilities", &full["vulnerabilities"]),
+            ] {
+                if let Some(items) = rows.as_array() {
+                    counts[key] = items.len().into();
+                    if !items.is_empty() {
+                        steps.push(json!({
+                            "tool": package.tool(),
+                            "arguments": {"package_path": request.package_path, "section":key},
+                        }));
+                    }
+                }
+            }
+            return json!({
+                "section": section,
+                "package": full.get("package").or_else(|| full.get("name")),
+                "version": full["version"],
+                "architecture": full["architecture"],
+                "source": full["source"],
+                "maintainer": full["maintainer"],
+                "description": full["description"].as_str().map(|text| crate::archive_analysis::capped_text(text, 512)),
+                "build_script": full["build_script"],
+                "proc_macro": full["proc_macro"],
+                "original_manifest": full["original_manifest"],
+                "maintainer_scripts": full["maintainer_scripts"],
+                "risk_level": full["risk_level"],
+                "complete": full["complete"],
+                "notes": full["notes"],
+                "retryable": payload["retryable"],
+                "payload_notes": payload["notes"],
+                "payload_risk": payload["risk_level"],
+                "skipped_files": payload["skipped_files"],
+                "scanned_bytes": payload["scanned_bytes"],
+                "advisory_data": full["advisory_data"],
+                "counts": counts,
+                "next_steps": steps,
+            });
+        }
+    };
+    let mut value = page(
+        selected.as_array().map_or(&[][..], Vec::as_slice),
+        request.offset.unwrap_or_default(),
+        request.limit.unwrap_or(DEFAULT_LIMIT),
+    );
+    value["section"] = json!(section);
+    value["complete"] = full["complete"].clone();
+    value["risk_level"] = full["risk_level"].clone();
+    value["retryable"] = payload["retryable"].clone();
+    value
+}

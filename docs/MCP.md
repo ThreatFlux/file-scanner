@@ -4,7 +4,7 @@
 Claude Desktop, Cursor or VS Code then calls its tools to look at files on your machine: executables, scripts,
 documents, archives, Java archives and npm or Python packages. The scanner reads files and never runs them.
 
-The server has 17 tools. They are built to be used in this order: an overview first, then a targeted question,
+The server has 19 tools. They are built to be used in this order: an overview first, then a targeted question,
 then a paged drill-down. Full analysis runs are cached, so the follow-up questions are cheap.
 
 ## Contents
@@ -79,7 +79,7 @@ python3 scripts/install-mcp.py --allow-root "$PWD"
 ```
 
 The installer builds the locked release for the Rust host architecture, checks the stdio handshake, all
-17 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
+19 tools, a known digest, a cached string query and a rejected sibling path. It installs a content-addressed
 copy under `~/.local/share/threatflux/file-scanner`, calls `codex mcp add` and checks the saved command and
 arguments. Restart existing clients to pick up a changed registration. Repeating the same installation is
 safe. Choose a different `--name` for a parallel installation. A matching entry keeps its settings by default.
@@ -326,7 +326,7 @@ Notes:
 4. **Compare and search.** `compare_files` for two files; `search_strings` and `string_details` to hunt a string
    across files.
 5. **Specialist tools** by file kind: `analyze_document` (PDF, Office), `analyze_script`, `inspect_archive`,
-   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`. The overview names the right one.
+   `analyze_java_file`, `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`. The overview names the right one.
 6. **Detection.** `llm_analyze_file` gives a compact digest and a draft YARA rule. `yara_scan_file` tests a rule.
 7. **Housekeeping.** `cache_status` shows what is cached. `cache_clear` forgets it.
 
@@ -470,10 +470,10 @@ printf '%s\n' "$INIT" \
 
 ```text
 {"id":1,"tools":0}
-{"id":2,"tools":17}
+{"id":2,"tools":19}
 ```
 
-The `initialize` reply carries the server's instructions; the second reply lists all 17 tools. The server writes
+The `initialize` reply carries the server's instructions; the second reply lists all 19 tools. The server writes
 only JSON-RPC to stdout; the banner goes to stderr.
 
 ## Tool reference
@@ -667,7 +667,7 @@ sentences. Under `--no-cache` every call recomputes the section anyway.
 Limits: a file over 256 MiB gets an overview without the whole-file sections (the answer says what was skipped and
 the call that runs it). A directory walk stops after 200,000 entries or 10 seconds. The overview names the specialist
 tool for the file's kind (`analyze_document`, `analyze_script`, `inspect_archive`, `analyze_java_file`,
-`analyze_npm_package`, `analyze_python_package`).
+`analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`).
 
 Section cache keys: `binary_info` is stored under `binary_info[:arch=<a>]:name=<class>` and `yara_indicators` under
 `yara_indicators:min=<n>[:arch=<a>]:name=<class>`, where the class comes from the file name: `java-archive` for
@@ -1224,7 +1224,8 @@ is rated by its content.
 ### inspect_archive
 
 List the entries of an archive without extracting it: `.zip` (and `.jar`, `.apk`, `.docx` and other ZIP-based files),
-`.tar`, `.tar.gz`/`.tgz`, `.rar` (4 and 5) and `.7z`.
+`.tar`, `.tar.gz`/`.tgz`, `.crate`, `.deb` (outer ar members), `.rar` (4 and 5) and `.7z`.
+To check the files inside a package, use its package tool below.
 
 | Argument | Notes |
 | --- | --- |
@@ -1310,6 +1311,54 @@ their containers. `cache_clear` and `--no-cache` apply to this tool as to every 
 listed as "present, not verified"; `classes.dex` is not parsed, so APK code is not assessed (an archive with DEX
 files is rated at least Medium, with the basis `<n> DEX file(s) hold Dalvik code that is not parsed`); there is no
 vulnerable-library (CVE) check.
+
+### analyze_deb_package and analyze_cargo_package
+
+Pass one local file. The scanner never installs packages, invokes Cargo, runs scripts, expands macros
+or downloads dependencies. Server grants apply to MCP calls. Standalone Rust functions accept caller-supplied
+paths directly. The CLI commands `analyze-deb` and `analyze-crate` return the full reports.
+
+```json
+{"name":"analyze_deb_package","arguments":{"package_path":"/samples/demo.deb"}}
+```
+
+```json
+{"name":"analyze_cargo_package","arguments":{"package_path":"/samples/demo-1.0.0.crate","section":"files","limit":10}}
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `package_path` (required) | Absolute path to a local package under the server's file grants. |
+| `section` | `summary` (default), `files`, `findings`, `dependencies`, `vulnerabilities`, or `locked_packages` (Cargo only). |
+| `offset`, `limit`, `max_output_bytes` | Use `next_offset` for the next page. The usual output budget applies. |
+
+Read `risk_level`, `complete`, `notes`, `payload_notes` and `advisory_data` first. The summary includes
+counts and follow-up calls. The files page includes hashes, entropy, built-in YARA matches, script findings
+and native executable details when recognized. Each call uses a private snapshot. Cached reports are keyed by
+its SHA-256 and the package analyzer. Results marked `retryable` after a timeout or engine failure are not cached.
+
+**Debian.** The scanner checks the ar member order and Debian 2.0 marker, then reads the control and
+filesystem tar streams. Plain tar, gzip, XZ and Zstandard are supported. Other codecs, including legacy
+bzip2 and LZMA payloads, return an error. Control metadata includes dependencies with alternative groups
+preserved. The scanner looks at maintainer scripts and flags sensitive paths, special files, unsafe links
+and elevated permission bits. Links are never followed. The decompressed limits are 32 MiB for control
+and 1 GiB for data, with at most 50,000 entries in each.
+
+**Cargo.** The scanner expects gzip tar with a package directory containing `Cargo.toml`. It reads the
+normalized manifest, `Cargo.toml.orig` and `Cargo.lock` when available. It checks for build scripts,
+procedural macros, suspicious Rust source patterns, unpinned git references and names similar to common crates.
+Rust source checks are text heuristics. Lockfiles and package identities are unverified claims.
+The reader limits individual manifests to 2 MiB and ordinary source scans to 1 MiB per file with a
+16 MiB selection budget. Partially read files never receive whole-file hashes.
+
+**Coverage.** Both formats share a payload budget of 400 files, 16 MiB per file and 64 MiB in total,
+with a cooperative 30-second scanning budget. Nested archives receive raw byte checks only. Check file notes
+for omissions. A complete input scan does not imply complete advisory coverage. The small offline
+[Debian Security Tracker](https://security-tracker.debian.org/tracker/) subset covers selected versions of
+libc6, openssh-server, xz-utils and liblzma5, including exact Depends and Pre-Depends pins.
+The [RustSec](https://rustsec.org/advisories/) subset covers h2, mio and libsqlite3-sys for claimed package
+versions, exact crates.io pins and crates.io lock entries. Matches require human review of the release,
+platform and build options. An empty result cannot establish that a package is safe.
 
 ### analyze_npm_package
 
@@ -1865,7 +1914,7 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
 ```
 
 ```text
-17
+19
 ```
 
 Call a tool (the name goes in the body and in `Mcp-Name`):
@@ -2098,7 +2147,7 @@ What this server does and does not do.
 bare name often is not on a GUI client's `PATH`.
 
 **No tools appear.** Restart the client after editing its config. In Claude Code run `claude mcp list`. Check that
-`tools/list` returns 17 tools with the one-line session in [Testing by hand](#testing-by-hand).
+`tools/list` returns 19 tools with the one-line session in [Testing by hand](#testing-by-hand).
 
 **`403` from the HTTP server.** The `Host` or `Origin` header is not allowed. If clients reach the server through a
 name, add `--allowed-host name`; for a browser app add `--allowed-origin`.

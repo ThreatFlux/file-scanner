@@ -247,14 +247,29 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
         );
     }
     let file_data = fs::read(path).context("Failed to read file for threat analysis")?;
+    analyze_threat_bytes(&file_data, start_time, BUILTIN_SCAN_TIMEOUT, None)
+}
+
+/// Run the same built-in rules and weak-evidence checks on an in-memory file.
+/// Package scans share a deadline and only need rule names, so they can also
+/// cap the engine's per-pattern match storage.
+pub(crate) fn analyze_threat_bytes(
+    file_data: &[u8],
+    start_time: Instant,
+    timeout: Duration,
+    match_limit: Option<usize>,
+) -> Result<ThreatAnalysis> {
     let file_size = file_data.len() as u64;
 
     // Scan with the compiled built-in rule set (compiled once per process)
     let rules = builtin_compiled_rules()?;
     let mut scanner = yara_x::Scanner::new(rules);
-    scanner.set_timeout(BUILTIN_SCAN_TIMEOUT);
+    scanner.set_timeout(timeout);
+    if let Some(limit) = match_limit {
+        scanner.max_matches_per_pattern(limit);
+    }
     let scan_results = scanner
-        .scan(&file_data)
+        .scan(file_data)
         .map_err(|e| anyhow::anyhow!("Built-in YARA scan failed: {e}"))?;
 
     // Every matching rule is a real engine match: tags, metadata and the
@@ -264,13 +279,13 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
     let mut threat_classifications = Vec::new();
     let mut indicators = Vec::new();
 
-    let text_file = looks_like_text(&file_data);
+    let text_file = looks_like_text(file_data);
     for matching_rule in scan_results.matching_rules() {
         // The built-in rules are few and small: no detail budget applies.
         let (mut budget, mut trimmed) = (usize::MAX, false);
         let (mut rule_match, first_offset) = convert_rule_match(
             &matching_rule,
-            &file_data,
+            file_data,
             true,
             EVIDENCE_STRINGS_PER_RULE,
             &mut budget,
@@ -279,7 +294,7 @@ pub fn analyze_threats(path: &Path) -> Result<ThreatAnalysis> {
         // A match on weak evidence is reported, marked, and counts for nothing.
         let weak = weak_evidence_reason(
             &matching_rule,
-            &file_data,
+            file_data,
             &rule_match.tags,
             text_file,
             rule_match.metadata.get("severity").map(String::as_str) == Some("high"),

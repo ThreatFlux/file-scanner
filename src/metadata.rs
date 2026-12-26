@@ -26,7 +26,8 @@ use crate::vulnerability_detection::VulnerabilityDetectionResult;
 pub const MIME_HEADER_BYTES: usize = 512;
 
 /// Every value [`mime_type_of`] returns.
-pub const MIME_TYPES: [&str; 13] = [
+pub const MIME_TYPES: [&str; 14] = [
+    "application/vnd.debian.binary-package",
     "application/x-elf",
     "application/x-dosexec",
     "application/java-vm",
@@ -49,6 +50,9 @@ pub fn mime_type_of(head: &[u8]) -> &'static str {
     let mut buffer = [0_u8; MIME_HEADER_BYTES];
     let count = head.len().min(MIME_HEADER_BYTES);
     buffer[..count].copy_from_slice(&head[..count]);
+    if crate::deb_analysis::is_deb(&buffer[..count]) {
+        return "application/vnd.debian.binary-package";
+    }
     // CAFEBABE is a universal Mach-O or a Java class file: the four bytes
     // after it are an architecture count or a class version.
     if crate::binary_parser::is_java_class_header(&buffer) {

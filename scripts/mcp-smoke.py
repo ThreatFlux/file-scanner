@@ -8,7 +8,7 @@ call for the strings section and a query_analysis drill-down on the same file. I
 * the server answered every request and answered nothing else (a notification
   gets no reply),
 * every line on stdout is a JSON-RPC 2.0 message (diagnostics belong on stderr),
-* tools/list names exactly the 17 expected tools,
+* tools/list names exactly the 19 expected tools,
 * the overview describes the right file, and
 * the drill-down was served from the cache (`"cache": "hit"`).
 
@@ -31,6 +31,8 @@ from pathlib import Path
 PROTOCOL_VERSION = "2025-11-25"
 
 EXPECTED_TOOLS = {
+    "analyze_cargo_package",
+    "analyze_deb_package",
     "analyze_document",
     "analyze_file",
     "analyze_java_file",
@@ -229,7 +231,7 @@ def main():
         fixture.parent.mkdir()
         fixture.write_text(f"File scanner MCP smoke test.\nSee {SAMPLE_URL} for details.\n", encoding="utf-8")
         validate_responses(exchange(sys.argv[1], fixture, base / "cache"), fixture)
-        print("MCP handshake, tools/list (17 tools), analyze_file overview and cached query_analysis passed")
+        print("MCP handshake, tools/list (19 tools), analyze_file overview and cached query_analysis passed")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ with modern async capabilities and multiple output formats.
 - **Digital Signature Verification**: Support for Authenticode, GPG, and macOS code signatures
 - **Hex Dumping**: Flexible hex dump capabilities for headers, footers, or custom offsets
 - **Multiple Output Formats**: JSON, YAML, and pretty-printed JSON support
-- **MCP Server Support**: Model Context Protocol server with 17 tools over stdio and Streamable HTTP (see
+- **MCP Server Support**: Model Context Protocol server with 19 tools over stdio and Streamable HTTP (see
   `docs/MCP.md`)
 - **Analysis Caching**: Section results are cached by file SHA-256 (memory and a per-user directory on disk) so
   drill-down calls are fast
@@ -98,6 +98,7 @@ src/
 │   ├── tools_documents.rs   # analyze_document, analyze_script
 │   ├── tools_formats.rs     # inspect_archive
 │   ├── tools_java.rs        # analyze_java_file
+│   ├── tools_package_archives.rs # analyze_deb_package, analyze_cargo_package
 │   ├── tools_packages.rs    # analyze_npm_package, analyze_python_package
 │   ├── tools_services.rs    # search_strings, string_details, cache_status, cache_clear
 │   └── tools_yara.rs        # yara_scan_file
@@ -218,14 +219,14 @@ working on the code.
   tool wrapper must call first.
 - Protocol revisions 2024-11-05 through 2026-07-28 are negotiated by the SDK.
 
-### Tools (17)
+### Tools (19)
 
 | Group | Tools |
 | --- | --- |
 | Overview and drill-down | `analyze_file`, `query_analysis`, `disassemble`, `read_hex`, `compare_files` |
 | Strings | `search_strings`, `string_details` |
 | By file kind | `analyze_document`, `analyze_script`, `inspect_archive`, `analyze_java_file` |
-| Packages | `analyze_npm_package`, `analyze_python_package` |
+| Packages | `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package` |
 | Detection | `llm_analyze_file`, `yara_scan_file` |
 | Cache | `cache_status`, `cache_clear` (the only destructive tool) |
 

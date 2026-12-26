@@ -1,0 +1,423 @@
+//! Static analysis of Debian binary packages. No files are installed, extracted
+//! to disk, or executed. Format reference: <https://manpages.debian.org/deb.5>.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::Serialize;
+
+use crate::package_payload::{
+    PayloadReport, PayloadScanner, MAX_PAYLOAD_BYTES, MAX_PAYLOAD_FILES, MAX_PAYLOAD_FILE_BYTES,
+};
+use crate::package_scan::{self, AdvisoryDataInfo, TarItem};
+
+mod control;
+pub use control::DebAdvisory;
+
+#[cfg(test)]
+mod tests;
+
+const AR_MAGIC: &[u8] = b"!<arch>\n";
+const MAX_CONTROL_STREAM: u64 = 32 << 20;
+const MAX_DATA_STREAM: u64 = 1 << 30;
+const MAX_FINDINGS: usize = 100;
+
+/// Debian control metadata, declared relationships and static file findings.
+#[derive(Clone, Debug, Serialize)]
+pub struct DebAnalysis {
+    pub package: String,
+    pub version: String,
+    pub architecture: String,
+    pub source: Option<String>,
+    pub maintainer: Option<String>,
+    pub description: Option<String>,
+    pub dependencies: BTreeMap<String, Vec<String>>,
+    pub maintainer_scripts: Vec<String>,
+    pub vulnerabilities: Vec<DebAdvisory>,
+    pub advisory_data: AdvisoryDataInfo,
+    pub findings: Vec<String>,
+    pub payload: PayloadReport,
+    pub risk_level: String,
+    pub complete: bool,
+    pub notes: Vec<String>,
+}
+
+fn member_header(header: &[u8]) -> Result<(&str, u64)> {
+    ensure!(
+        header.len() == 60 && &header[58..] == b"\x60\n",
+        "Invalid ar header"
+    );
+    let name = std::str::from_utf8(&header[..16])?.trim_end_matches(' ');
+    let name = name.strip_suffix('/').unwrap_or(name);
+    let size = std::str::from_utf8(&header[48..58])?.trim_matches(' ');
+    ensure!(
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
+            && size.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid ar name or size"
+    );
+    Ok((name, size.parse().context("Invalid ar size")?))
+}
+
+/// Distinguish binary packages from other ar archives, irrespective of suffix.
+pub(crate) fn is_deb(head: &[u8]) -> bool {
+    head.starts_with(AR_MAGIC)
+        && head
+            .get(8..68)
+            .is_some_and(|h| matches!(member_header(h), Ok(("debian-binary", 4))))
+        && head.get(68..72) == Some(b"2.0\n")
+}
+
+/// Scan a local Debian binary package without unpacking it.
+pub fn analyze_deb_package(path: &Path) -> Result<DebAnalysis> {
+    let mut scan = Scan::new();
+    let mut extra = 0;
+    visit_members(path, |name, member| {
+        if name == "debian-binary" {
+            return Ok(());
+        }
+        if let Some(extension) = name.strip_prefix("control.tar") {
+            scan.walk(member, extension, true)
+                .context("Invalid Debian control archive")?;
+        } else if let Some(extension) = name.strip_prefix("data.tar") {
+            scan.walk(member, extension, false)
+                .context("Invalid Debian data archive")?;
+        } else {
+            extra += 1;
+        }
+        Ok(())
+    })?;
+    if extra > 0 {
+        scan.notes
+            .push(format!("{extra} additional ar members were not inspected"));
+    }
+    scan.finish()
+}
+
+/// Outer ar listing only. The inner tar archives are left unopened.
+pub(crate) fn deb_members(path: &Path) -> Result<Vec<(String, u64)>> {
+    let mut members = Vec::new();
+    visit_members(path, |name, member| {
+        members.push((name.to_owned(), member.limit()));
+        Ok(())
+    })?;
+    Ok(members)
+}
+
+/// Validate dpkg member order and boundaries before invoking the visitor.
+fn visit_members(
+    path: &Path,
+    mut visit: impl FnMut(&str, std::io::Take<&mut File>) -> Result<()>,
+) -> Result<()> {
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "Expected a local Debian package file");
+    let mut head = [0; 72];
+    file.read_exact(&mut head)
+        .context("Truncated Debian header")?;
+    ensure!(
+        is_deb(&head),
+        "Expected an ar package with debian-binary 2.0"
+    );
+    file.seek(SeekFrom::Start(68))?;
+    visit("debian-binary", (&mut file).take(4))?;
+    let mut offset = 72;
+    let mut control_seen = false;
+    let mut data_seen = false;
+    let mut extra = 0;
+    while offset < metadata.len() {
+        let mut header = [0; 60];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)
+            .context("Truncated ar header")?;
+        let (name, size) = member_header(&header)?;
+        offset += 60;
+        ensure!(
+            size + size % 2 <= metadata.len().saturating_sub(offset),
+            "Truncated ar member or padding"
+        );
+        let member = (&mut file).take(size);
+        if name.starts_with("control.tar") {
+            ensure!(!control_seen, "Duplicate or misplaced control archive");
+            control_seen = true;
+        } else if name.starts_with("data.tar") {
+            ensure!(
+                control_seen && !data_seen,
+                "Duplicate or misplaced data archive"
+            );
+            data_seen = true;
+        } else {
+            ensure!(
+                name != "debian-binary" && (name.starts_with('_') || data_seen),
+                "Unexpected ar member before a required Debian archive"
+            );
+            extra += 1;
+            ensure!(extra <= 128, "Too many additional ar members");
+        }
+        visit(name, member)?;
+        offset += size + size % 2;
+    }
+    ensure!(data_seen, "Missing mandatory Debian archive");
+    Ok(())
+}
+
+fn decompress<'a>(input: impl Read + 'a, extension: &str) -> Result<Box<dyn Read + 'a>> {
+    Ok(match extension {
+        "" => Box::new(input),
+        ".gz" => Box::new(flate2::read::MultiGzDecoder::new(input)),
+        ".xz" => Box::new(lzma_rust2::XzReader::new_mem_limit(
+            BufReader::new(input),
+            true,
+            128 * 1024,
+        )),
+        ".zst" => {
+            let mut decoder = zstd::stream::read::Decoder::new(input)?;
+            decoder.window_log_max(27)?;
+            Box::new(decoder)
+        }
+        _ => bail!("Unsupported Debian member compression (expected plain tar, gzip, xz or zstd)"),
+    })
+}
+
+struct Scan {
+    scanner: PayloadScanner,
+    control: Option<String>,
+    scripts: Vec<String>,
+    findings: Vec<String>,
+    notes: Vec<String>,
+    files: usize,
+    bytes: usize,
+    links: usize,
+}
+
+impl Scan {
+    fn new() -> Self {
+        Self {
+            scanner: PayloadScanner::new(),
+            control: None,
+            scripts: Vec::new(),
+            findings: Vec::new(),
+            notes: Vec::new(),
+            files: 0,
+            bytes: 0,
+            links: 0,
+        }
+    }
+
+    fn walk(&mut self, member: impl Read, extension: &str, control: bool) -> Result<()> {
+        let budget = if control {
+            MAX_CONTROL_STREAM
+        } else {
+            MAX_DATA_STREAM
+        };
+        let mut stream = decompress(member, extension)?.take(budget + 1);
+        let mut tar = tar::Archive::new(&mut stream);
+        tar.set_ignore_zeros(true);
+        let mut names = HashSet::new();
+        let mut name_bytes = 0;
+        let (_, cut) = package_scan::walk_tar_entries(tar, || false, &mut |item| {
+            name_bytes += item.path.len();
+            ensure!(
+                item.ordinal < package_scan::MAX_LISTED_ENTRIES && name_bytes <= 8 << 20,
+                "Debian archive exceeds the entry or path budget"
+            );
+            self.visit(item, control, &mut names)?;
+            Ok(true)
+        })?;
+        ensure!(
+            !cut && stream.limit() > 0,
+            "Debian archive exceeds the decompression or extension budget"
+        );
+        let size = budget + 1 - stream.limit();
+        ensure!(
+            size >= 512 && size % 512 == 0,
+            "Truncated Debian tar stream"
+        );
+        Ok(())
+    }
+
+    fn flag(&mut self, message: &str, path: &str) {
+        if self.findings.len() < MAX_FINDINGS {
+            self.findings.push(format!("{message}: {path}"));
+        } else if self.findings.len() == MAX_FINDINGS {
+            self.findings.push("More path findings omitted".into());
+        }
+    }
+
+    fn visit(
+        &mut self,
+        item: TarItem<'_>,
+        control: bool,
+        names: &mut HashSet<String>,
+    ) -> Result<()> {
+        ensure!(item.path.len() <= 4096, "Oversized Debian path");
+        let normalized = item
+            .path
+            .split('/')
+            .filter(|s| !matches!(*s, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/");
+        let root = if control { "control" } else { "data" };
+        let path = format!("{root}/{normalized}");
+        if let Some(kind) = package_scan::unsafe_path_kind(&item.path) {
+            self.flag(kind, &item.path);
+        }
+        if !names.insert(normalized.clone()) {
+            self.flag("Duplicate entry", &path);
+        }
+        if item.kind.is_dir() {
+            return Ok(());
+        }
+        if !control && sensitive_path(&normalized) {
+            self.flag("Sensitive system path", &path);
+        }
+        if item.kind.is_symlink() || item.kind.is_hard_link() {
+            self.links += 1;
+            if control
+                || item.link.as_deref().is_none_or(|target| {
+                    escapes_root(&normalized, target, item.kind.is_hard_link())
+                })
+            {
+                self.flag("Control link or link outside package root", &path);
+            }
+            return Ok(());
+        }
+        if !item.kind.is_file() {
+            self.flag("Special file", &path);
+            self.scanner.skip(&path, "Special entry was not read");
+            return Ok(());
+        }
+        let mode = item.mode.context("Invalid file mode in Debian tar")?;
+        if mode & 0o6000 != 0 {
+            self.flag("Setuid or setgid file", &path);
+        }
+        if mode & 0o002 != 0 {
+            self.flag("World-writable file", &path);
+        }
+        if control
+            && matches!(
+                normalized.as_str(),
+                "preinst" | "postinst" | "prerm" | "postrm" | "config"
+            )
+        {
+            ensure!(
+                !self.scripts.contains(&normalized),
+                "Duplicate Debian maintainer script"
+            );
+            self.scripts.push(normalized.clone());
+        }
+        let is_manifest = control && normalized == "control";
+        if is_manifest {
+            ensure!(self.control.is_none(), "Duplicate Debian control file");
+            ensure!(
+                item.size <= package_scan::MAX_MANIFEST_BYTES as u64,
+                "Oversized Debian control file"
+            );
+        }
+        let scan_file = self.files < MAX_PAYLOAD_FILES
+            && item.size <= MAX_PAYLOAD_FILE_BYTES as u64
+            && item.size <= (MAX_PAYLOAD_BYTES - self.bytes) as u64;
+        if !scan_file {
+            self.scanner
+                .skip(&path, "Debian file exceeds a payload scanning limit");
+            if !is_manifest {
+                return Ok(());
+            }
+        }
+        let mut bytes = Vec::with_capacity(item.size as usize);
+        item.reader.read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == item.size,
+            "Truncated Debian tar entry"
+        );
+        if scan_file {
+            self.bytes += bytes.len();
+            self.files += 1;
+            self.scanner.scan(&path, &bytes);
+        }
+        if is_manifest {
+            self.control =
+                Some(String::from_utf8(bytes).context("Invalid UTF-8 in Debian control")?);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<DebAnalysis> {
+        let manifest = control::parse(&self.control.context("Missing Debian control file")?)?;
+        let vulnerabilities = manifest.advisories(&mut self.notes);
+        let payload = self.scanner.finish();
+        if self.links > 0 {
+            self.notes.push(format!(
+                "{} links were inspected as metadata only and never followed",
+                self.links
+            ));
+        }
+        let complete = self.notes.is_empty() && payload.complete;
+        if !payload.complete {
+            self.notes
+                .push("Payload scanning was incomplete. See payload.notes for details.".into());
+        }
+        let risk_level = match payload.risk_level.as_str() {
+            "critical" => "critical",
+            "high" => "high",
+            _ if !self.findings.is_empty() || !vulnerabilities.is_empty() => "high",
+            "medium" => "medium",
+            _ if !complete => "medium",
+            _ => "low",
+        };
+        Ok(DebAnalysis {
+            package: manifest.package,
+            version: manifest.version,
+            architecture: manifest.architecture,
+            source: manifest.source,
+            maintainer: manifest.maintainer,
+            description: manifest.description,
+            dependencies: manifest.dependencies,
+            maintainer_scripts: self.scripts,
+            vulnerabilities,
+            advisory_data: control::advisory_data(),
+            findings: self.findings,
+            payload,
+            risk_level: risk_level.into(),
+            complete,
+            notes: self.notes,
+        })
+    }
+}
+
+fn sensitive_path(path: &str) -> bool {
+    matches!(
+        path,
+        "etc/ld.so.preload" | "etc/shadow" | "etc/passwd" | "etc/sudoers" | "etc/crontab"
+    ) || path.ends_with("/.ssh/authorized_keys")
+        || [
+            "etc/sudoers.d/",
+            "etc/cron.",
+            "etc/systemd/system/",
+            "etc/profile.d/",
+            "etc/ld.so.conf.d/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+// Hard links are relative to the archive root. Symbolic links are relative
+// to their parent, so ../lib/name inside usr/bin is not a root escape.
+fn escapes_root(name: &str, target: &str, hard: bool) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return true;
+    }
+    let mut depth = if hard { 0 } else { name.matches('/').count() };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if depth == 0 => return true,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    false
+}

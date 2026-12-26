@@ -7,11 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The MCP server was rebuilt. It now runs on the rmcp SDK, has 17 tools that give an overview first and paged detail
+The MCP server was rebuilt. It now runs on the rmcp SDK, has 19 tools that give an overview first and paged detail
 on request, and is safe by default over HTTP. Read "Changed" before you upgrade a deployment: the HTTP server binds
 to loopback, the tool output shapes changed, and some arguments and routes are gone.
 
 ### Added
+
+- Offline Debian and Cargo package inspection in the library, CLI and MCP server. Includes control scripts,
+  Rust build and dependency checks, limited advisory matching and static scans of embedded files.
+  Archive listings now mark nested `.deb` and `.crate` files as uninspected. The public `ArchiveType` enum
+  gains `Debian` and `CargoCrate` variants. Downstream exhaustive matches need to handle both.
 
 - MCP file profiles (`quick`, `triage`, `deep`, `forensic`), ranked string highlights, rule evidence with
   offsets and embedded Go build metadata. See [the MCP guide](docs/MCP.md#analysis-profiles).

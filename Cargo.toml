@@ -89,6 +89,11 @@ cfb = "0.17.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.11"
 tar = "0.4.46"
+debversion = { version = "0.5.6", default-features = false }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz", "encoder"] }
+zstd = { version = "0.14.6", default-features = false }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+semver = "1.0.28"
 
 # XML and data processing
 quick-xml = "0.42.0"
@@ -235,6 +240,11 @@ cfb = { workspace = true }
 zip = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+debversion = { workspace = true }
+lzma-rust2 = { workspace = true }
+zstd = { workspace = true }
+toml = { workspace = true }
+semver = { workspace = true }
 
 # XML and data processing
 quick-xml = { workspace = true }

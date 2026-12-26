@@ -82,6 +82,13 @@ fn detect_from_head(path: &Path, head: &[u8], len: u64, file: &mut File) -> File
     if head.starts_with(b"\x7fELF") {
         return elf_kind(head);
     }
+    if crate::deb_analysis::is_deb(head) {
+        return FileKind::new(
+            "deb",
+            "Debian binary package",
+            "application/vnd.debian.binary-package",
+        );
+    }
     if head.starts_with(b"MZ") {
         return pe_kind(head, file);
     }
@@ -665,11 +672,70 @@ pub(crate) fn format_overview(path: &Path, kind: &FileKind) -> Option<Value> {
         }
         "script" => Some(tool("analyze_script")),
         "java-class" => Some(tool("analyze_java_file")),
-        "zip" | "jar" | "apk" | "gzip" | "tar" | "rar" | "7z" | "bzip2" | "xz" => {
+        "deb" | "zip" | "jar" | "apk" | "gzip" | "tar" | "rar" | "7z" | "bzip2" | "xz" => {
             Some(archive_overview(path, kind))
         }
         _ => None,
     }
+}
+
+/// The ar members are stored as-is. Package analysis separately decodes
+/// the control and filesystem tar streams within their own budgets.
+fn deb_listing(path: &Path) -> anyhow::Result<ArchiveAnalysis> {
+    use crate::archive_analysis::{
+        build_entry, finish_analysis, ArchiveMetadata, EntrySpec, SuspiciousArchiveIndicators,
+    };
+    let mut indicators = SuspiciousArchiveIndicators::default();
+    let entries: Vec<_> = crate::deb_analysis::deb_members(path)?
+        .into_iter()
+        .map(|(path, size)| {
+            build_entry(
+                EntrySpec {
+                    path,
+                    kind: EntryKind::File,
+                    size_compressed: size,
+                    size_uncompressed: size,
+                    method: "stored".into(),
+                    last_modified: None,
+                    crc32: None,
+                    is_encrypted: false,
+                    permissions: None,
+                    comment: None,
+                    link_target: None,
+                },
+                &mut indicators,
+            )
+        })
+        .collect();
+    let size = entries.iter().map(|e| e.size_uncompressed).sum();
+    let metadata = ArchiveMetadata {
+        total_entries: entries.len(),
+        total_size_compressed: size,
+        total_size_uncompressed: size,
+        compression_ratio: 0.0,
+        has_encryption: false,
+        has_password: false,
+        comment: None,
+        created_by: None,
+        creation_date: None,
+    };
+    finish_analysis(ArchiveType::Debian,metadata,entries,indicators,vec![
+        "Outer ar members only. Use analyze_deb_package to scan control scripts and installed files.".into()
+    ])
+}
+
+/// A listing can suggest the Cargo tool even for a renamed tarball.
+/// The specialist verifies the actual manifest and package layout.
+fn has_cargo_manifest(entries: &[ArchiveEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.entry_kind == EntryKind::File
+            && entry
+                .path
+                .strip_prefix("./")
+                .unwrap_or(&entry.path)
+                .split_once('/')
+                .is_some_and(|(root, name)| !root.is_empty() && name == "Cargo.toml")
+    })
 }
 
 fn analyze_archive(
@@ -683,6 +749,7 @@ fn analyze_archive(
         .unwrap_or_default();
     let outcome = match kind.kind.as_str() {
         "zip" | "jar" | "apk" | "ooxml" => analyze_zip(path),
+        "deb" => deb_listing(path),
         "gzip" | "tar" | "bzip2" | "xz" => analyze_tar_limited(path, stream_limit),
         "rar" => analyze_rar(path),
         "7z" => analyze_7z(path),
@@ -784,6 +851,8 @@ fn format_name(archive_type: &ArchiveType) -> &'static str {
         ArchiveType::Zip | ArchiveType::ZipEncrypted | ArchiveType::ZipSelfExtracting => "ZIP",
         ArchiveType::Rar => "RAR",
         ArchiveType::SevenZip => "7z",
+        ArchiveType::Debian => "deb",
+        ArchiveType::CargoCrate => "crate",
         ArchiveType::Tar => "tar",
         ArchiveType::TarGz => "tar.gz",
         ArchiveType::TarBz2 => "tar.bz2",
@@ -908,6 +977,7 @@ fn archive_overview(path: &Path, kind: &FileKind) -> Value {
     match analyze_archive(path, kind, OVERVIEW_STREAM_BYTES) {
         Ok(analysis) => {
             let (top, top_total) = top_level_names(&analysis.entries);
+            let cargo = kind.kind == "gzip" && has_cargo_manifest(&analysis.entries);
             let mut notes: Vec<String> = analysis
                 .notes
                 .iter()
@@ -926,6 +996,7 @@ fn archive_overview(path: &Path, kind: &FileKind) -> Value {
                 "kind": kind.kind,
                 "archive": {
                     "format": format_name(&analysis.archive_type),
+                    "cargo_manifest": cargo.then_some(true),
                     "entries": gaps.count(json!(analysis.metadata.total_entries)),
                     "uncompressed_bytes": gaps.sizes(json!(analysis.metadata.total_size_uncompressed)),
                     "compressed_bytes": analysis.metadata.total_size_compressed,
@@ -949,7 +1020,7 @@ fn archive_overview(path: &Path, kind: &FileKind) -> Value {
 // -- inspect_archive --------------------------------------------------------
 
 const INSPECT_ARCHIVE_DESCRIPTION: &str = "List the entries of an archive without extracting \
-it: .zip (also .jar/.apk/.docx and other ZIP-based files), .tar, .tar.gz/.tgz, .rar and .7z. \
+it: .deb (outer ar members), .crate (tar.gz), .zip (also .jar/.apk/.docx and other ZIP-based files), .tar, .tar.gz/.tgz, .rar and .7z. \
 Returns a summary (format, entry count, sizes, risk level and flags, notes about anything that \
 could not be read) and one page of entries (path, kind, sizes, mode, link target, risk \
 indicators). Page with `offset` and `limit`; narrow with `filter` (case-insensitive text in the \
@@ -981,7 +1052,7 @@ pub struct InspectArchiveRequest {
 }
 
 /// Section-cache key for the complete listing; the file's SHA-256 is the other half.
-const ARCHIVE_CACHE_KEY: &str = "archive:listing:v6";
+const ARCHIVE_CACHE_KEY: &str = "archive:listing:v7";
 
 #[tool_router(router = formats_router, vis = "pub(crate)")]
 impl FileScannerMcp {
@@ -1119,6 +1190,7 @@ fn text_with_summary_nulls(value: Value, budget: usize) -> String {
 /// are converted) and the detected kind. Rows of entries with a medium or
 /// higher risk carry `"risky": true`.
 fn stored_listing(mut analysis: ArchiveAnalysis, kind: &FileKind) -> Result<Value, String> {
+    let cargo = kind.kind == "gzip" && has_cargo_manifest(&analysis.entries);
     let entries = std::mem::take(&mut analysis.entries);
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -1140,6 +1212,9 @@ fn stored_listing(mut analysis: ArchiveAnalysis, kind: &FileKind) -> Result<Valu
     if let Some(security) = listing["security_analysis"].as_object_mut() {
         security.remove("suspicious_files");
         security.remove("hidden_content");
+    }
+    if cargo {
+        listing["cargo_manifest"] = true.into();
     }
     listing["entries"] = Value::Array(rows);
     let mut stored = serde_json::Map::new();
@@ -1307,6 +1382,18 @@ fn build_listing(
     }
 
     let mut next_steps: Vec<Value> = Vec::new();
+    if detected["kind"] == "deb" || listing["cargo_manifest"] == true {
+        let tool = if detected["kind"] == "deb" {
+            "analyze_deb_package"
+        } else {
+            "analyze_cargo_package"
+        };
+        next_steps.push(json!({
+            "tool": tool,
+            "arguments": {"package_path": request.file_path},
+            "gives": "package metadata, advisories and static checks of the payload",
+        }));
+    }
     // Advice that is not a call (get the password, extract nested archives) is in
     // summary.notes.
     if needle.is_none()

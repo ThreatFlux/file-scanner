@@ -50,8 +50,10 @@ mod behavioral_analysis;
 mod binary_parser;
 mod cache;
 mod call_graph;
+mod cargo_analysis;
 mod code_metrics;
 mod control_flow;
+mod deb_analysis;
 mod dependency_analysis;
 mod disassembly;
 mod entropy_analysis;
@@ -66,6 +68,7 @@ mod metadata;
 mod npm_analysis;
 mod npm_vuln_db;
 mod ole_vba_analysis;
+mod package_payload;
 mod package_scan;
 mod pdf_analysis;
 mod python_analysis;
@@ -487,6 +490,10 @@ enum Commands {
         )]
         timeout: Option<u64>,
     },
+    /// Inspect a Debian binary package, including scripts and installed files
+    AnalyzeDeb { package_path: PathBuf },
+    /// Inspect a Rust Cargo package, including build scripts and dependencies
+    AnalyzeCrate { package_path: PathBuf },
     /// Analyze NPM package for security issues
     AnalyzeNpm {
         #[arg(help = "Path to NPM package or package.json")]
@@ -584,6 +591,16 @@ async fn run(args: Args) -> Result<()> {
                 (max_files, timeout),
             )
             .await;
+        }
+        Some(Commands::AnalyzeDeb { package_path }) => {
+            let report = deb_analysis::analyze_deb_package(&package_path)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Some(Commands::AnalyzeCrate { package_path }) => {
+            let report = cargo_analysis::analyze_cargo_package(&package_path)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
         }
         Some(Commands::AnalyzeNpm { package_path }) => {
             return handle_npm_analysis(package_path).await;
@@ -808,6 +825,37 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // Keep the ordinary metadata shape, adding a report only for package scans.
+    // Fail explicitly on malformed candidates instead of silently skipping content.
+    let extension = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let package = if args.all
+        && (extension.eq_ignore_ascii_case("deb")
+            || metadata.mime_type.as_deref() == Some("application/vnd.debian.binary-package"))
+    {
+        Some(serde_json::to_value(deb_analysis::analyze_deb_package(
+            &file_path,
+        )?)?)
+    } else if args.all && extension.eq_ignore_ascii_case("crate") {
+        Some(serde_json::to_value(
+            cargo_analysis::analyze_cargo_package(&file_path)?,
+        )?)
+    } else {
+        None
+    };
+    #[derive(serde::Serialize)]
+    struct ScanOutput {
+        #[serde(flatten)]
+        metadata: FileMetadata,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_analysis: Option<serde_json::Value>,
+    }
+    let metadata = ScanOutput {
+        metadata,
+        package_analysis: package,
+    };
     match args.format.as_deref() {
         Some("json") => {
             println!("{}", serde_json::to_string(&metadata)?);

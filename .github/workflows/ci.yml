@@ -555,7 +555,7 @@ jobs:
         run: |
           cargo build --release --all-features --locked
 
-      - name: MCP handshake smoke test (initialize, 17 tools, overview, cached drill-down)
+      - name: MCP handshake smoke test (initialize, 19 tools, overview, cached drill-down)
         run: |
           python3 scripts/mcp-smoke.py target/release/file-scanner
           python3 scripts/test_install_mcp.py

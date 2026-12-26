@@ -79,7 +79,7 @@ runs every analysis and still returns summaries only. To read the items, call qu
 and filters strings, symbols, imports, functions, vulnerabilities, ... from the cache, so it is fast). \
 Sections include call_graph (executables) and taint (source text only). `next_steps` also names \
 the specialist tool for the file's kind (analyze_document, analyze_script, inspect_archive, \
-analyze_java_file, analyze_npm_package, analyze_python_package). `arch` picks the slice of a \
+analyze_java_file, analyze_npm_package, analyze_python_package, analyze_deb_package, analyze_cargo_package). `arch` picks the slice of a \
 universal Mach-O. A directory path returns a paged triage table, one row per file (`recursive`, \
 `max_files`, `offset`, `limit`). Pass an absolute path. Results are compact JSON capped at `max_output_bytes` \
 (default 80000, ceiling 400000); anything cut is named in the answer (`truncated`, `hint` or `note`). Sections that fail or do \

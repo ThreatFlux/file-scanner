@@ -329,7 +329,7 @@ pub struct UnsafeEntry {
 /// Most unsafe entries kept per package.
 const MAX_UNSAFE_ENTRIES: usize = 50;
 
-fn unsafe_path_kind(raw: &str) -> Option<&'static str> {
+pub(crate) fn unsafe_path_kind(raw: &str) -> Option<&'static str> {
     let path = raw.replace('\\', "/");
     if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
         return Some("absolute-path");
@@ -566,11 +566,10 @@ fn read_head(reader: &mut dyn Read) -> Vec<u8> {
 }
 
 fn normalise_entry_path(raw: &str) -> String {
-    let mut path = raw.replace('\\', "/");
-    while let Some(rest) = path.strip_prefix("./") {
-        path = rest.to_string();
-    }
-    path.trim_start_matches('/').to_string()
+    raw.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_owned()
 }
 
 /// Directories a directory scan does not descend into.
@@ -595,6 +594,21 @@ struct Listed {
 
 /// Read a package.
 pub fn load(path: &Path, container: ContainerKind, select: &Selector) -> Result<LoadedPackage> {
+    load_selected(path, container, select, false)
+}
+
+/// Cargo code may include any file by path, including empty files and files
+/// that look like macOS metadata. Keep all regular members within the budget.
+pub(crate) fn load_crate(path: &Path, select: &Selector) -> Result<LoadedPackage> {
+    load_selected(path, ContainerKind::TarGz, select, true)
+}
+
+fn load_selected(
+    path: &Path,
+    container: ContainerKind,
+    select: &Selector,
+    all_regular: bool,
+) -> Result<LoadedPackage> {
     let mut notes = Vec::new();
     let mut unsafe_entries: Vec<UnsafeEntry> = Vec::new();
     let mut unsafe_counts = UnsafeCounts::default();
@@ -606,6 +620,7 @@ pub fn load(path: &Path, container: ContainerKind, select: &Selector) -> Result<
             &mut notes,
             &mut unsafe_entries,
             &mut unsafe_counts,
+            all_regular,
         )?,
         ContainerKind::Zip => list_zip(path, &mut unsafe_entries, &mut unsafe_counts)?,
     };
@@ -671,7 +686,7 @@ pub fn load(path: &Path, container: ContainerKind, select: &Selector) -> Result<
             files_skipped += 1;
             continue;
         }
-        if entry.size == 0 {
+        if !all_regular && entry.size == 0 {
             continue;
         }
         files_scanned += 1;
@@ -1021,25 +1036,32 @@ fn tar_archive_budget(path: &Path, container: ContainerKind, budget: u64) -> Res
 }
 
 /// What a tar walk sees of one logical entry (extension headers are folded in).
-struct TarItem<'a> {
+pub(crate) struct TarItem<'a> {
     /// 0-based index among the logical entries.
-    ordinal: usize,
+    pub(crate) ordinal: usize,
     /// Resolved path: PAX `path`, GNU long name, or the header's own.
-    path: String,
-    kind: tar::EntryType,
-    size: u64,
+    pub(crate) path: String,
+    pub(crate) kind: tar::EntryType,
+    pub(crate) size: u64,
+    pub(crate) mode: Option<u32>,
     /// Where a symbolic or hard link points.
-    link: Option<String>,
-    reader: &'a mut dyn Read,
+    pub(crate) link: Option<String>,
+    pub(crate) reader: &'a mut dyn Read,
 }
 
-/// Pull the `path` and `size` records out of a PAX extended header. `Err` when
+#[derive(Default)]
+struct PaxRecords {
+    path: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    size: Option<u64>,
+}
+
+/// Pull the path, link target and size from a PAX extended header. `Err` when
 /// the data is not made only of well-formed `len key=value\n` records, or a
 /// `size` is not plain decimal digits: other tar readers parse such data
 /// differently, so the archive is refused instead of guessed at.
-fn pax_records(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<u64>), ()> {
-    let mut path = None;
-    let mut size = None;
+fn pax_records(data: &[u8]) -> Result<PaxRecords, ()> {
+    let mut fields = PaxRecords::default();
     let mut rest = data;
     while !rest.is_empty() {
         // Padding after the last record.
@@ -1060,12 +1082,14 @@ fn pax_records(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<u64>), ()> {
             return Err(());
         }
         if let Some(value) = record.strip_prefix(b"path=") {
-            path = Some(value.to_vec());
+            fields.path = Some(value.to_vec());
+        } else if let Some(value) = record.strip_prefix(b"linkpath=") {
+            fields.link = Some(value.to_vec());
         } else if let Some(value) = record.strip_prefix(b"size=") {
             if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                 return Err(());
             }
-            size = Some(
+            fields.size = Some(
                 std::str::from_utf8(value)
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -1074,7 +1098,7 @@ fn pax_records(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<u64>), ()> {
         }
         rest = &rest[len..];
     }
-    Ok((path, size))
+    Ok(fields)
 }
 
 /// Cut a name at its first NUL, as npm's tar, Python and bsdtar do.
@@ -1120,14 +1144,30 @@ fn walk_tar_noted(
     budget: u64,
     visit: &mut dyn FnMut(TarItem<'_>) -> Result<bool>,
 ) -> Result<(usize, bool, bool)> {
-    let (mut archive, exhausted, trailing) = tar_archive_budget(path, container, budget)?;
-    let trailing_bytes = || trailing.load(std::sync::atomic::Ordering::Relaxed);
+    let (archive, exhausted, trailing) = tar_archive_budget(path, container, budget)?;
     let was_cut = || exhausted.load(std::sync::atomic::Ordering::Relaxed);
+    let (pax, cut) = walk_tar_entries(archive, was_cut, visit)?;
+    Ok((
+        pax,
+        cut,
+        trailing.load(std::sync::atomic::Ordering::Relaxed),
+    ))
+}
+
+/// Visit an already bounded stream, including compressed tar members of a Debian
+/// package. Sharing this raw walk keeps extension headers under the same limits.
+pub(crate) fn walk_tar_entries<R: Read>(
+    mut archive: tar::Archive<R>,
+    was_cut: impl Fn() -> bool,
+    visit: &mut dyn FnMut(TarItem<'_>) -> Result<bool>,
+) -> Result<(usize, bool)> {
     let entries = archive
         .entries()
         .map_err(|_| anyhow::anyhow!("The file is not a readable tar archive"))?
         .raw(true);
     let mut long_name: Option<Vec<u8>> = None;
+    let mut long_link: Option<Vec<u8>> = None;
+    let mut pax_link: Option<Vec<u8>> = None;
     let mut pax_name: Option<Vec<u8>> = None;
     let mut pax_size: Option<u64> = None;
     let mut pax_headers = 0usize;
@@ -1137,7 +1177,7 @@ fn walk_tar_noted(
     for entry in entries {
         let mut entry = match entry {
             Ok(entry) => entry,
-            Err(_) if was_cut() => return Ok((pax_headers, true, trailing_bytes())),
+            Err(_) if was_cut() => return Ok((pax_headers, true)),
             Err(_) => anyhow::bail!(TAR_DAMAGED),
         };
         let kind = entry.header().entry_type();
@@ -1162,7 +1202,7 @@ fn walk_tar_noted(
             }
             extension_bytes = extension_bytes.saturating_add(size);
             if extension_bytes > MAX_TAR_EXTENSION_TOTAL {
-                return Ok((pax_headers, true, trailing_bytes()));
+                return Ok((pax_headers, true));
             }
             let mut data = Vec::new();
             (&mut entry)
@@ -1178,20 +1218,29 @@ fn walk_tar_noted(
                     }
                     long_name = Some(cut_at_nul(data));
                 }
+                tar::EntryType::GNULongLink => {
+                    if long_link.is_some() {
+                        anyhow::bail!("Two GNU long-link headers in a row were refused.");
+                    }
+                    long_link = Some(cut_at_nul(data));
+                }
                 tar::EntryType::XHeader => {
                     pax_headers += 1;
                     // Consecutive PAX headers add up: a later one replaces only the
                     // keys it carries, as other tar readers do.
-                    let (name, declared) = pax_records(&data).map_err(|()| {
+                    let declared = pax_records(&data).map_err(|()| {
                         anyhow::anyhow!(
                             "The tar archive has a PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
                         )
                     })?;
-                    if name.is_some() {
-                        pax_name = name.map(cut_at_nul);
+                    if declared.path.is_some() {
+                        pax_name = declared.path.map(cut_at_nul);
                     }
-                    if declared.is_some() {
-                        pax_size = declared;
+                    if declared.link.is_some() {
+                        pax_link = declared.link.map(cut_at_nul);
+                    }
+                    if declared.size.is_some() {
+                        pax_size = declared.size;
                     }
                 }
                 tar::EntryType::XGlobalHeader => {
@@ -1201,12 +1250,15 @@ fn walk_tar_noted(
                             "The tar archive has a global PAX header that is not made of well-formed records; other tar readers parse it differently, so it was refused."
                         )
                     })?;
-                    if declared.0.is_some() {
+                    if declared.link.is_some() {
+                        anyhow::bail!("A global PAX link target was refused.");
+                    }
+                    if declared.path.is_some() {
                         anyhow::bail!(
                             "The tar archive has a global PAX header that sets a path for every entry; other tar readers name files differently from it, so it was refused."
                         );
                     }
-                    if declared.1.is_some() {
+                    if declared.size.is_some() {
                         anyhow::bail!(
                             "The tar archive has a global PAX header that sets a size for every entry; other tar readers extract different files from it, so it was refused."
                         );
@@ -1249,14 +1301,20 @@ fn walk_tar_noted(
                 "The tar archive has a directory, link or device entry that declares {size} bytes of data; other tar readers extract different files from it, so it was refused."
             );
         }
-        let link = entry
-            .link_name_bytes()
+        if pax_link.is_some() && long_link.is_some() {
+            anyhow::bail!("Ambiguous PAX and GNU link targets on one entry were refused.");
+        }
+        let link = pax_link
+            .take()
+            .or_else(|| long_link.take())
+            .or_else(|| entry.link_name_bytes().map(std::borrow::Cow::into_owned))
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
         let item = TarItem {
             ordinal,
             path: String::from_utf8_lossy(&raw_name).into_owned(),
             kind,
             size,
+            mode: entry.header().mode().ok(),
             link,
             reader: &mut entry,
         };
@@ -1265,7 +1323,7 @@ fn walk_tar_noted(
             break;
         }
     }
-    Ok((pax_headers, was_cut(), trailing_bytes()))
+    Ok((pax_headers, was_cut()))
 }
 
 fn list_tar(
@@ -1274,6 +1332,7 @@ fn list_tar(
     notes: &mut Vec<String>,
     unsafe_entries: &mut Vec<UnsafeEntry>,
     unsafe_counts: &mut UnsafeCounts,
+    all_regular: bool,
 ) -> Result<Listing> {
     let mut listed = Vec::new();
     let mut truncated = false;
@@ -1298,11 +1357,17 @@ fn list_tar(
             let found = classify_unsafe(&item.path, item.kind, item.link.clone());
             record_unsafe(found, unsafe_entries, unsafe_counts);
             if !item.kind.is_file() {
-                // Directories, links and devices carry no package content.
+                // Cargo never produces devices or FIFOs. Do not silently
+                // certify an archive with unsupported member types.
+                if all_regular
+                    && !(item.kind.is_dir() || item.kind.is_hard_link() || item.kind.is_symlink())
+                {
+                    anyhow::bail!("Unsupported special entry in a Cargo package");
+                }
                 return Ok(true);
             }
             let normalised = normalise_entry_path(&item.path);
-            if is_metadata_entry(&normalised) {
+            if !all_regular && is_metadata_entry(&normalised) {
                 let head = read_head(item.reader);
                 if is_appledouble(&normalised, &head) {
                     ignored += 1;
