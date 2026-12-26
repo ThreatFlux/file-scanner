@@ -58,8 +58,8 @@ impl Package {
 
     fn key(self) -> &'static str {
         match self {
-            Self::Deb => "package:deb:v1",
-            Self::Cargo => "package:cargo:v1",
+            Self::Deb => "package:deb:v2",
+            Self::Cargo => "package:cargo:v2",
         }
     }
 
@@ -149,20 +149,55 @@ impl FileScannerMcp {
     }
 }
 
+/// The kinds of finding, in the order they are listed. Every row carries its
+/// kind, so an informational YARA match is not mistaken for a detection.
+const FINDING_KINDS: [&str; 4] = ["package", "script", "yara", "yara_weak"];
+
+/// The findings of the package itself and of the files in it.
+fn all_findings(full: &Value, package: Package) -> Vec<(&'static str, Value)> {
+    let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut findings = match package {
+        Package::Deb => rows(&full["findings"]),
+        Package::Cargo => rows(&full["source_findings"]),
+    }
+    .into_iter()
+    .map(|finding| ("package", finding))
+    .collect::<Vec<_>>();
+    let files = full["payload"]["files"].as_array();
+    for file in files.into_iter().flatten() {
+        findings.extend(
+            rows(&file["script_findings"])
+                .into_iter()
+                .map(|finding| ("script", finding)),
+        );
+        for mut hit in rows(&file["yara_matches"]) {
+            hit["file"] = file["path"].clone();
+            let weak = hit["metadata"]["evidence_strength"] == "weak"
+                || hit["metadata"]["severity"] == "low";
+            findings.push((if weak { "yara_weak" } else { "yara" }, hit));
+        }
+    }
+    findings.sort_by_key(|(kind, _)| FINDING_KINDS.iter().position(|k| k == kind));
+    findings
+}
+
 fn view(full: &Value, request: &Request, package: Package) -> Value {
     let section = request.section.unwrap_or_default();
     let payload = &full["payload"];
-    let findings = match package {
-        Package::Deb => &full["findings"],
-        Package::Cargo => &full["source_findings"],
-    };
+    let findings;
     let selected = match section {
         Section::Files => &payload["files"],
-        Section::Findings => findings,
+        Section::Findings => {
+            findings = all_findings(full, package)
+                .into_iter()
+                .map(|(kind, finding)| json!({"kind": kind, "finding": finding}))
+                .collect::<Value>();
+            &findings
+        }
         Section::Dependencies => &full["dependencies"],
         Section::LockedPackages => &full["locked_packages"],
         Section::Vulnerabilities => &full["vulnerabilities"],
-        Section::Summary => return summary(full, request, package, findings),
+        Section::Summary => return summary(full, request, package),
     };
     let mut value = page(
         selected.as_array().map_or(&[][..], Vec::as_slice),
@@ -212,13 +247,19 @@ fn build_reply(
     Ok(respond(value, budget))
 }
 
-fn summary(full: &Value, request: &Request, package: Package, findings: &Value) -> Value {
+fn summary(full: &Value, request: &Request, package: Package) -> Value {
     let payload = &full["payload"];
+    let findings = all_findings(full, package);
+    let mut kinds = json!({});
+    for kind in FINDING_KINDS {
+        kinds[kind] = findings.iter().filter(|(k, _)| *k == kind).count().into();
+    }
+    let listed = Value::Array(findings.into_iter().map(|(_, finding)| finding).collect());
     let mut counts = json!({});
     let mut steps = Vec::new();
     for (key, rows) in [
         ("files", &payload["files"]),
-        ("findings", findings),
+        ("findings", &listed),
         ("dependencies", &full["dependencies"]),
         ("locked_packages", &full["locked_packages"]),
         ("vulnerabilities", &full["vulnerabilities"]),
@@ -248,6 +289,7 @@ fn summary(full: &Value, request: &Request, package: Package, findings: &Value) 
         "risk_level": full["risk_level"],
         "complete": full["complete"],
         "notes": full["notes"],
+        "information": full["information"],
         "retryable": payload["retryable"],
         "payload_notes": payload["notes"],
         "payload_risk": payload["risk_level"],
@@ -255,6 +297,9 @@ fn summary(full: &Value, request: &Request, package: Package, findings: &Value) 
         "scanned_bytes": payload["scanned_bytes"],
         "advisory_data": full["advisory_data"],
         "counts": counts,
+        "finding_kinds": kinds,
+        "package_findings_total": full["findings_total"],
+        "package_findings_truncated": full["findings_truncated"],
         "next_steps": steps,
     })
 }
