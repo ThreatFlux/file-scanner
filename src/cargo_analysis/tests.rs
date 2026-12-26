@@ -2,6 +2,16 @@ use super::*;
 use flate2::{write::GzEncoder, Compression};
 
 const MAIN: &str = "[package]\nname='demo'\nversion='1.0.0'\n";
+const NETWORK: &str = "pub fn run() { std::net::TcpStream::connect(addr); }";
+
+fn assert_network(report: &CargoAnalysis, path: &str, severity: &str) {
+    let file = format!("demo-1.0.0/{path}");
+    let hit = report
+        .source_findings
+        .iter()
+        .find(|f| f.file == file && f.category == "network");
+    assert_eq!(hit.map(|f| f.severity.as_str()), Some(severity), "{file}");
+}
 
 const MIXED_SOURCES_LOCK: &str = concat!(
     "version=4\n",
@@ -180,15 +190,9 @@ fn incomplete_metadata_is_never_low_risk() -> Result<()> {
 #[test]
 fn normalizes_build_paths_without_hiding_escapes() -> Result<()> {
     let manifest = format!("{MAIN}build='././tools/../compile'\n");
-    let report = analyze(&[
-        ("Cargo.toml", &manifest),
-        ("compile", "fn main() { reqwest::get(url); }"),
-    ])?;
+    let report = analyze(&[("Cargo.toml", &manifest), ("compile", NETWORK)])?;
     assert_eq!(report.build_script.as_deref(), Some("compile"));
-    assert!(report
-        .source_findings
-        .iter()
-        .any(|f| f.category == "network" && f.severity == "High"));
+    assert_network(&report, "compile", "High");
     let escape = format!("{MAIN}build='../compile'\n");
     let report = analyze(&[("Cargo.toml", &escape), ("compile", "fn main() {}")])?;
     assert!(!report.complete);
@@ -204,16 +208,8 @@ fn normalizes_build_paths_without_hiding_escapes() -> Result<()> {
 fn inspects_extensionless_library_paths_with_the_target_severity() -> Result<()> {
     for (macros, severity) in [(true, "High"), (false, "Low")] {
         let manifest = format!("{MAIN}[lib]\nproc-macro={macros}\npath='./src/../entry'\n");
-        let report = analyze(&[
-            ("Cargo.toml", &manifest),
-            ("entry", "fn request(){ reqwest::get(url); }"),
-        ])?;
-        assert!(report
-            .source_findings
-            .iter()
-            .any(|finding| finding.file == "demo-1.0.0/entry"
-                && finding.category == "network"
-                && finding.severity == severity));
+        let report = analyze(&[("Cargo.toml", &manifest), ("entry", NETWORK)])?;
+        assert_network(&report, "entry", severity);
     }
     Ok(())
 }
@@ -368,52 +364,71 @@ fn rust_comments_are_listed_without_raising_the_risk() -> Result<()> {
 
 #[test]
 fn modules_of_the_build_script_have_its_severity() -> Result<()> {
-    const CALL: &str = "pub fn run() { reqwest::get(url); }";
     for (build, helper) in [
         ("mod helper; fn main() { helper::run(); }", "helper.rs"),
         ("mod helper; fn main() { helper::run(); }", "helper/mod.rs"),
         ("#[path = \"build/x.rs\"] mod helper;", "build/x.rs"),
         ("include!(\"build/gen.in\");", "build/gen.in"),
     ] {
-        let report = analyze(&[("Cargo.toml", MAIN), ("build.rs", build), (helper, CALL)])?;
-        assert_eq!(report.source_findings[0].severity, "High", "{helper}");
+        let report = analyze(&[("Cargo.toml", MAIN), ("build.rs", build), (helper, NETWORK)])?;
+        assert_network(&report, helper, "High");
         assert_eq!(report.risk_level, "high", "{helper}");
     }
     let report = analyze(&[
         ("Cargo.toml", MAIN),
         ("build.rs", "mod helper;"),
         ("helper.rs", "mod inner;"),
-        ("helper/inner.rs", CALL),
-        ("src/net.rs", CALL),
+        ("helper/inner.rs", NETWORK),
+        ("src/net.rs", NETWORK),
     ])?;
-    let severity = |file: &str| {
-        report
-            .source_findings
-            .iter()
-            .find(|f| f.file.ends_with(file))
-            .map(|f| f.severity.as_str())
-    };
-    assert_eq!(severity("helper/inner.rs"), Some("High"));
-    assert_eq!(severity("src/net.rs"), Some("Low"));
+    assert_network(&report, "helper/inner.rs", "High");
+    assert_network(&report, "src/net.rs", "Low");
+    Ok(())
+}
+
+#[test]
+fn inline_build_modules_resolve_in_their_own_scopes() -> Result<()> {
+    let build = "mod outer { pub mod helper; } mod a { mod b { pub mod helper; } }";
+    let report = analyze(&[
+        ("Cargo.toml", MAIN),
+        ("build.rs", build),
+        ("outer/helper.rs", NETWORK),
+        ("a/b/helper.rs", NETWORK),
+        ("helper.rs", NETWORK),
+    ])?;
+    assert_network(&report, "outer/helper.rs", "High");
+    assert_network(&report, "a/b/helper.rs", "High");
+    assert_network(&report, "helper.rs", "Low");
+    assert_eq!(report.risk_level, "high");
     Ok(())
 }
 
 #[test]
 fn module_examples_do_not_promote_runtime_findings() -> Result<()> {
+    let build = "/* mod helper; */\nfn main(){ let _ = \"mod helper;\"; } // mod helper;";
     let report = analyze(&[
         ("Cargo.toml", MAIN),
-        (
-            "build.rs",
-            "/* mod helper; */\nfn main(){ let _ = \"mod helper;\"; } // mod helper;",
-        ),
-        ("helper.rs", "fn request() { reqwest::get(url); }"),
+        ("build.rs", build),
+        ("helper.rs", NETWORK),
     ])?;
-    let finding = report
-        .source_findings
-        .iter()
-        .find(|f| f.category == "network")
-        .unwrap();
-    assert_eq!(finding.severity, "Low");
+    assert_network(&report, "helper.rs", "Low");
+    Ok(())
+}
+
+#[test]
+fn proc_macro_examples_stay_runtime_only() -> Result<()> {
+    let manifest = format!("{MAIN}[lib]\nproc-macro=true\n");
+    for (source, severity, risk) in [("fn f() {}", "Low", "low"), ("mod active;", "High", "high")] {
+        let report = analyze(&[
+            ("Cargo.toml", &manifest),
+            ("src/lib.rs", source),
+            ("src/active.rs", NETWORK),
+            ("examples/client.rs", NETWORK),
+        ])?;
+        assert_network(&report, "examples/client.rs", "Low");
+        assert_network(&report, "src/active.rs", severity);
+        assert_eq!(report.risk_level, risk);
+    }
     Ok(())
 }
 
@@ -428,17 +443,9 @@ fn follows_non_rs_files_in_proc_macro_libraries() -> Result<()> {
         let report = analyze(&[
             ("Cargo.toml", &manifest),
             ("src/lib.rs", source),
-            (
-                "src/macro.in",
-                "fn fetch(){ std::net::TcpStream::connect(addr); }",
-            ),
+            ("src/macro.in", NETWORK),
         ])?;
-        assert!(report
-            .source_findings
-            .iter()
-            .any(|f| f.file.ends_with("src/macro.in")
-                && f.category == "network"
-                && f.severity == "High"));
+        assert_network(&report, "src/macro.in", "High");
         assert_eq!(report.risk_level, "high");
     }
     Ok(())
@@ -450,9 +457,9 @@ fn a_build_script_with_too_many_modules_covers_every_rust_file() -> Result<()> {
     let report = analyze(&[
         ("Cargo.toml", MAIN),
         ("build.rs", &build),
-        ("src/net.rs", "fn run() { reqwest::get(url); }"),
+        ("src/net.rs", NETWORK),
     ])?;
-    assert_eq!(report.source_findings[0].severity, "High");
+    assert_network(&report, "src/net.rs", "High");
     Ok(())
 }
 

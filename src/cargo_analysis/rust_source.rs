@@ -211,97 +211,171 @@ fn module_code(text: &str) -> String {
     String::from_utf8(code).expect("entire UTF-8 comments and literals were masked")
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum BuildName<'a> {
-    Module(&'a str),
-    File(&'a str),
-}
-
-impl<'a> BuildName<'a> {
-    fn read(text: &'a str, named: &regex::Captures<'_>) -> Option<Self> {
-        if let Some(module) = named.get(1) {
-            return Some(Self::Module(&text[module.range()]));
-        }
-        let literal = &text[named.get(2)?.range()];
-        let (_, rest) = literal.split_once('"')?;
-        let (file, _) = rest.rsplit_once('"')?;
-        (!file.is_empty()).then_some(Self::File(file))
-    }
-
-    fn name_len(self) -> usize {
-        match self {
-            Self::Module(name) | Self::File(name) => name.len(),
-        }
-    }
-}
-
-/// Where a module or file named in `path` may be.
-fn places(path: &str, named: BuildName<'_>) -> Vec<String> {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let stem = name.strip_suffix(".rs").unwrap_or(name);
-    let mut places = Vec::new();
-    for parent in [dir.to_owned(), format!("{dir}/{stem}")] {
-        match named {
-            BuildName::Module(module) => {
-                places.push(format!("{parent}/{module}.rs"));
-                places.push(format!("{parent}/{module}/mod.rs"));
-            }
-            BuildName::File(file) => places.push(super::target_path(&format!("{parent}/{file}"))),
-        }
-    }
-    places
-}
-
-/// Most module and file names followed from a build script, and the longest
-/// path they are looked up below.
 const MAX_BUILD_NAMES: usize = 2000;
 const MAX_BUILD_PATH: usize = 4096;
 
-/// Files compiled into the build script: the script and, transitively, the
-/// modules and files it names. Conditional code remains possible. Past the
-/// limits every Rust file counts as part of the script.
+// The lexer hides braces and keywords inside comments and literals.
+static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\bmod\s+(?:r#)?(?P<module>\w+)\s*(?P<ending>[;{])|",
+        r"#\s*\[\s*(?P<conditional>(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?",
+        r#"(?:r#)?path\s*=\s*(?P<path>" *")|"#,
+        r#"\binclude\s*!\s*(?P<open>[(\[{])\s*(?P<include>" *")|[{}]"#,
+    ))
+    .expect("static Rust pattern")
+});
+
+/// The entry point and mod.rs look for modules in their own directory.
+/// A foo.rs module instead looks for its children in foo/.
+struct Source {
+    path: String,
+    children: String,
+}
+
+impl Source {
+    fn at(path: String) -> Self {
+        let children = parent(&path).to_owned();
+        Self { path, children }
+    }
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn literal<'a>(text: &'a str, span: regex::Match<'_>) -> Option<&'a str> {
+    let (_, rest) = text[span.range()].split_once('"')?;
+    let (file, _) = rest.rsplit_once('"')?;
+    (!file.is_empty()).then_some(file)
+}
+
+#[derive(Default)]
+struct Scope {
+    directory: String,
+    depth: usize,
+    // Remember the brace depth and prefix length for each inline module.
+    modules: Vec<(usize, usize)>,
+}
+
+impl Scope {
+    fn brace(&mut self, token: &str) {
+        if token == "{" {
+            self.depth += 1;
+        } else if token == "}" {
+            if let Some(&(level, prefix)) = self.modules.last() {
+                if level == self.depth {
+                    self.directory.truncate(prefix);
+                    self.modules.pop();
+                }
+            }
+            self.depth = self.depth.saturating_sub(1);
+        }
+    }
+
+    fn enter(&mut self, name: &str) {
+        self.depth += 1;
+        self.modules.push((self.depth, self.directory.len()));
+        self.directory.push('/');
+        self.directory.push_str(name);
+    }
+
+    fn file(&mut self, source: &str, token: &regex::Captures<'_>, file: &str) -> Source {
+        // include! is relative to its file. Count the opening brace that the
+        // declaration match consumed so its closing brace cannot exit a module.
+        let base = if let Some(open) = token.name("open") {
+            self.brace(open.as_str());
+            parent(source)
+        } else if self.modules.is_empty() {
+            parent(source)
+        } else {
+            &self.directory
+        };
+        Source::at(super::target_path(&format!("{base}/{file}")))
+    }
+
+    fn external(&self, name: &str, next: &mut Vec<Source>) {
+        let children = format!("{}/{name}", self.directory);
+        next.push(Source {
+            path: format!("{children}.rs"),
+            children: children.clone(),
+        });
+        next.push(Source {
+            path: format!("{children}/mod.rs"),
+            children,
+        });
+    }
+}
+
+fn references(
+    source: Source,
+    text: &str,
+    next: &mut Vec<Source>,
+    remaining: &mut usize,
+) -> Option<()> {
+    let code = module_code(text);
+    let mut scope = Scope {
+        directory: source.children,
+        ..Scope::default()
+    };
+    let mut renamed: Option<&str> = None;
+    for token in DECLARATION.captures_iter(&code) {
+        let span = token.get(0)?;
+        if span.len() == 1 {
+            scope.brace(span.as_str());
+            renamed = None;
+            continue;
+        }
+        *remaining = remaining.checked_sub(1)?;
+        if scope.directory.len() + span.len() > MAX_BUILD_PATH {
+            return None;
+        }
+        if let Some(name) = token.name("module") {
+            match (token.name("ending")?.as_str(), renamed.take()) {
+                ("{", alias) => scope.enter(alias.unwrap_or(name.as_str())),
+                (_, None) => scope.external(name.as_str(), next),
+                (_, Some(_)) => {} // The path attribute queued the source.
+            }
+        } else {
+            let attr = token.name("path");
+            let file = literal(text, attr.or_else(|| token.name("include"))?)?;
+            next.push(scope.file(&source.path, &token, file));
+            renamed = (attr.is_some() && token.name("conditional").is_none()).then_some(file);
+        }
+    }
+    Some(())
+}
+
+/// Follow modules and literal includes from a compile-time entry point.
+/// Conditional code remains possible. On budget exhaustion conservatively
+/// rate all Rust files as possible compile-time inputs.
 pub(super) fn build_files(loaded: &LoadedPackage, script: Option<&str>) -> HashSet<String> {
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"\bmod\s+(?:r#)?(\w+)\s*;|",
-            r"(?:#\s*\[\s*(?:(?:r#)?cfg_attr\s*\([^\[\]]*,\s*)?(?:r#)?path\s*=\s*|",
-            r#"\binclude\s*!\s*[(\[{]\s*)(" *")"#,
-        ))
-        .expect("static Rust pattern")
-    });
     let mut files = HashSet::new();
-    let mut names = 0usize;
-    let mut next: Vec<String> = script.map(str::to_owned).into_iter().collect();
-    while let Some(path) = next.pop() {
-        let Some(content) = loaded.file(&path).and_then(|file| file.content.as_deref()) else {
+    let mut remaining = MAX_BUILD_NAMES;
+    let mut next: Vec<_> = script
+        .map(|s| Source::at(s.to_owned()))
+        .into_iter()
+        .collect();
+    while let Some(source) = next.pop() {
+        let Some(content) = loaded
+            .file(&source.path)
+            .and_then(|file| file.content.as_deref())
+        else {
             continue;
         };
-        if !files.insert(path.clone()) {
+        if !files.insert(source.path.clone()) {
             continue;
         }
         let text =
             String::from_utf8_lossy(&content[..content.len().min(package_scan::MAX_FILE_BYTES)]);
-        let code = module_code(&text);
-        let mut seen = HashSet::new();
-        for named in NAMED
-            .captures_iter(&code)
-            .filter_map(|m| BuildName::read(&text, &m))
-        {
-            if !seen.insert(named) {
-                continue;
-            }
-            names += 1;
-            if names > MAX_BUILD_NAMES || path.len() + named.name_len() > MAX_BUILD_PATH {
-                files.extend(
-                    loaded
-                        .files
-                        .iter()
-                        .filter(|file| file.path.ends_with(".rs"))
-                        .map(|file| file.path.clone()),
-                );
-                return files;
-            }
-            next.extend(places(&path, named));
+        if references(source, &text, &mut next, &mut remaining).is_none() {
+            files.extend(
+                loaded
+                    .files
+                    .iter()
+                    .filter(|file| file.path.ends_with(".rs"))
+                    .map(|file| file.path.clone()),
+            );
+            break;
         }
     }
     files
@@ -318,7 +392,7 @@ mod tests {
         const RAW: &str = r#"#[path = "literal.rs"] mod nothing;"#;
         mod /* local helper */ helper;
         #[path = r#"other.rs"#] mod renamed;
-        include! /* source */ ("extra.in");
+        mod inline { include! /* source */ {"extra.in"} mod nested; }
     "##;
     const RUNTIME: &str = "fn run(){ reqwest::get(url); }";
 
@@ -334,6 +408,8 @@ mod tests {
             std::fs::write(root.join(format!("{name}.rs")), RUNTIME)?;
         }
         std::fs::write(root.join("extra.in"), RUNTIME)?;
+        std::fs::create_dir(root.join("inline"))?;
+        std::fs::write(root.join("inline/nested.rs"), RUNTIME)?;
         let loaded = package_scan::load(
             dir.path(),
             package_scan::ContainerKind::Directory,
@@ -348,6 +424,7 @@ mod tests {
             "demo/helper.rs",
             "demo/other.rs",
             "demo/extra.in",
+            "demo/inline/nested.rs",
         ];
         assert_eq!(files, HashSet::from(expected.map(str::to_owned)));
         Ok(())

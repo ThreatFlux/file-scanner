@@ -200,7 +200,7 @@ fn inspect_files(
             rust_source::findings(
                 path,
                 &content[..content.len().min(package_scan::MAX_FILE_BYTES)],
-                main.build_files.contains(&file.path) || main.proc_macro,
+                main.build_files.contains(&file.path),
                 findings,
             );
         }
