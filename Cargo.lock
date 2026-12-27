@@ -4177,9 +4177,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-binary-analysis"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28bb7004cdbe57459993bff4d3224d14780a620ab1c48555112230f4d21609f5"
+checksum = "75b84f874ffd7e5ffb4a155af53e02c9f9146c34764155e75dfb84b04717a0c2"
 dependencies = [
  "goblin",
  "md-5",
@@ -4266,9 +4266,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-string-analysis"
-version = "1.0.1"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea28597ad5ad6496215346e25811e4e845b4ce2745e20f30dfde35fce9b6f911"
+checksum = "d7e233da306777fd6e3383318ddca7facee1c3dfd4abd898119eb197021d07b3"
 dependencies = [
  "regex",
  "serde",
@@ -4278,9 +4278,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-threat-detection"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77f67edb22923c411055b14540750a45c7eb7cfe16ec906d6bad72499fc698ef"
+checksum = "894e15ce1bdc51cca6a288a89a30f642f9171b5d5d4c625b1ae3a1490c17b8e2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4293,7 +4293,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "uuid",
- "walkdir 2.5.1",
+ "walkdir 3.1.1",
  "yara-x",
 ]
 
