@@ -81,7 +81,7 @@ RUN cargo install cargo-cyclonedx --locked --version 0.5.10 && \
 RUN mkdir -p /home/builder/out/bin /home/builder/out/doc /home/builder/runtime-skel/data && \
     cp "target/release/${BINARY_NAME}" /home/builder/out/bin/file-scanner && \
     cp "/build/${BINARY_NAME}-sbom.json" /home/builder/out/doc/sbom.cdx.json && \
-    cp vendor/rmcp-3.12.1/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
+    cp vendor/rmcp-3.17.0/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
     cp vendor/yara-x-1.25.0/LICENSE /home/builder/out/doc/LICENSE.yara-x
 
 # Wolfi glibc 2.44, nonroot uid/gid 65532; amd64/arm64 multi-arch index digest
