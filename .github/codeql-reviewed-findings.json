@@ -322,7 +322,7 @@
     "tests/java_analysis_test.rs": "b2188807dce8292680720c03d61162f5663edb8c1f47a99d61681f25aeb32bf5",
     "tests/pdf_analysis_test.rs": "4192eca28de9f953c215fe2f47b7e4b2c8a6aaa7d41be6ec4f01783347f8f943",
     "tests/signature_test.rs": "fbd98e0f800e12b67b3355ffc453ba6f88bf141c0235fe7cec40c4e172412f2c",
-    "vendor/rmcp-3.12.1/src/transport/auth.rs": "0438cb457333e337ffe906a2092de5f6bb17ab5d37b985fd2558de8bcd1a212c",
+    "vendor/rmcp-3.17.0/src/transport/auth.rs": "277cdc549f942da170aa7136d756effc66d4c7d56de968f991d94a27e1c75feb",
     "vendor/yara-x-1.25.0/src/modules/field_docs.rs": "6c1b55eec284e7ef934e6daafa965d3a664265136bba92de92a37f3f151be639",
     "vendor/yara-x-1.25.0/src/modules/elf/mod.rs": "58ec563f932c9eeb8283944e5aecc1843bf1fb3dd0b5aad2581d09784852a9a3",
     "vendor/yara-x-1.25.0/src/modules/elf/tests/mod.rs": "75534bdf69c550e70b553a8f166e6761fc95d0e81d8d996610c4f4de7ff6a806",

@@ -51,7 +51,7 @@ object = "0.41.1"
 ring = "0.17.14"
 
 # MCP SDK
-rmcp = { version = "=3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2.3"
 tokio-util = "0.7.20"
 
@@ -323,4 +323,4 @@ debug = 2
 yara-x = { path = "vendor/yara-x-1.25.0" }
 libz-sys = { path = "vendor/libz-sys-1.1.33" }
 # Vendor the published crate without its Git-hook installer. Chrono stays disabled.
-rmcp = { path = "vendor/rmcp-3.12.1" }
+rmcp = { path = "vendor/rmcp-3.17.0" }
