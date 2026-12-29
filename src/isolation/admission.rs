@@ -253,7 +253,7 @@ fn open_root(configured: &Path) -> Result<AuthorizedRoot, IsolationError> {
         reason,
     };
     let expanded =
-        crate::mcp_server::paths::expand_tilde(&configured.to_string_lossy()).map_err(&unusable)?;
+        crate::mcp_server::paths::expand_tilde(&configured.to_string_lossy()).map_err(unusable)?;
     let canonical = std::fs::canonicalize(&expanded).map_err(|e| unusable(e.to_string()))?;
     let dir = open_directory(&canonical).map_err(|e| unusable(e.to_string()))?;
     let mut spellings = vec![canonical];
