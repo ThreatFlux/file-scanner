@@ -3680,7 +3680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34d6267b8456f3b735f8b11b9ac358f269f18fddcc948ec588f0fa64cfc230fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -4092,7 +4092,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4195,9 +4195,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-binary-analysis"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75b84f874ffd7e5ffb4a155af53e02c9f9146c34764155e75dfb84b04717a0c2"
+checksum = "94d1d88b5049faa81d426c59336bd0a35ce4d27fafffeb4c0fe46162bb8a9368"
 dependencies = [
  "goblin",
  "md-5",
@@ -4296,9 +4296,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-threat-detection"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "894e15ce1bdc51cca6a288a89a30f642f9171b5d5d4c625b1ae3a1490c17b8e2"
+checksum = "fa843b7b339a8a34a072d051c42a5110c22860caad847d6e4c7f6b4de0606fa0"
 dependencies = [
  "aho-corasick",
  "anyhow",
