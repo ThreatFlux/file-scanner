@@ -15,7 +15,7 @@ const-oid = { version = "0.10.3", features = ["db"] }
 der-parser = { version = "10.0.0", features = ["bigint"] }
 digest = { version = "0.11.3" }
 dsa = { version = "0.7.0" }
-ecdsa = { version = "0.17.0" }
+ecdsa = { version = "0.17.1" }
 md2 = { version = "0.11.0", features = ["oid"] }
 md-5 = { version = "0.11.0", features = ["oid"] }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
@@ -23,6 +23,6 @@ p384 = { version = "0.14.0", features = ["ecdsa"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 sha1 = { version = "0.11.0", features = ["oid"] }
 sha2 = { version = "0.11.3", features = ["oid"] }
-thiserror = { version = "2.0.21" }
+thiserror = { version = "2.0.27" }
 x509-parser = { version = "0.18.1" }
 log = { version = "0.4.35", optional = true }

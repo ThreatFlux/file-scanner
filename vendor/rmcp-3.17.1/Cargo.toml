@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "rmcp"
-version = "3.17.0"
+version = "3.17.1"
 build = false
 exclude = ["tests/test_package_license.rs"]
 autolib = false
@@ -325,7 +325,7 @@ optional = true
 default-features = false
 
 [dependencies.rmcp-macros]
-version = "=3.17.0"
+version = "=3.17.1"
 optional = true
 
 [dependencies.schemars]

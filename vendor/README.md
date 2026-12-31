@@ -1,6 +1,6 @@
 # Active vendored dependencies
 
-- **RMCP 3.17.0** comes from the [crates.io archive](https://static.crates.io/crates/rmcp/rmcp-3.17.0.crate) at [upstream commit `e447c07`](https://github.com/modelcontextprotocol/rust-sdk/tree/e447c074e8391165a9dc4e4c6ce27768cb9f3696/crates/rmcp). Its archive SHA-256 is `7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf`. Chrono is optional upstream and the scanner disables it with the default features. The [local patch](rmcp-3.17.0.patch) disables the Git-hook installer, removes entries for omitted upstream integration tests, and preserves the scanner’s diagnostic when an initialized notification precedes initialization.
+- **RMCP 3.17.1** comes from the [crates.io archive](https://static.crates.io/crates/rmcp/rmcp-3.17.1.crate) at [upstream commit `07b4ea9`](https://github.com/modelcontextprotocol/rust-sdk/tree/07b4ea9142046aa33d202ec3bc5a86ab64b606ce/crates/rmcp). Its archive SHA-256 is `1926ae6175835d2965f93664808b54539fee7e5a9a788369c3d23e7424627739`. Chrono is optional upstream and the scanner disables it with the default features. The [local patch](rmcp-3.17.1.patch) disables the Git-hook installer, removes entries for omitted upstream integration tests, and preserves the scanner’s diagnostic when an initialized notification precedes initialization.
 - **YARA-X 1.25.0** comes from the [crates.io archive](https://static.crates.io/crates/yara-x/yara-x-1.25.0.crate) at [upstream commit `ae2d365`](https://github.com/VirusTotal/yara-x/tree/ae2d36586f36726d268d634437ec23c701d941f2/lib). Its archive SHA-256 is `d30e5eb248d64f2aa48286bfdcfeca2510d090c57ee9a874c80165cbce9289a6`. The [local patch](yara-x-1.25.0.patch) retains the shipped protobuf bindings, Wasmtime 50.0.5 and the default RSA modulus bounds. It preserves the upstream DSA precision validation and Postcard migration. The CodeQL policy binds nine verified findings to the native analysis, preserves the raw report and keeps the YARA-X 1.24 tuples as historical evidence.
 
 # Historical rmcp 3.11.0 Chrono patch
@@ -15,7 +15,7 @@ the two annotation builders that take a Chrono timestamp.
   SHA-256 `391f153431ab68664d946513ea0cb3edbca78eaf99c5a983036cacab6220d85b`,
   verified against [crates.io](https://index.crates.io/rm/cp/rmcp).
 - [Released source](https://github.com/modelcontextprotocol/rust-sdk/tree/165f8fd514afb8f6d1be3e86260ee9abfce58541/crates/rmcp)
-  and [Apache-2.0 license](rmcp-3.17.0/LICENSE). The binary archives and
+  and [Apache-2.0 license](rmcp-3.17.1/LICENSE). The binary archives and
   container include the license as `LICENSE.rmcp`.
 - [Upstream change](https://github.com/modelcontextprotocol/rust-sdk/pull/1474)
   at `9043cdfa8694d83bf506c2f3eb0313ec173edd7e`. The library changes come

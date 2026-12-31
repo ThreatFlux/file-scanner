@@ -106,6 +106,13 @@ fn contentless_call_tool_result(result: ServerResult) -> Option<CallToolResult> 
     })
 }
 
+/// Whether `result` is a spec `EmptyResult`. One may carry `_meta` or
+/// `resultType`, and then decodes as the same variants a contentless
+/// `tools/call` reply does.
+fn is_empty_result(result: ServerResult) -> bool {
+    contentless_call_tool_result(result).is_some()
+}
+
 /// It represents the error that may occur when serving the client.
 ///
 /// if you want to handle the error, you can use `serve_client_with_ct` or `serve_client` with `Result<RunningService<RoleClient, S>, ClientError>`
@@ -799,6 +806,10 @@ impl Subscription {
                 self.finish(SubscriptionEnd::Lagged { capacity });
                 return Ok(None);
             }
+            Err(ServiceError::Cancelled { .. }) => {
+                self.finish(SubscriptionEnd::Cancelled);
+                return Ok(None);
+            }
             Err(error) => {
                 self.finish(SubscriptionEnd::Abrupt);
                 return Err(error);
@@ -1451,9 +1462,10 @@ macro_rules! method {
                     extensions: Default::default(),
                 }))
                 .await?;
-            match result {
-                ServerResult::EmptyResult(_) => Ok(()),
-                _ => Err(ServiceError::UnexpectedResponse),
+            if is_empty_result(result) {
+                Ok(())
+            } else {
+                Err(ServiceError::UnexpectedResponse)
             }
         }
     };
@@ -1738,9 +1750,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
@@ -1752,9 +1765,10 @@ impl Peer<RoleClient> {
                 params,
             )))
             .await?;
-        match result {
-            ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_) => Ok(()),
-            _ => Err(ServiceError::UnexpectedResponse),
+        if is_empty_result(result) {
+            Ok(())
+        } else {
+            Err(ServiceError::UnexpectedResponse)
         }
     }
 
@@ -3033,6 +3047,153 @@ mod tests {
             Err(ServiceError::Cancelled { .. })
         ));
         client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_cancelled_subscription_with_full_buffer_ends_cleanly() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use std::num::NonZeroUsize;
+
+                use crate::model::{
+                    GetMeta, PingRequest, ServerInfo, SubscriptionsAcknowledgedNotification,
+                    SubscriptionsAcknowledgedNotificationParams, ToolListChangedNotification,
+                };
+
+                let (server_transport, client_transport) = tokio::io::duplex(4096);
+                let mut server =
+                    crate::transport::IntoTransport::<RoleServer, _, _>::into_transport(
+                        server_transport,
+                    );
+                let version = ProtocolVersion::V_2026_07_28;
+                let info = ServerInfo {
+                    protocol_version: version.clone(),
+                    ..Default::default()
+                };
+                let (client, ()) = tokio::join!(
+                    serve_client_with_lifecycle(
+                        (),
+                        client_transport,
+                        ClientLifecycleMode::Discover {
+                            preferred_versions: vec![version.clone()]
+                        }
+                    ),
+                    async {
+                        let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await
+                        else {
+                            panic!("expected discover request");
+                        };
+                        server
+                            .send(ServerJsonRpcMessage::response(
+                                ServerResult::DiscoverResult(DiscoverResult::new(
+                                    vec![version],
+                                    info.capabilities,
+                                )),
+                                request.id,
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                );
+                let client = client.unwrap();
+                let filter = SubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    ..Default::default()
+                };
+
+                let (subscription, ()) = tokio::join!(
+                    client.listen_with_capacity(filter.clone(), NonZeroUsize::new(1).unwrap()),
+                    async {
+                        let Some(ClientJsonRpcMessage::Request(request)) = server.receive().await
+                        else {
+                            panic!("expected listen request");
+                        };
+                        let mut ack: ServerNotification =
+                            SubscriptionsAcknowledgedNotification::new(
+                                SubscriptionsAcknowledgedNotificationParams::new(filter),
+                            )
+                            .into();
+                        ack.get_meta_mut().set_subscription_id(request.id);
+                        server
+                            .send(ServerJsonRpcMessage::notification(ack))
+                            .await
+                            .unwrap();
+                    }
+                );
+                let mut subscription = subscription.unwrap();
+                let id = subscription.id().clone();
+
+                // Fill the 1-slot buffer, then cancel from the server before the client polls next().
+                let mut tool_changed: ServerNotification =
+                    ToolListChangedNotification::default().into();
+                tool_changed.get_meta_mut().set_subscription_id(id.clone());
+                server
+                    .send(ServerJsonRpcMessage::notification(tool_changed))
+                    .await
+                    .unwrap();
+                server
+                    .send(ServerJsonRpcMessage::notification(
+                        CancelledNotification::new(CancelledNotificationParam::new(
+                            Some(id.clone()),
+                            Some("server closed subscription".to_owned()),
+                        ))
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+
+                // Ping barrier ensures both notifications have been processed by serve_inner.
+                server
+                    .send(ServerJsonRpcMessage::request(
+                        PingRequest {
+                            method: Default::default(),
+                            extensions: Default::default(),
+                        }
+                        .into(),
+                        RequestId::String("barrier".into()),
+                    ))
+                    .await
+                    .unwrap();
+                match server.receive().await {
+                    Some(ClientJsonRpcMessage::Response(_) | ClientJsonRpcMessage::Error(_)) => {}
+                    other => panic!(
+                        "expected ping response without spurious cancellation, got {other:?}"
+                    ),
+                }
+                // Queued behind any cancellation, so the server must read this request next.
+                let _ping = client
+                    .send_cancellable_request(
+                        PingRequest {
+                            method: Default::default(),
+                            extensions: Default::default(),
+                        }
+                        .into(),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    server.receive().await,
+                    Some(ClientJsonRpcMessage::Request(_))
+                ));
+
+                // Draining the buffered notification succeeds, then next() ends cleanly as Cancelled.
+                let first = subscription.next().await.unwrap();
+                assert!(matches!(
+                    first,
+                    Some(ServerNotification::ToolListChangedNotification(_))
+                ));
+                let second = subscription.next().await.unwrap();
+                assert!(second.is_none());
+                assert!(matches!(
+                    subscription.end(),
+                    Some(SubscriptionEnd::Cancelled)
+                ));
+                assert!(client.peer().subscription_sender(&id).is_none());
+
+                client.cancel().await.unwrap();
+            })
+            .await;
     }
 
     #[tokio::test]
