@@ -298,7 +298,8 @@ async fn demo() {
     let bytes = axum::body::to_bytes(Body::new(response.into_body()), 4096).await.unwrap();
     let text = String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim().to_owned();
     println!("Setup: a session restored from the mock store, then its worker terminated;");
-    println!("       the dead worker's handle disappears right after the request's last restore");
+    println!("       the dead worker's handle disappears right after the request's last restore,");
+    println!("       so no restore is in progress when it answers");
     println!();
     println!("Request");
     println!("    status:                   {status}");
