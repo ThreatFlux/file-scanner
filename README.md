@@ -3,3 +3,5 @@ Images for ThreatFlux/file-scanner#368: client-visible DELETE behavior when the 
 `stale-worker-*.png` show the response when a terminated worker stays registered through the retry window, produced by `stale-worker-demo.rs` against main (vendored rmcp 3.17.0; the main build drops the `is_session_gone` override, which 3.17.0 lacks), the PR's previous head c580b63 and its head 2dca997.
 
 `delete-wait-*.png` and `first-restore-*.png` compare heads 2dca997 and 00f487c, produced by `delete-wait-demo.rs` and `first-restore-demo.rs`.
+
+`final-check-*.png` compare heads 00f487c and 9bfd75e, produced by `final-check-demo.rs`.
