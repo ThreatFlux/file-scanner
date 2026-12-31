@@ -1,17 +1,17 @@
-//! A DELETE must not be undone by a restore that loaded the session from the
-//! external store while the DELETE was still running.
+//! DELETE and store-backed session restore must agree on whether a session
+//! still exists, including when they overlap or when the store fails.
 use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 
-use axum::body::Body;
+use axum::{body::Body, http};
 use rmcp::{
     model::{InitializeRequestParams, ServerCapabilities, ServerConfig},
     transport::streamable_http_server::{
@@ -26,6 +26,7 @@ use rmcp::{
 use tokio::sync::Notify;
 
 const SESSION: &str = "stored-only-session";
+const WAIT: Duration = Duration::from_secs(10);
 
 struct Handler;
 
@@ -37,18 +38,39 @@ impl ServerHandler for Handler {
 
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SessionStoreError>> + Send + 'a>>;
 
-/// Holds the first load (the DELETE's existence check) until `release_delete`,
-/// and holds every later load after it has read the state until `release_reader`.
+/// An in-memory store whose loads and deletes a test can hold or fail.
 #[derive(Default)]
-struct GatedStore {
+struct TestStore {
     sessions: Mutex<HashMap<String, SessionState>>,
     loads: AtomicUsize,
-    delete_loading: Notify,
-    release_delete: Notify,
-    release_reader: Notify,
+    /// Hold the first load before it reads, until `release_first_load`.
+    hold_first_load: AtomicBool,
+    first_load_started: Notify,
+    release_first_load: Notify,
+    /// Hold every later load after it has read, until `release_later_loads`.
+    hold_later_loads: AtomicBool,
+    later_load_read: Notify,
+    release_later_loads: Notify,
+    /// Number of deletes left that fail without removing anything.
+    failing_deletes: AtomicUsize,
 }
 
-impl SessionStore for GatedStore {
+impl TestStore {
+    fn with_session() -> Arc<Self> {
+        let store = Arc::new(Self::default());
+        store.sessions.lock().unwrap().insert(
+            SESSION.to_owned(),
+            SessionState::new(InitializeRequestParams::default()),
+        );
+        store
+    }
+
+    fn has_session(&self) -> bool {
+        self.sessions.lock().unwrap().contains_key(SESSION)
+    }
+}
+
+impl SessionStore for TestStore {
     fn load<'a, 'b, 'c>(&'a self, session_id: &'b str) -> StoreFuture<'c, Option<SessionState>>
     where
         'a: 'c,
@@ -56,13 +78,16 @@ impl SessionStore for GatedStore {
         Self: 'c,
     {
         Box::pin(async move {
-            if self.loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                self.delete_loading.notify_one();
-                self.release_delete.notified().await;
-                return Ok(self.sessions.lock().unwrap().get(session_id).cloned());
+            let first = self.loads.fetch_add(1, Ordering::SeqCst) == 0;
+            if first && self.hold_first_load.load(Ordering::SeqCst) {
+                self.first_load_started.notify_one();
+                self.release_first_load.notified().await;
             }
             let state = self.sessions.lock().unwrap().get(session_id).cloned();
-            self.release_reader.notified().await;
+            if !first && self.hold_later_loads.load(Ordering::SeqCst) {
+                self.later_load_read.notify_one();
+                self.release_later_loads.notified().await;
+            }
             Ok(state)
         })
     }
@@ -94,79 +119,146 @@ impl SessionStore for GatedStore {
         Self: 'c,
     {
         Box::pin(async move {
+            let fail = self
+                .failing_deletes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if fail {
+                return Err("store unavailable".into());
+            }
             self.sessions.lock().unwrap().remove(session_id);
             Ok(())
         })
     }
 }
 
-fn request(method: &str, body: Body) -> axum::http::Request<Body> {
-    axum::http::Request::builder()
-        .method(method)
-        .uri("http://localhost/mcp")
-        .header(axum::http::header::HOST, "localhost")
-        .header(
-            axum::http::header::ACCEPT,
-            "application/json, text/event-stream",
-        )
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .header("Mcp-Session-Id", SESSION)
-        .body(body)
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_restore_that_overlaps_a_delete_does_not_bring_the_session_back() {
-    let store = Arc::new(GatedStore::default());
-    store.sessions.lock().unwrap().insert(
-        SESSION.to_owned(),
-        SessionState::new(InitializeRequestParams::default()),
-    );
+fn service(
+    store: &Arc<TestStore>,
+) -> (
+    StreamableHttpService<Handler, LocalSessionManager>,
+    Arc<LocalSessionManager>,
+) {
     let manager = Arc::new(LocalSessionManager::default());
     let mut config = StreamableHttpServerConfig::default();
     config.session_store = Some(store.clone());
     let service = StreamableHttpService::new(|| Ok(Handler), manager.clone(), config);
+    (service, manager)
+}
+
+fn request(method: &str, protocol_version: Option<&str>, body: Body) -> http::Request<Body> {
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri("http://localhost/mcp")
+        .header(http::header::HOST, "localhost")
+        .header(http::header::ACCEPT, "application/json, text/event-stream")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header("Mcp-Session-Id", SESSION);
+    if let Some(version) = protocol_version {
+        builder = builder.header("MCP-Protocol-Version", version);
+    }
+    builder.body(body).unwrap()
+}
+
+fn delete() -> http::Request<Body> {
+    request("DELETE", None, Body::empty())
+}
+
+fn list_tools() -> http::Request<Body> {
+    let body = Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+    request("POST", None, body)
+}
+
+async fn has_session(manager: &LocalSessionManager) -> bool {
+    let id: SessionId = SESSION.into();
+    manager.has_session(&id).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_restore_that_overlaps_a_delete_does_not_bring_the_session_back() {
+    let store = TestStore::with_session();
+    store.hold_first_load.store(true, Ordering::SeqCst);
+    store.hold_later_loads.store(true, Ordering::SeqCst);
+    let (service, manager) = service(&store);
 
     // The DELETE passes its restore check and stops in its store lookup.
-    let delete = tokio::spawn({
+    let deleting = tokio::spawn({
         let service = service.clone();
-        async move {
-            service
-                .handle(request("DELETE", Body::empty()))
-                .await
-                .status()
-        }
+        async move { service.handle(delete()).await.status() }
     });
-    store.delete_loading.notified().await;
+    store.first_load_started.notified().await;
 
     // A request for the same session starts while the DELETE is stopped. Without
     // a reservation it loads the stored state and stops before restoring it.
     let reader = tokio::spawn({
         let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    store.release_first_load.notify_one();
+    let delete_status = tokio::time::timeout(WAIT, deleting).await.unwrap().unwrap();
+    assert_eq!(delete_status, http::StatusCode::ACCEPTED);
+
+    store.release_later_loads.notify_one();
+    tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+
+    assert!(
+        !has_session(&manager).await,
+        "the deleted session was restored"
+    );
+    assert!(!store.has_session());
+}
+
+#[tokio::test]
+async fn a_failed_store_delete_is_reported_and_a_retry_removes_the_session() {
+    let store = TestStore::with_session();
+    store.failing_deletes.store(1, Ordering::SeqCst);
+    let (service, manager) = service(&store);
+
+    let first = service.handle(delete()).await.status();
+    assert_eq!(first, http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(store.has_session(), "the failed delete removed the session");
+
+    let retry = service.handle(delete()).await.status();
+    assert_eq!(retry, http::StatusCode::ACCEPTED);
+    assert!(!store.has_session());
+
+    let read = service.handle(list_tools()).await.status();
+    assert_eq!(read, http::StatusCode::NOT_FOUND);
+    assert!(!has_session(&manager).await);
+}
+
+#[tokio::test]
+async fn a_rejected_delete_does_not_fail_a_restore_that_overlaps_it() {
+    let store = TestStore::with_session();
+    store.hold_first_load.store(true, Ordering::SeqCst);
+    let (service, manager) = service(&store);
+
+    // A DELETE with an unsupported protocol version arrives first. It must be
+    // rejected before it holds the session against restores.
+    let rejected = tokio::spawn({
+        let service = service.clone();
         async move {
-            let body = Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
-            service.handle(request("POST", body)).await.status()
+            service
+                .handle(request("DELETE", Some("1999-01-01"), Body::empty()))
+                .await
+                .status()
         }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    store.release_delete.notify_one();
-    let delete_status = tokio::time::timeout(Duration::from_secs(10), delete)
-        .await
-        .expect("DELETE finished")
-        .unwrap();
-    assert_eq!(delete_status, axum::http::StatusCode::ACCEPTED);
+    // A valid request for the same session starts restoring it from the store.
+    let reader = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.release_first_load.notify_one();
 
-    store.release_reader.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), reader)
-        .await
-        .expect("reader finished")
-        .unwrap();
-
-    let id: SessionId = SESSION.into();
-    assert!(
-        !manager.has_session(&id).await.unwrap(),
-        "the deleted session was restored"
-    );
-    assert!(store.sessions.lock().unwrap().is_empty());
+    let rejected = tokio::time::timeout(WAIT, rejected).await.unwrap().unwrap();
+    assert_eq!(rejected, http::StatusCode::BAD_REQUEST);
+    let read = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    assert!(read.is_success(), "the restore failed with {read}");
+    assert!(has_session(&manager).await);
+    assert!(store.has_session());
 }

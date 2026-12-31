@@ -78,6 +78,9 @@ repository's exact graph must add its own top-level patches.
   tests.
 - Update the archive hash and commit above, the patch file, and the versions pinned in `scripts/check-*.py`,
   `.github/codeql-reviewed-findings.json` and the `Dockerfile` license copies.
+- Update the other paths that name the vendored directory: both `LICENSE.rmcp` packaging steps in
+  `.github/workflows/release.yml` (the Unix `cp` and the Windows `Copy-Item`), and the `vendor/rmcp-<version>/**` and
+  `vendor/rmcp-<version>.patch` entries in `.gitattributes`. Keep the old patch file's `.gitattributes` entry.
 
 ## Earlier patches
 

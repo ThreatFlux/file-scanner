@@ -2767,10 +2767,17 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
+        // Validate MCP-Protocol-Version header (per 2025-06-18 spec) before
+        // reserving the session, so a rejected DELETE never holds it and
+        // cannot report a failure to requests that wait on the reservation.
+        // `is_legacy_request` above already rejects unsupported versions;
+        // this keeps the order explicit next to the reservation.
+        validate_protocol_version_header(request.headers(), false)?;
         // Reserve the session against restores for the whole deletion. This
         // waits for a restore already in flight, and a restore that starts
         // later waits here and then reports the session missing, so it cannot
         // reinstall state loaded from `session_store` before the delete below.
+        // An error below leaves the reservation's result at `Failed`.
         let mut reservation = self.reserve_session_for_delete(&session_id).await;
         // check if session exists
         let has_session = self
@@ -2797,19 +2804,20 @@ where
                 return Ok(session_not_found_response());
             }
         }
-        // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
-        validate_protocol_version_header(request.headers(), false)?;
         // close session
         self.session_manager
             .close_session(&session_id)
             .await
             .map_err(internal_error_response("close session"))?;
         // Remove from external store: a DELETE means the client intentionally
-        // ends the session, so the store entry is no longer needed.
+        // ends the session, so the store entry is no longer needed. A failure
+        // is returned rather than reported as success: the entry is still
+        // there, and a later request could restore the session from it.
         if let Some(store) = &self.config.session_store {
-            let _ = store.delete(session_id.as_ref()).await.inspect_err(|e| {
-                tracing::warn!("Failed to delete session {} from store: {e}", session_id);
-            });
+            store
+                .delete(session_id.as_ref())
+                .await
+                .map_err(internal_error_response("delete session from store"))?;
         }
         if let Some(reservation) = reservation.as_mut() {
             reservation.result = RestoreStatus::Missing;
