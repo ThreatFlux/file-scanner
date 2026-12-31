@@ -251,6 +251,18 @@ enum RestoreStatus {
     Available,
     Missing,
     Failed,
+    /// A DELETE that held the session failed before removing it.
+    DeleteFailed,
+}
+
+impl RestoreStatus {
+    /// The error reported to a request that waited on a failed operation.
+    fn wait_error(self) -> std::io::Error {
+        std::io::Error::other(match self {
+            Self::DeleteFailed => "concurrent session delete failed",
+            _ => "concurrent session restore failed",
+        })
+    }
 }
 
 type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
@@ -1992,9 +2004,10 @@ where
             return match result {
                 Some(RestoreStatus::Available) => Ok(true),
                 Some(RestoreStatus::Missing) => Ok(false),
-                Some(RestoreStatus::Failed) | None => {
-                    Err(std::io::Error::other("concurrent session restore failed"))
+                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
+                    Err(status.wait_error())
                 }
+                None => Err(RestoreStatus::Failed.wait_error()),
             };
         }
 
@@ -2137,7 +2150,7 @@ where
                         return Some(PendingRestoreGuard {
                             pending_restores,
                             session_id,
-                            result: RestoreStatus::Failed,
+                            result: RestoreStatus::DeleteFailed,
                         });
                     }
                 }
@@ -2183,10 +2196,9 @@ where
         match self.wait_for_pending_restore(session_id).await {
             None | Some(RestoreStatus::Available) => Ok(()),
             Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
-            Some(RestoreStatus::Failed) => Err(internal_error_response("restore session")(
-                std::io::Error::other("concurrent session restore failed"),
-            )
-            .into()),
+            Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
+                Err(internal_error_response("wait for session")(status.wait_error()).into())
+            }
         }
     }
 
@@ -2207,7 +2219,9 @@ where
     }
 
     /// The session can close between the presence check and the operation.
-    /// If the check already triggered a restore, don't try another one.
+    /// With a session store, the request may restore the session up to
+    /// [`MAX_SESSION_RESTORES`] times, and a restore made by the presence
+    /// check, when `was_present_at_check` is false, counts as the first.
     ///
     /// A restore can find the terminated worker's handle still in the session
     /// manager, because the worker removes it when its own task ends. The
@@ -2229,9 +2243,14 @@ where
         I: Clone,
         F: Future<Output = Result<T, M::Error>>,
     {
-        let saved = (was_present_at_check && self.config.session_store.is_some())
+        let saved = self
+            .config
+            .session_store
+            .is_some()
             .then(|| (input.clone(), parts.clone()));
-        let mut restores = 0;
+        // Callers restore a session that the check did not find before they
+        // get here, so a false check means one restore has been made.
+        let mut restores = usize::from(!was_present_at_check);
         loop {
             match run(input, parts).await {
                 Ok(value) => return Ok(value),
@@ -2833,7 +2852,7 @@ where
         // waits for a restore already in flight, and a restore that starts
         // later waits here and then reports the session missing, so it cannot
         // reinstall state loaded from `session_store` before the delete below.
-        // An error below leaves the reservation's result at `Failed`.
+        // An error below leaves the reservation's result at `DeleteFailed`.
         let mut reservation = self.reserve_session_for_delete(&session_id).await;
         // check if session exists
         let has_session = self

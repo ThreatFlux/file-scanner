@@ -113,8 +113,11 @@ pub trait SessionManager: Send + Sync + 'static {
     /// After a successful [`has_session`](Self::has_session) check, the session
     /// can still disappear during [`create_stream`](Self::create_stream),
     /// [`create_standalone_stream`](Self::create_standalone_stream), or
-    /// [`accept_message`](Self::accept_message). The service may restore the
-    /// session and retry once, so only return `true` if no message was accepted.
+    /// [`accept_message`](Self::accept_message). With a session store, the
+    /// service may then restore the session and retry the operation. One
+    /// request makes at most two restores, counting a restore made by its
+    /// presence check, so an operation can be retried up to twice. Only return
+    /// `true` if no message was accepted, because the retry sends it again.
     fn is_session_gone(&self, _error: &Self::Error) -> bool {
         false
     }

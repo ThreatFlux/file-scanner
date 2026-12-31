@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -87,6 +90,9 @@ struct DelayedCleanup {
     inner: LocalSessionManager,
     gate: watch::Sender<bool>,
     cleanup_started: Notify,
+    /// Terminate the session's worker just before the next stream is created,
+    /// as if it ended between the restore and the operation.
+    terminate_before_stream: AtomicBool,
 }
 
 impl DelayedCleanup {
@@ -95,7 +101,18 @@ impl DelayedCleanup {
             inner: LocalSessionManager::default(),
             gate: watch::Sender::new(false),
             cleanup_started: Notify::new(),
+            terminate_before_stream: AtomicBool::new(false),
         }
+    }
+
+    /// Terminate the session's worker and wait until its task has started the
+    /// (held) removal of its handle, so the handle stays listed but is dead.
+    async fn terminate_worker(&self, id: &SessionId) {
+        let handle = self.inner.sessions.read().await.get(id).cloned().unwrap();
+        handle.close().await.unwrap();
+        tokio::time::timeout(WAIT, self.cleanup_started.notified())
+            .await
+            .expect("the terminated worker did not start its cleanup");
     }
 }
 
@@ -135,6 +152,9 @@ impl SessionManager for DelayedCleanup {
         id: &SessionId,
         message: ClientJsonRpcMessage,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        if self.terminate_before_stream.swap(false, Ordering::SeqCst) {
+            self.terminate_worker(id).await;
+        }
         self.inner.create_stream(id, message).await
     }
 
@@ -183,9 +203,8 @@ fn list_tools() -> http::Request<Body> {
         .unwrap()
 }
 
-/// Restore the stored session, then terminate its worker while the removal of
-/// its handle is held, so the handle stays listed but no longer works.
-async fn session_with_stale_worker() -> (
+/// A service whose store holds the session and has no worker for it yet.
+fn stored_session() -> (
     StreamableHttpService<Handler, DelayedCleanup>,
     Arc<DelayedCleanup>,
 ) {
@@ -198,23 +217,21 @@ async fn session_with_stale_worker() -> (
     let mut config = StreamableHttpServerConfig::default();
     config.session_store = Some(store);
     let service = StreamableHttpService::new(|| Ok(Handler), manager.clone(), config);
+    (service, manager)
+}
 
+/// Restore the stored session, then terminate its worker while the removal of
+/// its handle is held, so the handle stays listed but no longer works.
+async fn session_with_stale_worker() -> (
+    StreamableHttpService<Handler, DelayedCleanup>,
+    Arc<DelayedCleanup>,
+) {
+    let (service, manager) = stored_session();
     let first = service.handle(list_tools()).await.status();
     assert!(first.is_success(), "the first restore failed with {first}");
 
     let id: SessionId = SESSION.into();
-    let handle = manager
-        .inner
-        .sessions
-        .read()
-        .await
-        .get(&id)
-        .cloned()
-        .unwrap();
-    handle.close().await.unwrap();
-    tokio::time::timeout(WAIT, manager.cleanup_started.notified())
-        .await
-        .expect("the terminated worker did not start its cleanup");
+    manager.terminate_worker(&id).await;
     assert!(manager.has_session(&id).await.unwrap());
     (service, manager)
 }
@@ -242,6 +259,45 @@ async fn a_request_waits_for_a_terminated_worker_to_be_removed_and_restores_the_
 #[tokio::test]
 async fn a_request_gets_a_retryable_error_while_a_terminated_worker_is_not_removed() {
     let (service, _manager) = session_with_stale_worker().await;
+
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn a_worker_that_ends_right_after_the_first_restore_is_restored_again() {
+    let (service, manager) = stored_session();
+    manager
+        .terminate_before_stream
+        .store(true, Ordering::SeqCst);
+
+    // The request finds no worker, restores one, and that worker ends before
+    // the request reaches it. Its handle is removed shortly afterwards.
+    let gate = manager.gate.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        gate.send_replace(true);
+    });
+
+    let status = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap()
+        .status();
+    assert!(status.is_success(), "the request failed with {status}");
+    let id: SessionId = SESSION.into();
+    assert!(manager.has_session(&id).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_worker_that_ends_right_after_the_first_restore_and_stays_listed_gets_a_retryable_error()
+{
+    let (service, manager) = stored_session();
+    manager
+        .terminate_before_stream
+        .store(true, Ordering::SeqCst);
 
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await

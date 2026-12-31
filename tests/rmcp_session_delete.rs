@@ -265,3 +265,45 @@ async fn a_rejected_delete_does_not_fail_a_restore_that_overlaps_it() {
     assert!(has_session(&manager).await);
     assert!(store.has_session());
 }
+
+#[tokio::test]
+async fn a_request_waiting_on_a_failed_delete_is_told_the_delete_failed() {
+    let store = TestStore::with_session();
+    store.hold_first_load.store(true, Ordering::SeqCst);
+    store.failing_deletes.store(1, Ordering::SeqCst);
+    let (service, manager) = service(&store);
+
+    // The DELETE holds the session and stops in its store lookup.
+    let deleting = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(delete()).await.status() }
+    });
+    store.first_load_started.notified().await;
+
+    // A request for the same session waits on the DELETE.
+    let reader = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let response = service.handle(list_tools()).await;
+            let status = response.status();
+            let body = axum::body::to_bytes(Body::new(response.into_body()), 4096)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    store.release_first_load.notify_one();
+    let delete_status = tokio::time::timeout(WAIT, deleting).await.unwrap().unwrap();
+    assert_eq!(delete_status, http::StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (status, body) = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        body.contains("concurrent session delete failed"),
+        "unexpected body: {body}"
+    );
+    assert!(store.has_session(), "the failed delete removed the session");
+    assert!(!has_session(&manager).await);
+}
