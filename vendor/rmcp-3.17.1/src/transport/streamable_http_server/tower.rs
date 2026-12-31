@@ -221,13 +221,15 @@ fn session_not_found_response() -> BoxResponse {
 }
 
 /// No live worker could be confirmed for the session yet, and the service
-/// cannot say the session is gone. This covers two cases: the store still
+/// cannot say the session is gone. This covers three cases: the store still
 /// holds the saved state but the worker could not be confirmed, for example
-/// while a terminated worker awaits cleanup; or the store has no saved copy
-/// and the session manager's lookup for a replacement worker failed or timed
-/// out. So the 503 does not prove that saved state exists. No restore is
-/// necessarily in progress; the client should retry the request after
-/// `Retry-After`.
+/// while a terminated worker awaits cleanup; the store has no saved copy and
+/// the session manager's lookup for a replacement worker failed or timed
+/// out; or, for a request that used up its restores, the store has no saved
+/// copy but a worker stayed listed through the wait for a terminated
+/// handle's removal. So the 503 does not prove that saved state exists. No
+/// restore is necessarily in progress; the client should retry the request
+/// after `Retry-After`.
 fn session_unavailable_response() -> BoxResponse {
     Response::builder()
         .status(http::StatusCode::SERVICE_UNAVAILABLE)
@@ -318,6 +320,19 @@ enum Listed {
     No,
     /// The lookup failed or did not return in time.
     Unknown,
+}
+
+/// What the last check of a request that used up its restores found.
+enum FinalCheck {
+    /// The store still holds the saved state.
+    Stored,
+    /// The store has no saved copy, but a worker stayed listed through the
+    /// wait for a terminated handle's removal, or the lookup for it failed,
+    /// so the session may still be live.
+    MaybeLive,
+    /// A DELETE removed the session, or the store has no saved copy and the
+    /// session manager no longer lists a worker.
+    Gone,
 }
 
 type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
@@ -2225,23 +2240,29 @@ where
         }
     }
 
-    /// Whether the session store still holds `session_id`, checked under the
-    /// same `pending_restores` coordination as a restore, so the check waits
-    /// for a restore or DELETE in flight. Unlike a restore, it never asks the
-    /// session manager for a worker. It always reads the store itself, also
-    /// after joining a restore that succeeded, because that restore may have
-    /// read the state before it expired. It publishes `Checked` even when
-    /// the state is gone, so a waiter with a live worker still tries it.
-    async fn session_still_stored(&self, session_id: &SessionId) -> Result<bool, std::io::Error> {
+    /// The last check of a request that used up its restores, made under the
+    /// same `pending_restores` coordination as a restore, so it waits for a
+    /// restore or DELETE in flight. It never asks the session manager for a
+    /// worker. It always reads the store itself, also after joining a
+    /// restore that succeeded, because that restore may have read the state
+    /// before it expired. If the store has no saved copy, it tells a live
+    /// worker from a terminated one by waiting, for a bounded time, for the
+    /// session manager to remove the handle, as cleanup does for a
+    /// terminated worker. It publishes `Checked`, so a waiter with a live
+    /// worker still tries it.
+    async fn final_session_check(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<FinalCheck, std::io::Error> {
         let (Some(pending_restores), Some(store)) =
             (&self.pending_restores, &self.config.session_store)
         else {
-            return Ok(false);
+            return Ok(FinalCheck::Gone);
         };
         while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
             return match result {
-                Some(RestoreStatus::Missing) => Ok(false),
+                Some(RestoreStatus::Missing) => Ok(FinalCheck::Gone),
                 Some(
                     RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
                 ) => continue,
@@ -2258,11 +2279,39 @@ where
             session_id,
             result: RestoreStatus::Checked,
         };
-        Ok(store
+        if store
             .load(session_id.as_ref())
             .await
             .map_err(std::io::Error::other)?
-            .is_some())
+            .is_some()
+        {
+            return Ok(FinalCheck::Stored);
+        }
+        Ok(if self.listed_after_cleanup_wait(session_id).await {
+            FinalCheck::MaybeLive
+        } else {
+            FinalCheck::Gone
+        })
+    }
+
+    /// Whether the session manager still lists `session_id` after waiting,
+    /// for a bounded time, for a terminated worker's handle to be removed. A
+    /// live worker stays listed through the wait. So does a terminated
+    /// worker whose cleanup takes longer, which the service cannot tell
+    /// apart. A lookup that fails or does not return counts as listed,
+    /// because it does not show that the session is gone.
+    async fn listed_after_cleanup_wait(&self, session_id: &SessionId) -> bool {
+        tokio::time::timeout(STALE_SESSION_REMOVAL_WAIT, async {
+            loop {
+                match self.session_manager.has_session(session_id).await {
+                    Ok(true) => tokio::time::sleep(STALE_SESSION_REMOVAL_POLL).await,
+                    Ok(false) => return false,
+                    Err(_) => return true,
+                }
+            }
+        })
+        .await
+        .unwrap_or(true)
     }
 
     /// Hold `session_id`'s entry in `pending_restores` for a DELETE.
@@ -2379,11 +2428,14 @@ where
     /// restore then reports the session available and the retry reaches the
     /// same dead worker. Before the second restore, wait for that handle to be
     /// removed so the restore starts a new worker. If the operation still
-    /// finds the worker gone, the service checks whether the store still
-    /// holds the session, under the same coordination as a restore, so it
-    /// waits for a concurrent DELETE, but without starting a worker. If the
-    /// saved state is gone, the client gets a 404; if it is still there, no
-    /// live worker could be confirmed, so the client gets a retryable 503.
+    /// finds the worker gone, the service makes a last check, under the same
+    /// coordination as a restore, so it waits for a concurrent DELETE, but
+    /// without starting a worker. If the store still holds the session, or
+    /// has no saved copy but a worker stays listed through the wait for a
+    /// terminated handle's removal, the client gets a retryable 503, because
+    /// the session may still be usable. The client gets a 404 only when a
+    /// DELETE removed the session, or when neither the store nor the session
+    /// manager still has it.
     async fn with_session_retry<I, T, F>(
         &self,
         session_id: &SessionId,
@@ -2413,17 +2465,18 @@ where
                         return Err(session_not_found_response().into());
                     };
                     if restores == MAX_SESSION_RESTORES {
-                        // Only promise a retry while the saved state exists.
-                        // This check starts no worker, so the request keeps
-                        // to its two restores.
-                        let stored = self
-                            .session_still_stored(session_id)
+                        // Promise a retry only while the saved state exists
+                        // or a worker may still be live. This check starts no
+                        // worker, so the request keeps to its two restores.
+                        let check = self
+                            .final_session_check(session_id)
                             .await
                             .map_err(open_session_error)?;
-                        return Err(if stored {
-                            session_unavailable_response()
-                        } else {
-                            session_not_found_response()
+                        return Err(match check {
+                            FinalCheck::Stored | FinalCheck::MaybeLive => {
+                                session_unavailable_response()
+                            }
+                            FinalCheck::Gone => session_not_found_response(),
                         }
                         .into());
                     }

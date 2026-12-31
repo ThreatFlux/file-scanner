@@ -23,16 +23,18 @@ tests, separates the tool and prompt pagination flags and reads each one before 
 JSON-RPC error codes against the original decimal digits, preserves the scanner's diagnostic when an initialized
 notification precedes initialization, holds a session against store restores while a DELETE removes it and reports a
 failed store delete to the DELETE and to requests waiting on it, and waits for a terminated worker's handle to be
-removed, for at most a second, before restoring its session again, answering 503 with `Retry-After` if it stays and the
-store still holds the session, or 404 if it does not. That last store check reads the store itself, also after joining
-another request's restore, and starts no worker; a request with a live worker that waited on it, or on a restore that
-found no saved state, still uses that worker, and a restore that finds no saved state but a listed worker reports the
-session available, while a failed or timed-out lookup for that worker gives the restoring request, and restores waiting
-on it, a retryable 503, so that 503 does not prove saved state exists. A request with a live worker gives up only when
-what it waited on was a DELETE that removed the session (404) or a restore or DELETE that failed, including one ended
-early (500). The message envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's
-`raw_value` protocol to validate the original JSON number. If an outer untagged wrapper has already buffered the
-message, only integer tokens are accepted.
+removed, for at most a second, before restoring its session again. After its two restores, a request answers 503 with
+`Retry-After` if the store still holds the session, or if the store has no saved copy but a worker stays listed through
+another wait of at most a second for a terminated handle's removal, because that worker may be live. It answers 404 only
+when a DELETE removed the session or neither the store nor the session manager still has it. That last check reads the
+store itself, also after joining another request's restore, and starts no worker; a request with a live worker that
+waited on it, or on a restore that found no saved state, still uses that worker, and a restore that finds no saved state
+but a listed worker reports the session available, while a failed or timed-out lookup for that worker gives the
+restoring request, and restores waiting on it, a retryable 503, so that 503 does not prove saved state exists. A request
+with a live worker gives up only when what it waited on was a DELETE that removed the session (404) or a restore or
+DELETE that failed, including one ended early (500). The message envelope decodes the error before untagged dispatch,
+and `ErrorCode` uses serde_json's `raw_value` protocol to validate the original JSON number. If an outer untagged
+wrapper has already buffered the message, only integer tokens are accepted.
 
 Chrono is optional upstream, and the scanner leaves it out by disabling the default features.
 

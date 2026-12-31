@@ -451,16 +451,43 @@ async fn a_worker_that_ends_right_after_the_first_restore_and_stays_listed_gets_
 
 #[tokio::test]
 async fn a_session_deleted_during_the_last_retry_is_reported_missing() {
-    let (service, _manager, store) = session_with_stale_worker().await;
+    let (service, manager, store) = session_with_stale_worker().await;
     // Load 1 was the setup's restore. The request's two restores make loads
-    // 2 and 3, and the session is deleted right after load 3 reads it.
+    // 2 and 3, and the session is deleted right after load 3 reads it. The
+    // dead worker's handle is removed right after restore 3, so nothing is
+    // left of the session at the final check.
     store.remove_after_load.store(3, Ordering::SeqCst);
+    manager
+        .release_cleanup_after_restore
+        .store(3, Ordering::SeqCst);
 
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
     assert!(!response.headers().contains_key(http::header::RETRY_AFTER));
+    assert!(!store.has_session());
+}
+
+#[tokio::test]
+async fn a_handle_that_outlasts_the_cleanup_wait_gets_a_retry_after_the_state_expires() {
+    let (service, manager, store) = session_with_stale_worker().await;
+    // As above, but the dead worker's handle stays listed. The final check
+    // cannot tell it from a live worker, so it does not report the session
+    // missing.
+    store.remove_after_load.store(3, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap();
+    assert_retryable(response).await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the final check did not wait for the handle's removal"
+    );
+    let id: SessionId = SESSION.into();
+    assert!(manager.has_session(&id).await.unwrap());
     assert!(!store.has_session());
 }
 
@@ -508,7 +535,7 @@ async fn the_final_check_does_not_restore_a_third_time() {
 }
 
 #[tokio::test]
-async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_state_expired() {
+async fn a_live_worker_gets_a_retry_and_is_served_while_a_final_lookup_finds_the_state_expired() {
     let (service, manager, store) = stored_session();
     let first = service.handle(list_tools()).await.status();
     assert!(first.is_success(), "the first restore failed with {first}");
@@ -521,7 +548,7 @@ async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_s
     store.expire_and_hold_load.store(4, Ordering::SeqCst);
     let request_a = tokio::spawn({
         let service = service.clone();
-        async move { service.handle(list_tools()).await.status() }
+        async move { service.handle(list_tools()).await }
     });
     tokio::time::timeout(WAIT, store.load_held.notified())
         .await
@@ -539,11 +566,13 @@ async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_s
         .expect("the waiting request did not look the session up");
     store.release_load.notify_one();
 
-    let status_a = tokio::time::timeout(WAIT, request_a)
+    // The worker stays listed, so A, which cannot restore again, is told to
+    // retry instead of being told that the session is gone.
+    let response_a = tokio::time::timeout(WAIT, request_a)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status_a, http::StatusCode::NOT_FOUND);
+    assert_retryable(response_a).await;
     let status_b = tokio::time::timeout(WAIT, request_b)
         .await
         .unwrap()
