@@ -253,6 +253,9 @@ enum RestoreStatus {
     Failed,
     /// A DELETE that held the session failed before removing it.
     DeleteFailed,
+    /// The holder only checked that the store still holds the session and
+    /// started no worker; a waiting request makes its own attempt.
+    Checked,
 }
 
 impl RestoreStatus {
@@ -1987,23 +1990,13 @@ where
         };
 
         // Only hold the lock while registering or joining a restore.
-        let waiter = {
-            let mut pending = pending_restores
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match pending.entry(session_id.clone()) {
-                Entry::Occupied(entry) => Some(entry.get().subscribe()),
-                Entry::Vacant(entry) => {
-                    entry.insert(RestoreResultSender::new(None));
-                    None
-                }
-            }
-        };
-        if let Some(mut rx) = waiter {
+        while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
             return match result {
                 Some(RestoreStatus::Available) => Ok(true),
                 Some(RestoreStatus::Missing) => Ok(false),
+                // The holder started no worker, so try again.
+                Some(RestoreStatus::Checked) => continue,
                 Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                     Err(status.wait_error())
                 }
@@ -2127,6 +2120,62 @@ where
         Ok(true)
     }
 
+    /// Register `session_id` in `pending_restores`, returning `None`, or
+    /// return a receiver for the request that already holds it.
+    fn register_or_join(
+        pending_restores: &PendingRestores,
+        session_id: &SessionId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<RestoreStatus>>> {
+        let mut pending = pending_restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match pending.entry(session_id.clone()) {
+            Entry::Occupied(entry) => Some(entry.get().subscribe()),
+            Entry::Vacant(entry) => {
+                entry.insert(RestoreResultSender::new(None));
+                None
+            }
+        }
+    }
+
+    /// Whether the session store still holds `session_id`, checked under the
+    /// same `pending_restores` coordination as a restore, so the check waits
+    /// for a restore or DELETE in flight. Unlike a restore, it never asks the
+    /// session manager for a worker.
+    async fn session_still_stored(&self, session_id: &SessionId) -> Result<bool, std::io::Error> {
+        let (Some(pending_restores), Some(store)) =
+            (&self.pending_restores, &self.config.session_store)
+        else {
+            return Ok(false);
+        };
+        while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
+            let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
+            return match result {
+                Some(RestoreStatus::Available) => Ok(true),
+                Some(RestoreStatus::Missing) => Ok(false),
+                Some(RestoreStatus::Checked) => continue,
+                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
+                    Err(status.wait_error())
+                }
+                None => Err(RestoreStatus::Failed.wait_error()),
+            };
+        }
+        let mut guard = PendingRestoreGuard {
+            pending_restores,
+            session_id,
+            result: RestoreStatus::Checked,
+        };
+        let stored = store
+            .load(session_id.as_ref())
+            .await
+            .map_err(std::io::Error::other)?
+            .is_some();
+        if !stored {
+            guard.result = RestoreStatus::Missing;
+        }
+        Ok(stored)
+    }
+
     /// Hold `session_id`'s entry in `pending_restores` for a DELETE.
     ///
     /// Waits for any restore already in flight, then registers the entry so
@@ -2194,7 +2243,7 @@ where
     /// changing the `SessionManager` trait contract.
     async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
         match self.wait_for_pending_restore(session_id).await {
-            None | Some(RestoreStatus::Available) => Ok(()),
+            None | Some(RestoreStatus::Available | RestoreStatus::Checked) => Ok(()),
             Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
             Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                 Err(internal_error_response("wait for session")(status.wait_error()).into())
@@ -2230,11 +2279,11 @@ where
     /// restore then reports the session available and the retry reaches the
     /// same dead worker. Before the second restore, wait for that handle to be
     /// removed so the restore starts a new worker. If the operation still
-    /// finds the worker gone, the service checks the store once more under
-    /// the same coordination as a restore, so it waits for a concurrent
-    /// DELETE. If the saved state is gone, the client gets a 404; if it is
-    /// still there, no live worker could be confirmed, so the client gets a
-    /// retryable 503.
+    /// finds the worker gone, the service checks whether the store still
+    /// holds the session, under the same coordination as a restore, so it
+    /// waits for a concurrent DELETE, but without starting a worker. If the
+    /// saved state is gone, the client gets a 404; if it is still there, no
+    /// live worker could be confirmed, so the client gets a retryable 503.
     async fn with_session_retry<I, T, F>(
         &self,
         session_id: &SessionId,
@@ -2265,8 +2314,10 @@ where
                     };
                     if restores == MAX_SESSION_RESTORES {
                         // Only promise a retry while the saved state exists.
+                        // This check starts no worker, so the request keeps
+                        // to its two restores.
                         let stored = self
-                            .try_restore_from_store(session_id, saved_parts)
+                            .session_still_stored(session_id)
                             .await
                             .map_err(internal_error_response("open session"))?;
                         return Err(if stored {

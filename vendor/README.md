@@ -24,8 +24,8 @@ checks JSON-RPC error codes against the original decimal digits, preserves the s
 initialized notification precedes initialization, holds a session against store restores while a DELETE removes it
 and reports a failed store delete to the DELETE and to requests waiting on it, and waits for a terminated worker's
 handle to be removed, for at most a second, before restoring its session again, answering 503 with `Retry-After` if
-it stays and the store still holds the session, or 404 if it does not. The message
-envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol to
+it stays and the store still holds the session, or 404 if it does not. That last store check starts no worker. The
+message envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol to
 validate the original JSON number. If an outer untagged wrapper has already buffered the message, only integer tokens
 are accepted.
 

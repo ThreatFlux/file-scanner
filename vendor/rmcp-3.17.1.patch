@@ -1141,7 +1141,7 @@
      }
 --- a/src/transport/streamable_http_server/tower.rs
 +++ b/src/transport/streamable_http_server/tower.rs
-@@ -220,12 +220,49 @@
+@@ -220,12 +220,52 @@
          .expect("valid response")
  }
  
@@ -1178,6 +1178,9 @@
      Failed,
 +    /// A DELETE that held the session failed before removing it.
 +    DeleteFailed,
++    /// The holder only checked that the store still holds the session and
++    /// started no worker; a waiting request makes its own attempt.
++    Checked,
 +}
 +
 +impl RestoreStatus {
@@ -1191,7 +1194,7 @@
  }
  
  type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
-@@ -1626,7 +1663,8 @@
+@@ -1626,7 +1666,8 @@
      }
  }
  
@@ -1201,12 +1204,32 @@
  ///
  /// Ensures the `pending_restores` map entry is always cleaned up — even when
  /// the future is cancelled mid-await.
-@@ -1966,9 +2004,10 @@
+@@ -1949,26 +1990,17 @@
+         };
+ 
+         // Only hold the lock while registering or joining a restore.
+-        let waiter = {
+-            let mut pending = pending_restores
+-                .lock()
+-                .unwrap_or_else(PoisonError::into_inner);
+-            match pending.entry(session_id.clone()) {
+-                Entry::Occupied(entry) => Some(entry.get().subscribe()),
+-                Entry::Vacant(entry) => {
+-                    entry.insert(RestoreResultSender::new(None));
+-                    None
+-                }
+-            }
+-        };
+-        if let Some(mut rx) = waiter {
++        while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
+             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
              return match result {
                  Some(RestoreStatus::Available) => Ok(true),
                  Some(RestoreStatus::Missing) => Ok(false),
 -                Some(RestoreStatus::Failed) | None => {
 -                    Err(std::io::Error::other("concurrent session restore failed"))
++                // The holder started no worker, so try again.
++                Some(RestoreStatus::Checked) => continue,
 +                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
 +                    Err(status.wait_error())
                  }
@@ -1214,10 +1237,66 @@
              };
          }
  
-@@ -2088,6 +2127,41 @@
+@@ -2088,6 +2120,97 @@
          Ok(true)
      }
  
++    /// Register `session_id` in `pending_restores`, returning `None`, or
++    /// return a receiver for the request that already holds it.
++    fn register_or_join(
++        pending_restores: &PendingRestores,
++        session_id: &SessionId,
++    ) -> Option<tokio::sync::watch::Receiver<Option<RestoreStatus>>> {
++        let mut pending = pending_restores
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        match pending.entry(session_id.clone()) {
++            Entry::Occupied(entry) => Some(entry.get().subscribe()),
++            Entry::Vacant(entry) => {
++                entry.insert(RestoreResultSender::new(None));
++                None
++            }
++        }
++    }
++
++    /// Whether the session store still holds `session_id`, checked under the
++    /// same `pending_restores` coordination as a restore, so the check waits
++    /// for a restore or DELETE in flight. Unlike a restore, it never asks the
++    /// session manager for a worker.
++    async fn session_still_stored(&self, session_id: &SessionId) -> Result<bool, std::io::Error> {
++        let (Some(pending_restores), Some(store)) =
++            (&self.pending_restores, &self.config.session_store)
++        else {
++            return Ok(false);
++        };
++        while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
++            let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
++            return match result {
++                Some(RestoreStatus::Available) => Ok(true),
++                Some(RestoreStatus::Missing) => Ok(false),
++                Some(RestoreStatus::Checked) => continue,
++                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
++                    Err(status.wait_error())
++                }
++                None => Err(RestoreStatus::Failed.wait_error()),
++            };
++        }
++        let mut guard = PendingRestoreGuard {
++            pending_restores,
++            session_id,
++            result: RestoreStatus::Checked,
++        };
++        let stored = store
++            .load(session_id.as_ref())
++            .await
++            .map_err(std::io::Error::other)?
++            .is_some();
++        if !stored {
++            guard.result = RestoreStatus::Missing;
++        }
++        Ok(stored)
++    }
++
 +    /// Hold `session_id`'s entry in `pending_restores` for a DELETE.
 +    ///
 +    /// Waits for any restore already in flight, then registers the entry so
@@ -1256,9 +1335,12 @@
      /// Wait for any in-flight restore of `session_id` to finish.
      ///
      /// Returns `None` when no restore is currently in progress. The mutex is
-@@ -2122,10 +2196,9 @@
+@@ -2120,12 +2243,11 @@
+     /// changing the `SessionManager` trait contract.
+     async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
          match self.wait_for_pending_restore(session_id).await {
-             None | Some(RestoreStatus::Available) => Ok(()),
+-            None | Some(RestoreStatus::Available) => Ok(()),
++            None | Some(RestoreStatus::Available | RestoreStatus::Checked) => Ok(()),
              Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
 -            Some(RestoreStatus::Failed) => Err(internal_error_response("restore session")(
 -                std::io::Error::other("concurrent session restore failed"),
@@ -1270,7 +1352,7 @@
          }
      }
  
-@@ -2137,7 +2210,9 @@
+@@ -2137,7 +2259,9 @@
          if self
              .try_restore_from_store(session_id, parts)
              .await
@@ -1281,7 +1363,7 @@
          {
              Ok(())
          } else {
-@@ -2146,7 +2221,20 @@
+@@ -2146,7 +2270,20 @@
      }
  
      /// The session can close between the presence check and the operation.
@@ -1295,15 +1377,15 @@
 +    /// restore then reports the session available and the retry reaches the
 +    /// same dead worker. Before the second restore, wait for that handle to be
 +    /// removed so the restore starts a new worker. If the operation still
-+    /// finds the worker gone, the service checks the store once more under
-+    /// the same coordination as a restore, so it waits for a concurrent
-+    /// DELETE. If the saved state is gone, the client gets a 404; if it is
-+    /// still there, no live worker could be confirmed, so the client gets a
-+    /// retryable 503.
++    /// finds the worker gone, the service checks whether the store still
++    /// holds the session, under the same coordination as a restore, so it
++    /// waits for a concurrent DELETE, but without starting a worker. If the
++    /// saved state is gone, the client gets a 404; if it is still there, no
++    /// live worker could be confirmed, so the client gets a retryable 503.
      async fn with_session_retry<I, T, F>(
          &self,
          session_id: &SessionId,
-@@ -2160,20 +2248,61 @@
+@@ -2160,20 +2297,63 @@
          I: Clone,
          F: Future<Output = Result<T, M::Error>>,
      {
@@ -1327,8 +1409,10 @@
 +                    };
 +                    if restores == MAX_SESSION_RESTORES {
 +                        // Only promise a retry while the saved state exists.
++                        // This check starts no worker, so the request keeps
++                        // to its two restores.
 +                        let stored = self
-+                            .try_restore_from_store(session_id, saved_parts)
++                            .session_still_stored(session_id)
 +                            .await
 +                            .map_err(internal_error_response("open session"))?;
 +                        return Err(if stored {
@@ -1368,7 +1452,7 @@
      pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
      where
          B: Body + Send + 'static,
-@@ -2731,10 +2860,18 @@
+@@ -2731,10 +2911,18 @@
          let Some(session_id) = session_id else {
              return Ok(session_id_required_response());
          };
@@ -1391,7 +1475,7 @@
          // check if session exists
          let has_session = self
              .session_manager
-@@ -2753,24 +2890,32 @@
+@@ -2753,24 +2941,32 @@
                  None => false,
              };
              if !in_store {

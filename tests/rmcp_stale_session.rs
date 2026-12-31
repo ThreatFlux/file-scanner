@@ -114,6 +114,10 @@ struct DelayedCleanup {
     gate: watch::Sender<bool>,
     cleanup_started: Notify,
     has_session_calls: AtomicUsize,
+    restore_calls: AtomicUsize,
+    /// When set to N, the Nth restore releases the held cleanup afterwards
+    /// and waits until the dead worker's handle is gone.
+    release_cleanup_after_restore: AtomicUsize,
     /// When set to N, the Nth and later `has_session` lookups never return.
     stall_has_session_from: AtomicUsize,
     /// Terminate the session's worker just before the next stream is created,
@@ -128,6 +132,8 @@ impl DelayedCleanup {
             gate: watch::Sender::new(false),
             cleanup_started: Notify::new(),
             has_session_calls: AtomicUsize::new(0),
+            restore_calls: AtomicUsize::new(0),
+            release_cleanup_after_restore: AtomicUsize::new(0),
             stall_has_session_from: AtomicUsize::new(0),
             terminate_before_stream: AtomicBool::new(false),
         }
@@ -218,7 +224,15 @@ impl SessionManager for DelayedCleanup {
         &self,
         id: SessionId,
     ) -> Result<RestoreOutcome<Self::Transport>, Self::Error> {
-        self.inner.restore_session(id).await
+        let call = self.restore_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let outcome = self.inner.restore_session(id.clone()).await;
+        if call == self.release_cleanup_after_restore.load(Ordering::SeqCst) {
+            self.gate.send_replace(true);
+            while self.inner.has_session(&id).await? {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        outcome
     }
 }
 
@@ -374,4 +388,29 @@ async fn a_lookup_that_never_returns_does_not_stall_the_wait_for_removal() {
         "the request took {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn the_final_check_does_not_restore_a_third_time() {
+    let (service, manager, store) = session_with_stale_worker().await;
+    // Restore 1 was the setup's. The request's two restores are 2 and 3, and
+    // the dead worker's handle disappears right after restore 3, before the
+    // final check.
+    manager
+        .release_cleanup_after_restore
+        .store(3, Ordering::SeqCst);
+
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    assert_eq!(
+        manager.restore_calls.load(Ordering::SeqCst),
+        3,
+        "the request restored more than twice"
+    );
+    let id: SessionId = SESSION.into();
+    assert!(!manager.has_session(&id).await.unwrap());
+    assert!(store.has_session());
 }
