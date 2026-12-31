@@ -301,9 +301,10 @@ async fn a_request_waiting_on_a_failed_delete_is_told_the_delete_failed() {
     let (status, body) = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
     assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
-        body.contains("concurrent session delete failed"),
+        body.contains("open session: concurrent session delete failed"),
         "unexpected body: {body}"
     );
+    assert!(!body.contains("restore"), "unexpected body: {body}");
     assert!(store.has_session(), "the failed delete removed the session");
     assert!(!has_session(&manager).await);
 }

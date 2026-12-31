@@ -2210,7 +2210,9 @@ where
         if self
             .try_restore_from_store(session_id, parts)
             .await
-            .map_err(internal_error_response("restore session"))?
+            // Neutral wording: the error can come from this restore or from
+            // another request's restore or DELETE that this one waited on.
+            .map_err(internal_error_response("open session"))?
         {
             Ok(())
         } else {
