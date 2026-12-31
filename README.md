@@ -186,8 +186,8 @@ directory cannot be read. At a small `max_output_bytes` a step is kept whole or 
 `analyze_script` keeps the first 2,000 findings of a whole file; `line_from` and `line_to` scan a range of lines to
 reach the rest. `mcp-stdio` exits 0 when stdin closes or on SIGINT or SIGTERM. After stdin closes it allows up
 to five seconds for replies. Before exiting it allows up to two more seconds to clean up private copies.
-With `--allow-root`, the cache and string tools show only entries of files inside a root. Counts
-and sizes stay global (see [docs/MCP.md](docs/MCP.md#the-cache)).
+With `--allow-root` or `--allow-file`, the cache and string tools show only entries of files inside a root or of a
+granted file that still exists. Counts and sizes stay global (see [docs/MCP.md](docs/MCP.md#the-cache)).
 
 ## Example CLI output
 

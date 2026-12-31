@@ -1998,8 +1998,9 @@ them: stdio answers `-32600` and HTTP answers 415. Send one message at a time.
 3. **Bearer token.** With `--auth-token`, every route except `/health` needs `Authorization: Bearer <token>`. A
    missing or wrong token gets 401 with `WWW-Authenticate: Bearer realm="file-scanner"`. The token is compared in
    constant time and never logged.
-4. **Path scope.** With `--allow-root`, tools refuse paths outside the roots, and the cache and string routes and
-   tools show only entries of files inside a root (see [The cache](#the-cache)).
+4. **Path scope.** With `--allow-root` or `--allow-file`, tools refuse paths outside the scope, and the cache and
+   string routes and tools show only entries of files inside a root or of a granted file that still exists (see
+   [The cache](#the-cache)).
 
 To serve other machines, bind a non-loopback address, name the host clients use, and set the token and roots:
 
@@ -2122,8 +2123,9 @@ Override with `--cache-dir` or `FILE_SCANNER_CACHE_DIR`. The directory is create
 If it cannot be used, the server prints one line on stderr and keeps the cache in memory only. Several servers can
 share one directory, and then they share the analysis history: a server sees the calls that the others recorded.
 
-With `--allow-root`, a server shows only what concerns files inside its roots, even when the shared history holds
-entries of files outside them:
+With `--allow-root` or `--allow-file`, a server shows only what concerns files inside its roots, even when the shared
+history holds entries of files outside them. In this section and the ones that point here, a file counts as inside a
+root when it is under a directory root or is a file granted with `--allow-file` that still exists:
 
 - Filtered by stored path: `cache_status` `list` and `search`, and REST `GET /cache/list` and `POST /cache/search`
   (an entry whose stored path is not inside a root, or no longer resolves inside one, is left out);

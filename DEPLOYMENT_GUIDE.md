@@ -16,9 +16,9 @@ What exists:
 - An optional bearer token (`--auth-token` or `FILE_SCANNER_AUTH_TOKEN`) on every route except `/health`.
 - A path scope (`--allow-root` for a directory and `--allow-file` for a single file, both repeatable, or
   `FILE_SCANNER_ALLOWED_ROOTS`): every tool path must resolve, symlinks and `..` included, to a place under one of the
-  roots or to a granted file. The cache and string tools and routes
-  also show only entries of files inside a root. Counts and sizes (`cache_status` `stats`, `/cache/stats`, string
-  totals) stay global.
+  roots or to a granted file. The cache and string tools and routes also show only entries of files inside a root
+  or of a granted file that still exists. Counts and sizes (`cache_status` `stats`, `/cache/stats`, string totals)
+  stay global.
 - A limit of 16 concurrent REST requests and a 120 second REST timeout.
 
 What does not exist, and belongs in the layer in front of the server:
