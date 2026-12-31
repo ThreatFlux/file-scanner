@@ -1,0 +1,1 @@
+Images for ThreatFlux/file-scanner#368: client-visible DELETE behavior when the session store's delete fails. Produced by `demo.rs` against main's vendored rmcp 3.17.0 and the PR head's vendored rmcp 3.17.1, with a local mock store and synthetic data. Delete this branch after #368 merges.
