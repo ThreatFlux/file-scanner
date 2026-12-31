@@ -443,7 +443,8 @@ on a scoped server. In a `yara_scan_file` directory scan, a link is listed under
 server a link that points outside the scope refuses the call. With a scope set by `--allow-root`, `--allow-file` or
 `FILE_SCANNER_ALLOWED_ROOTS`, every path you name must resolve (symlinks and `..` included) to a place under one of
 the directory roots or to a granted file. The tools that report what earlier calls stored (`cache_status`,
-`search_strings` without `file_path`, `string_details`) also show only files inside a root; see [The cache](#the-cache).
+`search_strings` without `file_path`, `string_details`) also show only files inside a root or granted files that still
+exist; see [The cache](#the-cache).
 
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
@@ -644,7 +645,8 @@ and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
-- A link that resolves outside the scope (server started with `--allow-root` or `--allow-file`):
+- A link that resolves outside the scope (server started with `--allow-root`, `--allow-file` or
+  `FILE_SCANNER_ALLOWED_ROOTS`):
   `Not checked: a detached signature file (.sig or .asc) exists beside the file but was not read because it is a link
   that leads to <outside the allowed roots>; copy it under an allowed root, or start the server with --allow-root for
   the directory it is in`
@@ -991,7 +993,7 @@ Without it, `scope: "session"`: each item has `total_occurrences`, `files_total`
 that says `file_path` searches one file and gives offsets. Strings are indexed by `analyze_file` and by this tool;
 files you have not touched are not searched. `next_steps` are `{tool, arguments, gives}` objects: `string_details` for
 the first string and, in session scope, the same search on one file. On a scoped server, the session search lists
-only strings of files inside a root (see [The cache](#the-cache)).
+only strings of files inside a root or of granted files that still exist (see [The cache](#the-cache)).
 
 The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
 including searches that reuse an existing index or rescan to match a particular encoding.
@@ -2220,8 +2222,10 @@ single object per request.
 **`-32601` for a `tools/call`.** The call has no `name`. The SDK layer answers this before any tool runs; the
 message is the method name.
 
-**"outside the directories this server may read".** The path is not under an `--allow-root`. The message names the
-allowed directories.
+**"outside the directories this server may read".** The path is outside the server's scope: the directories from
+`--allow-root` or `FILE_SCANNER_ALLOWED_ROOTS`, and the files from `--allow-file`. Either flag replaces the environment
+roots, so a server started with only `--allow-file` reads no environment directory. Use a path under an allowed
+directory or one of the granted files. The message names the allowed directories.
 
 **Answers are cut off.** Look for `truncated`, `hint`, `note`, `returned` and `next_offset`. Page with `offset`,
 narrow with `filter`, or raise `max_output_bytes` (ceiling 400,000). Clients may still limit what they inline.

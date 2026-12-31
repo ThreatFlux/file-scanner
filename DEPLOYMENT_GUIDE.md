@@ -460,7 +460,11 @@ call `/health` and `POST /tools/list` with your token, as shown above.
 | --- | --- |
 | `403` from a remote client | The client's `Host` is not allowed. Add `--allowed-host name[:port]`. |
 | `401` | A token is set and the request has no `Authorization: Bearer ...` header. |
-| Path is outside the directories the server may read | Not under any `--allow-root`. Pass a path under one. |
+| Path is outside the directories the server may read | Outside the scope (below). Use an allowed path. |
 | Tool says the file does not exist | In a container, the file is not mounted at that path. |
 | stderr: cache directory "is not usable" | Not writable; results stay in memory. Fix `--cache-dir`. |
 | Port already in use | Pick another port, or `--port 0` and read the port from the startup banner. |
+
+The scope is the directories from `--allow-root` and the files from `--allow-file`, or the directories in
+`FILE_SCANNER_ALLOWED_ROOTS` when neither flag is given: either flag replaces the environment roots. A refused path
+has to be under one of those directories or be one of the granted files.
