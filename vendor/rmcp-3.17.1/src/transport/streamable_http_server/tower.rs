@@ -220,10 +220,14 @@ fn session_not_found_response() -> BoxResponse {
         .expect("valid response")
 }
 
-/// The session's saved state exists, but no live worker could be confirmed
-/// for it yet, for example while a terminated worker awaits cleanup. No
-/// restore is necessarily in progress; the client should retry the request
-/// after `Retry-After`.
+/// No live worker could be confirmed for the session yet, and the service
+/// cannot say the session is gone. This covers two cases: the store still
+/// holds the saved state but the worker could not be confirmed, for example
+/// while a terminated worker awaits cleanup; or the store has no saved copy
+/// and the session manager's lookup for a replacement worker failed or timed
+/// out. So the 503 does not prove that saved state exists. No restore is
+/// necessarily in progress; the client should retry the request after
+/// `Retry-After`.
 fn session_unavailable_response() -> BoxResponse {
     Response::builder()
         .status(http::StatusCode::SERVICE_UNAVAILABLE)
@@ -2328,8 +2332,11 @@ where
     /// changing the `SessionManager` trait contract.
     async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
         match self.wait_for_pending_restore(session_id).await {
-            // Only a DELETE makes a request with a live worker give up. A
-            // failed lookup elsewhere says nothing against this worker.
+            // A request with a live worker goes on unless the operation it
+            // waited on was a DELETE or failed. A failed lookup elsewhere says
+            // nothing against this worker. A completed DELETE gives a 404;
+            // a failed restore or DELETE, including one left at its default
+            // status by an early error or cancellation, gives a 500.
             None
             | Some(
                 RestoreStatus::Available
