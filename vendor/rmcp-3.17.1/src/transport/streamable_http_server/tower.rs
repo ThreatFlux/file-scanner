@@ -2230,8 +2230,11 @@ where
     /// restore then reports the session available and the retry reaches the
     /// same dead worker. Before the second restore, wait for that handle to be
     /// removed so the restore starts a new worker. If the operation still
-    /// finds the worker gone, the saved state exists but no live worker could
-    /// be confirmed, so the client gets a retryable 503, not a 404.
+    /// finds the worker gone, the service checks the store once more under
+    /// the same coordination as a restore, so it waits for a concurrent
+    /// DELETE. If the saved state is gone, the client gets a 404; if it is
+    /// still there, no live worker could be confirmed, so the client gets a
+    /// retryable 503.
     async fn with_session_retry<I, T, F>(
         &self,
         session_id: &SessionId,
@@ -2261,7 +2264,17 @@ where
                         return Err(session_not_found_response().into());
                     };
                     if restores == MAX_SESSION_RESTORES {
-                        return Err(session_unavailable_response().into());
+                        // Only promise a retry while the saved state exists.
+                        let stored = self
+                            .try_restore_from_store(session_id, saved_parts)
+                            .await
+                            .map_err(internal_error_response("open session"))?;
+                        return Err(if stored {
+                            session_unavailable_response()
+                        } else {
+                            session_not_found_response()
+                        }
+                        .into());
                     }
                     if restores > 0 {
                         self.wait_for_stale_session_removal(session_id).await;
@@ -2278,13 +2291,16 @@ where
     /// Wait, for a bounded time, until the session manager no longer lists
     /// the session, so that a following restore replaces a terminated worker
     /// instead of reporting its stale handle as present.
+    ///
+    /// The bound covers the whole wait, including a `has_session` lookup that
+    /// does not return.
     async fn wait_for_stale_session_removal(&self, session_id: &SessionId) {
-        let deadline = tokio::time::Instant::now() + STALE_SESSION_REMOVAL_WAIT;
-        while matches!(self.session_manager.has_session(session_id).await, Ok(true))
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(STALE_SESSION_REMOVAL_POLL).await;
-        }
+        let _ = tokio::time::timeout(STALE_SESSION_REMOVAL_WAIT, async {
+            while matches!(self.session_manager.has_session(session_id).await, Ok(true)) {
+                tokio::time::sleep(STALE_SESSION_REMOVAL_POLL).await;
+            }
+        })
+        .await;
     }
 
     pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>

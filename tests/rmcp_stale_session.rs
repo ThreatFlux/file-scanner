@@ -6,7 +6,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -46,7 +46,19 @@ impl ServerHandler for Handler {
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SessionStoreError>> + Send + 'a>>;
 
 #[derive(Default)]
-struct MemoryStore(Mutex<HashMap<String, SessionState>>);
+struct MemoryStore {
+    sessions: Mutex<HashMap<String, SessionState>>,
+    loads: AtomicUsize,
+    /// When set to N, the Nth load returns the session and then removes it,
+    /// as if a DELETE finished right after that restore read the store.
+    remove_after_load: AtomicUsize,
+}
+
+impl MemoryStore {
+    fn has_session(&self) -> bool {
+        self.sessions.lock().unwrap().contains_key(SESSION)
+    }
+}
 
 impl SessionStore for MemoryStore {
     fn load<'a, 'b, 'c>(&'a self, id: &'b str) -> StoreFuture<'c, Option<SessionState>>
@@ -55,7 +67,15 @@ impl SessionStore for MemoryStore {
         'b: 'c,
         Self: 'c,
     {
-        Box::pin(async move { Ok(self.0.lock().unwrap().get(id).cloned()) })
+        Box::pin(async move {
+            let load = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut sessions = self.sessions.lock().unwrap();
+            let state = sessions.get(id).cloned();
+            if load == self.remove_after_load.load(Ordering::SeqCst) {
+                sessions.remove(id);
+            }
+            Ok(state)
+        })
     }
 
     fn store<'a, 'b, 'c, 'd>(&'a self, id: &'b str, state: &'c SessionState) -> StoreFuture<'d, ()>
@@ -66,7 +86,10 @@ impl SessionStore for MemoryStore {
         Self: 'd,
     {
         Box::pin(async move {
-            self.0.lock().unwrap().insert(id.to_owned(), state.clone());
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), state.clone());
             Ok(())
         })
     }
@@ -78,7 +101,7 @@ impl SessionStore for MemoryStore {
         Self: 'c,
     {
         Box::pin(async move {
-            self.0.lock().unwrap().remove(id);
+            self.sessions.lock().unwrap().remove(id);
             Ok(())
         })
     }
@@ -90,6 +113,9 @@ struct DelayedCleanup {
     inner: LocalSessionManager,
     gate: watch::Sender<bool>,
     cleanup_started: Notify,
+    has_session_calls: AtomicUsize,
+    /// When set to N, the Nth and later `has_session` lookups never return.
+    stall_has_session_from: AtomicUsize,
     /// Terminate the session's worker just before the next stream is created,
     /// as if it ended between the restore and the operation.
     terminate_before_stream: AtomicBool,
@@ -101,6 +127,8 @@ impl DelayedCleanup {
             inner: LocalSessionManager::default(),
             gate: watch::Sender::new(false),
             cleanup_started: Notify::new(),
+            has_session_calls: AtomicUsize::new(0),
+            stall_has_session_from: AtomicUsize::new(0),
             terminate_before_stream: AtomicBool::new(false),
         }
     }
@@ -133,6 +161,11 @@ impl SessionManager for DelayedCleanup {
     }
 
     async fn has_session(&self, id: &SessionId) -> Result<bool, Self::Error> {
+        let call = self.has_session_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let stall_from = self.stall_has_session_from.load(Ordering::SeqCst);
+        if stall_from != 0 && call >= stall_from {
+            std::future::pending::<()>().await;
+        }
         self.inner.has_session(id).await
     }
 
@@ -207,17 +240,18 @@ fn list_tools() -> http::Request<Body> {
 fn stored_session() -> (
     StreamableHttpService<Handler, DelayedCleanup>,
     Arc<DelayedCleanup>,
+    Arc<MemoryStore>,
 ) {
     let store = Arc::new(MemoryStore::default());
-    store.0.lock().unwrap().insert(
+    store.sessions.lock().unwrap().insert(
         SESSION.to_owned(),
         SessionState::new(InitializeRequestParams::default()),
     );
     let manager = Arc::new(DelayedCleanup::new());
     let mut config = StreamableHttpServerConfig::default();
-    config.session_store = Some(store);
+    config.session_store = Some(store.clone());
     let service = StreamableHttpService::new(|| Ok(Handler), manager.clone(), config);
-    (service, manager)
+    (service, manager, store)
 }
 
 /// Restore the stored session, then terminate its worker while the removal of
@@ -225,20 +259,21 @@ fn stored_session() -> (
 async fn session_with_stale_worker() -> (
     StreamableHttpService<Handler, DelayedCleanup>,
     Arc<DelayedCleanup>,
+    Arc<MemoryStore>,
 ) {
-    let (service, manager) = stored_session();
+    let (service, manager, store) = stored_session();
     let first = service.handle(list_tools()).await.status();
     assert!(first.is_success(), "the first restore failed with {first}");
 
     let id: SessionId = SESSION.into();
     manager.terminate_worker(&id).await;
     assert!(manager.has_session(&id).await.unwrap());
-    (service, manager)
+    (service, manager, store)
 }
 
 #[tokio::test]
 async fn a_request_waits_for_a_terminated_worker_to_be_removed_and_restores_the_session() {
-    let (service, manager) = session_with_stale_worker().await;
+    let (service, manager, _store) = session_with_stale_worker().await;
 
     // The stale handle is removed while the request is retrying.
     let gate = manager.gate.clone();
@@ -258,18 +293,19 @@ async fn a_request_waits_for_a_terminated_worker_to_be_removed_and_restores_the_
 
 #[tokio::test]
 async fn a_request_gets_a_retryable_error_while_a_terminated_worker_is_not_removed() {
-    let (service, _manager) = session_with_stale_worker().await;
+    let (service, _manager, store) = session_with_stale_worker().await;
 
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    assert!(store.has_session());
 }
 
 #[tokio::test]
 async fn a_worker_that_ends_right_after_the_first_restore_is_restored_again() {
-    let (service, manager) = stored_session();
+    let (service, manager, _store) = stored_session();
     manager
         .terminate_before_stream
         .store(true, Ordering::SeqCst);
@@ -294,7 +330,7 @@ async fn a_worker_that_ends_right_after_the_first_restore_is_restored_again() {
 #[tokio::test]
 async fn a_worker_that_ends_right_after_the_first_restore_and_stays_listed_gets_a_retryable_error()
 {
-    let (service, manager) = stored_session();
+    let (service, manager, _store) = stored_session();
     manager
         .terminate_before_stream
         .store(true, Ordering::SeqCst);
@@ -304,4 +340,38 @@ async fn a_worker_that_ends_right_after_the_first_restore_and_stays_listed_gets_
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn a_session_deleted_during_the_last_retry_is_reported_missing() {
+    let (service, _manager, store) = session_with_stale_worker().await;
+    // Load 1 was the setup's restore. The request's two restores make loads
+    // 2 and 3, and the session is deleted right after load 3 reads it.
+    store.remove_after_load.store(3, Ordering::SeqCst);
+
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+    assert!(!response.headers().contains_key(http::header::RETRY_AFTER));
+    assert!(!store.has_session());
+}
+
+#[tokio::test]
+async fn a_lookup_that_never_returns_does_not_stall_the_wait_for_removal() {
+    let (service, manager, _store) = session_with_stale_worker().await;
+    // The setup made two lookups and the request's presence check makes the
+    // third. Every lookup after that, in the wait for removal, never returns.
+    manager.stall_has_session_from.store(4, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .expect("the wait for removal did not end");
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the request took {:?}",
+        started.elapsed()
+    );
 }
