@@ -221,15 +221,16 @@ fn session_not_found_response() -> BoxResponse {
 }
 
 /// The session's saved state exists, but no live worker could be confirmed
-/// for it yet, for example while a terminated worker awaits cleanup. The
-/// client may retry the request.
+/// for it yet, for example while a terminated worker awaits cleanup. No
+/// restore is necessarily in progress; the client should retry the request
+/// after `Retry-After`.
 fn session_unavailable_response() -> BoxResponse {
     Response::builder()
         .status(http::StatusCode::SERVICE_UNAVAILABLE)
         .header(http::header::RETRY_AFTER, "1")
         .body(
             Full::new(Bytes::from(
-                "Service Unavailable: Session is being restored, retry",
+                "Service Unavailable: Session is temporarily unavailable, retry the request",
             ))
             .boxed(),
         )

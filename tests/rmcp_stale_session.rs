@@ -250,6 +250,32 @@ fn list_tools() -> http::Request<Body> {
         .unwrap()
 }
 
+/// The response asks the client to retry later, without claiming that a
+/// restore is in progress.
+async fn assert_retryable(
+    response: http::Response<
+        impl axum::body::HttpBody<Data = axum::body::Bytes, Error = std::convert::Infallible>
+            + Send
+            + 'static,
+    >,
+) {
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .map(|v| v.as_bytes()),
+        Some(&b"1"[..])
+    );
+    let body = axum::body::to_bytes(Body::new(response.into_body()), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        &body[..],
+        b"Service Unavailable: Session is temporarily unavailable, retry the request"
+    );
+}
+
 /// A service whose store holds the session and has no worker for it yet.
 fn stored_session() -> (
     StreamableHttpService<Handler, DelayedCleanup>,
@@ -312,8 +338,7 @@ async fn a_request_gets_a_retryable_error_while_a_terminated_worker_is_not_remov
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .unwrap();
-    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    assert_retryable(response).await;
     assert!(store.has_session());
 }
 
@@ -352,8 +377,7 @@ async fn a_worker_that_ends_right_after_the_first_restore_and_stays_listed_gets_
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .unwrap();
-    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    assert_retryable(response).await;
 }
 
 #[tokio::test]
@@ -382,12 +406,12 @@ async fn a_lookup_that_never_returns_does_not_stall_the_wait_for_removal() {
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .expect("the wait for removal did not end");
-    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the request took {:?}",
         started.elapsed()
     );
+    assert_retryable(response).await;
 }
 
 #[tokio::test]
@@ -403,8 +427,7 @@ async fn the_final_check_does_not_restore_a_third_time() {
     let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
         .unwrap();
-    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    assert_retryable(response).await;
     assert_eq!(
         manager.restore_calls.load(Ordering::SeqCst),
         3,
