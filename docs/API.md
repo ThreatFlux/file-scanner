@@ -157,8 +157,8 @@ async fn serve() -> anyhow::Result<()> {
 
 With `allow_roots` set, the `FileScannerMcp` methods that take a path (`analyze_file`, `analyze_npm_package`,
 `analyze_python_package`, `yara_scan_file`, `llm_analyze_file`, `analyze_java_file`) and `ServerState::file_sha256`
-refuse a path outside the roots, or a link that leaves them, with the same message as the tools;
-`ServerState::path_policy()` returns the policy. Without roots nothing changes. The detached-signature helpers are
+refuse a path outside the scope, or a link that leaves it, with the same message as the tools;
+`ServerState::path_policy()` returns the policy. Without a scope nothing changes. The detached-signature helpers are
 `file_scanner::signature::verify_signature` (unchanged), `verify_signature_with`, `SideFile` and
 `PathPolicy::side_file`.
 

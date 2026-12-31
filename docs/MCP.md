@@ -439,8 +439,8 @@ for a client-launched server is often not the directory you expect, so the same 
 from one launch to the next. A leading `~/` is expanded. Symbolic links are resolved. FIFOs, sockets and device files
 are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In the
 `analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`, also
-under `--allow-root`. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that under
-`--allow-root` a link that points outside the roots refuses the call. With `--allow-root` or `--allow-file`, every path
+on a scoped server. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that on a scoped
+server a link that points outside the scope refuses the call. With `--allow-root` or `--allow-file`, every path
 you name must resolve (symlinks and `..` included) to a place under one of the roots or to a granted file. The tools
 that report what earlier calls stored (`cache_status`, `search_strings` without `file_path`, `string_details`) also show
 only files inside a root; see [The cache](#the-cache).
@@ -448,9 +448,9 @@ only files inside a root; see [The cache](#the-cache).
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
 `analyze_java_file`) gets the same confinement and the same error text as a registered tool when its `ServerState`
-was built with allowed roots: a path outside them, or a link that leaves them (also inside a scanned or package
-directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()` returns
-the roots policy. A state without roots reads any path, as before. The library method `analyze_file` also applies the
+was built with a scope (allowed roots or granted files): a path outside it, or a link that leaves it (also inside a
+scanned or package directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()` returns
+the scope policy. A state without a scope reads any path, as before. The library method `analyze_file` also applies the
 policy to a detached signature file beside the file (see [analyze_file](#analyze_file)).
 
 ### Testing by hand
@@ -644,7 +644,7 @@ and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
-- A link that resolves outside the allowed roots (server started with `--allow-root`):
+- A link that resolves outside the scope (server started with `--allow-root` or `--allow-file`):
   `Not checked: a detached signature file (.sig or .asc) exists beside the file but was not read because it is a link
   that leads to <outside the allowed roots>; copy it under an allowed root, or start the server with --allow-root for
   the directory it is in`
@@ -655,9 +655,9 @@ The `verification_status` for each kind of side file:
   `Not checked: a detached signature file (a.txt.sig) exists beside the file but is 17000000 bytes, larger than the 16
   MiB a detached signature can be and was not read; only a regular file is used as a signature`
 
-The regular-file and 16 MiB rules apply with or without `--allow-root`, so a pipe named `a.txt.sig` no longer hangs
-the call. The roots rule applies on stdio, on `/mcp` and on REST `/tools/call`. On a rooted server a side-file link
-that stays inside the roots is verified (gpg gets the link's resolved path); without roots, links are followed. The
+The regular-file and 16 MiB rules apply with or without a scope, so a pipe named `a.txt.sig` no longer hangs
+the call. The scope rule applies on stdio, on `/mcp` and on REST `/tools/call`. On a scoped server a side-file link
+that stays inside the scope is verified (gpg gets the link's resolved path); without a scope, links are followed. The
 command-line `--verify-signatures` follows links but applies the same regular-file and 16 MiB rule and gives the same
 sentences. Under `--no-cache` every call recomputes the section anyway.
 
@@ -1129,9 +1129,9 @@ Failed to compile YARA rule (yara_rule): error[E025]: unknown pattern `$b`
 Limits: whatever was cut is named under `limits_reached`. When many files were skipped, one message says `skipped
 names the first N of M files` and `skipped_total` has the count. A symbolic link to a directory that you give as
 `path` is scanned and not listed under `skipped`; a link inside the tree is listed there as not followed, and a FIFO,
-socket or device is skipped without being opened. Under `--allow-root` the server checks each entry under
-`path` as the walk reaches it, inside `max_files` and `timeout_seconds`, not the whole tree first. A symbolic link
-that leaves the roots refuses the call when the walk reaches it, so a call with a small `max_files` may succeed on
+socket or device is skipped without being opened. On a scoped server each entry under `path` is checked
+as the walk reaches it, inside `max_files` and `timeout_seconds`, not the whole tree first. A symbolic link
+that leaves the scope refuses the call when the walk reaches it, so a call with a small `max_files` may succeed on
 a tree where a full scan is refused. `rule_path` is different: it is checked whole before the scan. A rule file
 named directly is loaded whatever its extension; only a directory is filtered to `.yar` and `.yara` files.
 
@@ -2178,7 +2178,7 @@ What this server does and does not do.
   `pip-audit` or OSV for real coverage.
 - **Signatures.** Signature checks report what is present. A missing verifier gives "Not checked", and Java
   signature files are listed, not verified. A detached `.sig` or `.asc` file is used only if it is a regular file of
-  at most 16 MiB and, on a rooted server, not a link that leaves the roots; the section then names the reason.
+  at most 16 MiB and, on a scoped server, not a link that leaves the scope; the section then names the reason.
 - **Bounded work.** Sizes, counts and time are capped: results by `max_output_bytes`; string scans by count and
   bytes (a file with millions of strings keeps exact counts but a bounded list); disassembly to a bounded part of a
   large file (the rest is decoded on request); archives and packages by entry count, bytes read and decompressed
@@ -2187,7 +2187,7 @@ What this server does and does not do.
 - **Hostile files.** The parsers carry byte, count and time budgets, and a panic in one analyzer fails only that
   section. That is best-effort bounding, not a guarantee: a crafted file can still use a lot of memory or CPU before a
   budget stops it. When you scan untrusted files, run the server under an OS or container memory and CPU limit
-  (`ulimit -v`, a systemd `MemoryMax=`, or `docker run --memory`), with `--allow-root` set. `--isolation bwrap`
+  (`ulimit -v`, a systemd `MemoryMax=`, or `docker run --memory`), with a scope set. `--isolation bwrap`
   sandboxes only the metadata section and refuses the other analyses (see [Options](#options)).
 - **Not a sandbox for the host.** The server never changes the files it analyzes; it writes only to its cache directory
   and to private temporary copies that it removes after each request. But it will read whatever a caller asks for
