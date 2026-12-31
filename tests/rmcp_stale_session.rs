@@ -621,11 +621,26 @@ async fn a_replacement_that_finished_before_the_request_registered_is_used() {
 
     // Before A registers its next restore, request B restores a replacement
     // worker and finishes, and then the saved copy expires.
-    let status_b = tokio::time::timeout(WAIT, service.handle(list_tools()))
+    // B reads its whole response, so its request is finished.
+    let response_b = tokio::time::timeout(WAIT, service.handle(list_tools()))
         .await
-        .unwrap()
-        .status();
-    assert!(status_b.is_success(), "request B got {status_b}");
+        .unwrap();
+    assert!(
+        response_b.status().is_success(),
+        "request B got {}",
+        response_b.status()
+    );
+    let body_b = tokio::time::timeout(
+        WAIT,
+        axum::body::to_bytes(Body::new(response_b.into_body()), 64 * 1024),
+    )
+    .await
+    .expect("request B's response did not end")
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body_b).contains("\"result\""),
+        "request B got no result"
+    );
     store.sessions.lock().unwrap().remove(SESSION);
     manager.resume.notify_one();
 
