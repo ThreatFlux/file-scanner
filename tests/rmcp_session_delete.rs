@@ -200,7 +200,10 @@ async fn a_restore_that_overlaps_a_delete_does_not_bring_the_session_back() {
     assert_eq!(delete_status, http::StatusCode::ACCEPTED);
 
     store.release_later_loads.notify_one();
-    tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    let read = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    // The waiting request learns that the session was deleted, not that the
+    // restore failed.
+    assert_eq!(read, http::StatusCode::NOT_FOUND);
 
     assert!(
         !has_session(&manager).await,
