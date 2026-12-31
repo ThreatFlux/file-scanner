@@ -208,18 +208,20 @@ where
                     .await
                 {
                     Ok(ServerResult::ListToolsResult(result)) => {
-                        if result.next_cursor.is_some() {
-                            self.tools_paginated.store(true, Ordering::Relaxed);
-                        }
-                        // If the wrapped handler has never paginated, reject
-                        // any cursor the client sent — it was not issued by
-                        // this handler. Otherwise an unissued cursor silently
-                        // drops routed items instead of returning -32602.
-                        // Once the handler has paginated at least once,
-                        // cursors are considered potentially valid (the
-                        // handler validates them).
+                        // If the wrapped handler had never paginated before
+                        // this request, reject any cursor the client sent — it
+                        // was not issued by this handler. Otherwise an unissued
+                        // cursor silently drops routed items instead of
+                        // returning -32602. The state is read before this
+                        // response is recorded, so a response cannot validate
+                        // its own incoming cursor. Once the handler has
+                        // paginated at least once, cursors are considered
+                        // potentially valid (the handler validates them).
                         if !first_page && !self.tools_paginated.load(Ordering::Relaxed) {
                             cursor_check?;
+                        }
+                        if result.next_cursor.is_some() {
+                            self.tools_paginated.store(true, Ordering::Relaxed);
                         }
                         result
                     }
@@ -277,18 +279,20 @@ where
                     .await
                 {
                     Ok(ServerResult::ListPromptsResult(result)) => {
-                        if result.next_cursor.is_some() {
-                            self.prompts_paginated.store(true, Ordering::Relaxed);
-                        }
-                        // If the wrapped handler has never paginated, reject
-                        // any cursor the client sent — it was not issued by
-                        // this handler. Otherwise an unissued cursor silently
-                        // drops routed items instead of returning -32602.
-                        // Once the handler has paginated at least once,
-                        // cursors are considered potentially valid (the
-                        // handler validates them).
+                        // If the wrapped handler had never paginated before
+                        // this request, reject any cursor the client sent — it
+                        // was not issued by this handler. Otherwise an unissued
+                        // cursor silently drops routed items instead of
+                        // returning -32602. The state is read before this
+                        // response is recorded, so a response cannot validate
+                        // its own incoming cursor. Once the handler has
+                        // paginated at least once, cursors are considered
+                        // potentially valid (the handler validates them).
                         if !first_page && !self.prompts_paginated.load(Ordering::Relaxed) {
                             cursor_check?;
+                        }
+                        if result.next_cursor.is_some() {
+                            self.prompts_paginated.store(true, Ordering::Relaxed);
                         }
                         result
                     }

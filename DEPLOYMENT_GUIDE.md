@@ -291,8 +291,9 @@ kubectl create secret generic file-scanner --from-literal=token="$(openssl rand 
 To read the token back for a client, run
 `kubectl get secret file-scanner -o jsonpath='{.data.token}' | base64 -d`.
 
-The example uses `:latest`; pin a release tag for production. Give each scanner a dedicated snapshot volume. The example allows 4 GiB of
-live copies on a 5 GiB volume. Size the volume and node storage for your workload and filesystem overhead.
+The example uses `:latest`; pin a release tag for production. Give each scanner a dedicated snapshot volume.
+The example allows 4 GiB of live copies on a 5 GiB volume. Size the volume and node storage for your workload
+and filesystem overhead.
 
 ```yaml
 apiVersion: apps/v1
