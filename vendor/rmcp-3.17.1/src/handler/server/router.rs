@@ -110,6 +110,20 @@ where
     }
 }
 
+/// Rejects a cursor when the wrapped handler had not paginated the list before
+/// the request was dispatched, because the handler cannot have issued it.
+fn reject_unissued_cursor(
+    first_page: bool,
+    paginated_before: bool,
+    cursor_check: Result<(), crate::ErrorData>,
+) -> Result<(), crate::ErrorData> {
+    if first_page || paginated_before {
+        Ok(())
+    } else {
+        cursor_check
+    }
+}
+
 impl<S> Service<RoleServer> for Router<S>
 where
     S: ServerHandler,
@@ -202,26 +216,27 @@ where
                 }
                 let cursor_check = reject_cursor(request.params.as_ref());
                 let first_page = cursor_check.is_ok();
+                // Read the pagination state before dispatch. Requests run
+                // concurrently, so a state read after the await could include
+                // a first page that finished while this request was suspended.
+                let paginated_before = self.tools_paginated.load(Ordering::Acquire);
                 let mut result = match self
                     .service
                     .handle_request(ClientRequest::ListToolsRequest(request), context)
                     .await
                 {
                     Ok(ServerResult::ListToolsResult(result)) => {
-                        // If the wrapped handler had never paginated before
-                        // this request, reject any cursor the client sent — it
-                        // was not issued by this handler. Otherwise an unissued
-                        // cursor silently drops routed items instead of
-                        // returning -32602. The state is read before this
-                        // response is recorded, so a response cannot validate
-                        // its own incoming cursor. Once the handler has
-                        // paginated at least once, cursors are considered
-                        // potentially valid (the handler validates them).
-                        if !first_page && !self.tools_paginated.load(Ordering::Relaxed) {
-                            cursor_check?;
-                        }
+                        // If the wrapped handler had not paginated before this
+                        // request was dispatched, reject any cursor the client
+                        // sent: this handler did not issue it. Otherwise an
+                        // unissued cursor silently drops routed items instead
+                        // of returning -32602. Neither this response nor a
+                        // concurrent one can validate this request's cursor.
+                        // Once the handler has paginated, cursors are treated
+                        // as potentially valid (the handler validates them).
+                        reject_unissued_cursor(first_page, paginated_before, cursor_check)?;
                         if result.next_cursor.is_some() {
-                            self.tools_paginated.store(true, Ordering::Relaxed);
+                            self.tools_paginated.store(true, Ordering::Release);
                         }
                         result
                     }
@@ -273,26 +288,27 @@ where
                 validate_request_meta(self, &context, false)?;
                 let cursor_check = reject_cursor(request.params.as_ref());
                 let first_page = cursor_check.is_ok();
+                // Read the pagination state before dispatch. Requests run
+                // concurrently, so a state read after the await could include
+                // a first page that finished while this request was suspended.
+                let paginated_before = self.prompts_paginated.load(Ordering::Acquire);
                 let mut result = match self
                     .service
                     .handle_request(ClientRequest::ListPromptsRequest(request), context)
                     .await
                 {
                     Ok(ServerResult::ListPromptsResult(result)) => {
-                        // If the wrapped handler had never paginated before
-                        // this request, reject any cursor the client sent — it
-                        // was not issued by this handler. Otherwise an unissued
-                        // cursor silently drops routed items instead of
-                        // returning -32602. The state is read before this
-                        // response is recorded, so a response cannot validate
-                        // its own incoming cursor. Once the handler has
-                        // paginated at least once, cursors are considered
-                        // potentially valid (the handler validates them).
-                        if !first_page && !self.prompts_paginated.load(Ordering::Relaxed) {
-                            cursor_check?;
-                        }
+                        // If the wrapped handler had not paginated before this
+                        // request was dispatched, reject any cursor the client
+                        // sent: this handler did not issue it. Otherwise an
+                        // unissued cursor silently drops routed items instead
+                        // of returning -32602. Neither this response nor a
+                        // concurrent one can validate this request's cursor.
+                        // Once the handler has paginated, cursors are treated
+                        // as potentially valid (the handler validates them).
+                        reject_unissued_cursor(first_page, paginated_before, cursor_check)?;
                         if result.next_cursor.is_some() {
-                            self.prompts_paginated.store(true, Ordering::Relaxed);
+                            self.prompts_paginated.store(true, Ordering::Release);
                         }
                         result
                     }

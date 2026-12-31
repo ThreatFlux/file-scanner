@@ -796,11 +796,51 @@
          }
      }
  
-@@ -208,19 +208,21 @@
+@@ -110,6 +110,20 @@
+     }
+ }
+ 
++/// Rejects a cursor when the wrapped handler had not paginated the list before
++/// the request was dispatched, because the handler cannot have issued it.
++fn reject_unissued_cursor(
++    first_page: bool,
++    paginated_before: bool,
++    cursor_check: Result<(), crate::ErrorData>,
++) -> Result<(), crate::ErrorData> {
++    if first_page || paginated_before {
++        Ok(())
++    } else {
++        cursor_check
++    }
++}
++
+ impl<S> Service<RoleServer> for Router<S>
+ where
+     S: ServerHandler,
+@@ -202,24 +216,27 @@
+                 }
+                 let cursor_check = reject_cursor(request.params.as_ref());
+                 let first_page = cursor_check.is_ok();
++                // Read the pagination state before dispatch. Requests run
++                // concurrently, so a state read after the await could include
++                // a first page that finished while this request was suspended.
++                let paginated_before = self.tools_paginated.load(Ordering::Acquire);
+                 let mut result = match self
+                     .service
+                     .handle_request(ClientRequest::ListToolsRequest(request), context)
                      .await
                  {
                      Ok(ServerResult::ListToolsResult(result)) => {
--                        if result.next_cursor.is_some() {
++                        // If the wrapped handler had not paginated before this
++                        // request was dispatched, reject any cursor the client
++                        // sent: this handler did not issue it. Otherwise an
++                        // unissued cursor silently drops routed items instead
++                        // of returning -32602. Neither this response nor a
++                        // concurrent one can validate this request's cursor.
++                        // Once the handler has paginated, cursors are treated
++                        // as potentially valid (the handler validates them).
++                        reject_unissued_cursor(first_page, paginated_before, cursor_check)?;
+                         if result.next_cursor.is_some() {
 -                            self.has_paginated.store(true, Ordering::Relaxed);
 -                        }
 -                        // If the wrapped handler has never paginated, reject
@@ -811,29 +851,35 @@
 -                        // cursors are considered potentially valid (the
 -                        // handler validates them).
 -                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
-+                        // If the wrapped handler had never paginated before
-+                        // this request, reject any cursor the client sent — it
-+                        // was not issued by this handler. Otherwise an unissued
-+                        // cursor silently drops routed items instead of
-+                        // returning -32602. The state is read before this
-+                        // response is recorded, so a response cannot validate
-+                        // its own incoming cursor. Once the handler has
-+                        // paginated at least once, cursors are considered
-+                        // potentially valid (the handler validates them).
-+                        if !first_page && !self.tools_paginated.load(Ordering::Relaxed) {
-                             cursor_check?;
+-                            cursor_check?;
++                            self.tools_paginated.store(true, Ordering::Release);
                          }
-+                        if result.next_cursor.is_some() {
-+                            self.tools_paginated.store(true, Ordering::Relaxed);
-+                        }
                          result
                      }
-                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
-@@ -277,19 +279,21 @@
+@@ -271,24 +288,27 @@
+                 validate_request_meta(self, &context, false)?;
+                 let cursor_check = reject_cursor(request.params.as_ref());
+                 let first_page = cursor_check.is_ok();
++                // Read the pagination state before dispatch. Requests run
++                // concurrently, so a state read after the await could include
++                // a first page that finished while this request was suspended.
++                let paginated_before = self.prompts_paginated.load(Ordering::Acquire);
+                 let mut result = match self
+                     .service
+                     .handle_request(ClientRequest::ListPromptsRequest(request), context)
                      .await
                  {
                      Ok(ServerResult::ListPromptsResult(result)) => {
--                        if result.next_cursor.is_some() {
++                        // If the wrapped handler had not paginated before this
++                        // request was dispatched, reject any cursor the client
++                        // sent: this handler did not issue it. Otherwise an
++                        // unissued cursor silently drops routed items instead
++                        // of returning -32602. Neither this response nor a
++                        // concurrent one can validate this request's cursor.
++                        // Once the handler has paginated, cursors are treated
++                        // as potentially valid (the handler validates them).
++                        reject_unissued_cursor(first_page, paginated_before, cursor_check)?;
+                         if result.next_cursor.is_some() {
 -                            self.has_paginated.store(true, Ordering::Relaxed);
 -                        }
 -                        // If the wrapped handler has never paginated, reject
@@ -844,24 +890,11 @@
 -                        // cursors are considered potentially valid (the
 -                        // handler validates them).
 -                        if !first_page && !self.has_paginated.load(Ordering::Relaxed) {
-+                        // If the wrapped handler had never paginated before
-+                        // this request, reject any cursor the client sent — it
-+                        // was not issued by this handler. Otherwise an unissued
-+                        // cursor silently drops routed items instead of
-+                        // returning -32602. The state is read before this
-+                        // response is recorded, so a response cannot validate
-+                        // its own incoming cursor. Once the handler has
-+                        // paginated at least once, cursors are considered
-+                        // potentially valid (the handler validates them).
-+                        if !first_page && !self.prompts_paginated.load(Ordering::Relaxed) {
-                             cursor_check?;
+-                            cursor_check?;
++                            self.prompts_paginated.store(true, Ordering::Release);
                          }
-+                        if result.next_cursor.is_some() {
-+                            self.prompts_paginated.store(true, Ordering::Relaxed);
-+                        }
                          result
                      }
-                     Err(error) if error.code == crate::model::ErrorCode::METHOD_NOT_FOUND => {
 --- a/src/model.rs
 +++ b/src/model.rs
 @@ -636,11 +636,91 @@
@@ -1010,17 +1043,6 @@
 -        Self::from_buffered_deserializer(deserializer)
 -    }
 -}
--
--impl<'de, Req, Resp, Noti> JsonRpcMessage<Req, Resp, Noti>
--where
--    Req: Deserialize<'de>,
--    Resp: Deserialize<'de>,
--    Noti: Deserialize<'de>,
--{
--    fn from_buffered_deserializer<D>(deserializer: D) -> Result<Self, D::Error>
--    where
--        D: serde::Deserializer<'de>,
--    {
 +        // Read error.code from the original JSON before untagged dispatch
 +        // can round it or erase the distinction between numbers and objects.
 +        // The remaining fields retain Serde's support for borrowed payloads.
@@ -1044,7 +1066,17 @@
 +            jsonrpc: JsonRpcVersion2_0,
 +            id: Option<RequestId>,
 +        }
-+
+ 
+-impl<'de, Req, Resp, Noti> JsonRpcMessage<Req, Resp, Noti>
+-where
+-    Req: Deserialize<'de>,
+-    Resp: Deserialize<'de>,
+-    Noti: Deserialize<'de>,
+-{
+-    fn from_buffered_deserializer<D>(deserializer: D) -> Result<Self, D::Error>
+-    where
+-        D: serde::Deserializer<'de>,
+-    {
          #[derive(Deserialize)]
          #[serde(untagged, expecting = "unrecognized JSON-RPC message")]
          enum Message<Req, Resp, Noti> {
@@ -1053,16 +1085,14 @@
                  >,
              ),
 -            Error(ShapeCheckedMessage<JsonRpcError, { JsonRpcMessageShape::Error as u8 }>),
--        }
--
++            Error(ShapeCheckedMessage<ErrorHeader, { JsonRpcMessageShape::Error as u8 }>),
+         }
+ 
 -        match Message::deserialize(deserializer)? {
 -            Message::Request(checked) => Ok(Self::Request(checked.message)),
 -            Message::Response(checked) => Ok(Self::Response(checked.message)),
 -            Message::Notification(checked) => Ok(Self::Notification(checked.message)),
 -            Message::Error(checked) => Ok(Self::Error(checked.message)),
-+            Error(ShapeCheckedMessage<ErrorHeader, { JsonRpcMessageShape::Error as u8 }>),
-+        }
-+
 +        let envelope = Envelope::<Message<Req, Resp, Noti>>::deserialize(deserializer)?;
 +        match (envelope.fields, envelope.error) {
 +            (Message::Request(checked), None) => Ok(Self::Request(checked.message)),

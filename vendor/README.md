@@ -19,7 +19,7 @@ The crates' own lockfiles, original manifests, VCS metadata, integration tests a
 - License: [Apache-2.0](rmcp-3.17.1/LICENSE). The container image includes it as `LICENSE.rmcp`.
 
 The [local patch](rmcp-3.17.1.patch) disables the Git-hook installer, removes entries for omitted upstream
-integration tests, separates the tool and prompt pagination flags and reads each one before a response can set it,
+integration tests, separates the tool and prompt pagination flags and reads each one before the request is dispatched,
 checks JSON-RPC error codes against the original decimal digits, and preserves the scanner's diagnostic when an
 initialized notification precedes initialization. The
 message envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol
