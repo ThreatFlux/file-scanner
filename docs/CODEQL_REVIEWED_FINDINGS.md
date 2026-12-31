@@ -37,8 +37,9 @@ each finding. `scripts/codeql-reviewed-findings.py` applies it after the analysi
 - A missing `endLine` counts as `startLine`, as [SARIF 2.1.0 section 3.30.7][region-default] requires. CodeQL omits
   the value for single-line results.
 - The script first checks the YARA-X and Wasmtime versions, the hashes of the reviewed call path, and an inventory of
-  every Rust file that mentions one of the review tokens (`thumbprint`, `pearson_hash`, `Certificate` and similar). If
-  anything changed, the job fails and nothing is filtered.
+  every Rust file that mentions one of the review tokens (`thumbprint`, `pearson_hash`, `Certificate` and similar). It
+  also compares the recorded YARA-X archive hash and upstream commit with `vendor/README.md`. If anything changed, the
+  job fails and nothing is filtered.
 - The raw analysis, an annotated copy and a report are kept as a workflow artifact. No rule or directory is excluded,
   and no alert is dismissed through the API.
 
@@ -57,8 +58,9 @@ The token inventory also covers first-party files, such as `src/signature.rs` an
    TLSH value in a security decision.
 2. For a new YARA-X version, compare the reviewed files with the previous version and take the new regions from a
    fresh CodeQL run. Findings that no longer match stay in the upload until they are reviewed.
-3. Update the hashes in `.github/codeql-reviewed-findings.json` and `POLICY_DIGEST` in
-   `scripts/codeql-reviewed-findings.py`, and say in the commit message what was reviewed.
+3. Update the hashes in `.github/codeql-reviewed-findings.json`, and for a new YARA-X version also the archive hash and
+   commit under `vendor`. Then update `POLICY_DIGEST` in `scripts/codeql-reviewed-findings.py`, and say in the commit
+   message what was reviewed.
 
 The `historical_*` entries in the policy and the SARIF files in `scripts/` record earlier reviews. They are inactive
 and serve the regression tests.

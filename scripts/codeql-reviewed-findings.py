@@ -13,7 +13,7 @@ import sys
 import tomllib
 
 
-POLICY_DIGEST = "f77aebbaa3c620efef50f65d50e9a6504641f38f73b8e7b952d39c64df480910"
+POLICY_DIGEST = "d2ac9cd3636c755a27052e37e87ed3445044fdcd06d7e54a9472b80c62b95c6f"
 SOURCE_TOKENS = (
     "thumbprint", "pearson_hash", "TlshBuilder", "Certificate",
     "CertificateChain", "AuthenticodeSignature", "X509CertificateParser",
@@ -82,6 +82,17 @@ def check_dependency_graph(root, policy):
         raise ReviewError("Reviewed vendored Wasmtime requirement changed")
 
 
+def check_vendor_record(root, policy):
+    """The lockfile has no checksum for a path crate, so compare with the archive that vendor/README.md records."""
+    vendor = policy["vendor"]
+    archive = (f"https://static.crates.io/crates/{vendor['name']}/{vendor['name']}-{vendor['version']}.crate), "
+               f"SHA-256 `{vendor['published_crate_sha256']}`, from ")
+    text = " ".join((root / "vendor/README.md").read_text().split())
+    _, found, rest = text.partition(archive)
+    if not found or f"/tree/{vendor['upstream_commit']}/" not in rest.split(")", 1)[0]:
+        raise ReviewError("Reviewed YARA-X archive hash or commit differs from vendor/README.md")
+
+
 def check_sources(root, policy):
     actual = source_inventory(root)
     expected = policy["token_source_inventory"]
@@ -93,6 +104,7 @@ def check_sources(root, policy):
         if file_digest(root / relative) != digest:
             raise ReviewError("Reviewed verification call path changed: " + relative)
     check_dependency_graph(root, policy)
+    check_vendor_record(root, policy)
 
 
 def normalized_region(region):

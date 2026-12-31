@@ -349,8 +349,8 @@
   "vendor": {
     "name": "yara-x",
     "path": "vendor/yara-x-1.25.0",
-    "published_crate_sha256": "46490aa1d13df1247f106e9620f4221fc8a13b351a9aeef5a34a9b0eaafd78cb",
-    "upstream_commit": "ff2052503a06d660e71fb5acac4d4c43334c4b86",
+    "published_crate_sha256": "d30e5eb248d64f2aa48286bfdcfeca2510d090c57ee9a874c80165cbce9289a6",
+    "upstream_commit": "ae2d36586f36726d268d634437ec23c701d941f2",
     "version": "1.25.0"
   },
   "historical_yara_121_native": {
