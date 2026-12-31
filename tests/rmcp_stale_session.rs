@@ -52,6 +52,11 @@ struct MemoryStore {
     /// When set to N, the Nth load returns the session and then removes it,
     /// as if a DELETE finished right after that restore read the store.
     remove_after_load: AtomicUsize,
+    /// When set to N, the Nth load finds the session expired and is held
+    /// until `release_load`.
+    expire_and_hold_load: AtomicUsize,
+    load_held: Notify,
+    release_load: Notify,
 }
 
 impl MemoryStore {
@@ -69,6 +74,11 @@ impl SessionStore for MemoryStore {
     {
         Box::pin(async move {
             let load = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            if load == self.expire_and_hold_load.load(Ordering::SeqCst) {
+                self.sessions.lock().unwrap().remove(id);
+                self.load_held.notify_one();
+                self.release_load.notified().await;
+            }
             let mut sessions = self.sessions.lock().unwrap();
             let state = sessions.get(id).cloned();
             if load == self.remove_after_load.load(Ordering::SeqCst) {
@@ -120,6 +130,9 @@ struct DelayedCleanup {
     release_cleanup_after_restore: AtomicUsize,
     /// When set to N, the Nth and later `has_session` lookups never return.
     stall_has_session_from: AtomicUsize,
+    /// Number of stream requests left that fail as if the worker were gone,
+    /// although it is live.
+    failing_streams: AtomicUsize,
     /// Terminate the session's worker just before the next stream is created,
     /// as if it ended between the restore and the operation.
     terminate_before_stream: AtomicBool,
@@ -135,6 +148,7 @@ impl DelayedCleanup {
             restore_calls: AtomicUsize::new(0),
             release_cleanup_after_restore: AtomicUsize::new(0),
             stall_has_session_from: AtomicUsize::new(0),
+            failing_streams: AtomicUsize::new(0),
             terminate_before_stream: AtomicBool::new(false),
         }
     }
@@ -193,6 +207,13 @@ impl SessionManager for DelayedCleanup {
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
         if self.terminate_before_stream.swap(false, Ordering::SeqCst) {
             self.terminate_worker(id).await;
+        }
+        if self
+            .failing_streams
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(LocalSessionManagerError::SessionNotFound(id.clone()));
         }
         self.inner.create_stream(id, message).await
     }
@@ -436,4 +457,47 @@ async fn the_final_check_does_not_restore_a_third_time() {
     let id: SessionId = SESSION.into();
     assert!(!manager.has_session(&id).await.unwrap());
     assert!(store.has_session());
+}
+
+#[tokio::test]
+async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_state_expired() {
+    let (service, manager, store) = stored_session();
+    let first = service.handle(list_tools()).await.status();
+    assert!(first.is_success(), "the first restore failed with {first}");
+
+    // Request A finds its worker gone three times, although the worker is
+    // live, so it restores twice and then makes its final store lookup, load
+    // 4 (load 1 was the first restore). That lookup finds the saved state
+    // expired and is held.
+    manager.failing_streams.store(3, Ordering::SeqCst);
+    store.expire_and_hold_load.store(4, Ordering::SeqCst);
+    let request_a = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::timeout(WAIT, store.load_held.notified())
+        .await
+        .expect("the final lookup did not start");
+
+    // Request B finds the live worker and waits on A's lookup.
+    let request_b = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.release_load.notify_one();
+
+    let status_a = tokio::time::timeout(WAIT, request_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status_a, http::StatusCode::NOT_FOUND);
+    let status_b = tokio::time::timeout(WAIT, request_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status_b.is_success(),
+        "the request with a live worker got {status_b}"
+    );
 }

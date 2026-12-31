@@ -18,16 +18,17 @@ The crates' own lockfiles, original manifests, VCS metadata, integration tests a
   [upstream commit `07b4ea9`](https://github.com/modelcontextprotocol/rust-sdk/tree/07b4ea9142046aa33d202ec3bc5a86ab64b606ce/crates/rmcp).
 - License: [Apache-2.0](rmcp-3.17.1/LICENSE). The container image includes it as `LICENSE.rmcp`.
 
-The [local patch](rmcp-3.17.1.patch) disables the Git-hook installer, removes entries for omitted upstream
-integration tests, separates the tool and prompt pagination flags and reads each one before the request is dispatched,
-checks JSON-RPC error codes against the original decimal digits, preserves the scanner's diagnostic when an
-initialized notification precedes initialization, holds a session against store restores while a DELETE removes it
-and reports a failed store delete to the DELETE and to requests waiting on it, and waits for a terminated worker's
-handle to be removed, for at most a second, before restoring its session again, answering 503 with `Retry-After` if
-it stays and the store still holds the session, or 404 if it does not. That last store check starts no worker. The
-message envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol to
-validate the original JSON number. If an outer untagged wrapper has already buffered the message, only integer tokens
-are accepted.
+The [local patch](rmcp-3.17.1.patch) disables the Git-hook installer, removes entries for omitted upstream integration
+tests, separates the tool and prompt pagination flags and reads each one before the request is dispatched, checks
+JSON-RPC error codes against the original decimal digits, preserves the scanner's diagnostic when an initialized
+notification precedes initialization, holds a session against store restores while a DELETE removes it and reports a
+failed store delete to the DELETE and to requests waiting on it, and waits for a terminated worker's handle to be
+removed, for at most a second, before restoring its session again, answering 503 with `Retry-After` if it stays and the
+store still holds the session, or 404 if it does not. That last store check reads the store itself, also after joining
+another request's restore, and starts no worker; a request with a live worker that waited on it still uses that worker,
+even if the check found nothing. The message envelope decodes the error before untagged dispatch, and `ErrorCode` uses
+serde_json's `raw_value` protocol to validate the original JSON number. If an outer untagged wrapper has already
+buffered the message, only integer tokens are accepted.
 
 Chrono is optional upstream, and the scanner leaves it out by disabling the default features.
 

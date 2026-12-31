@@ -254,8 +254,9 @@ enum RestoreStatus {
     Failed,
     /// A DELETE that held the session failed before removing it.
     DeleteFailed,
-    /// The holder only checked that the store still holds the session and
-    /// started no worker; a waiting request makes its own attempt.
+    /// The holder only looked the session up in the store and started no
+    /// worker. Whatever it found, this is not a deletion: a waiting request
+    /// goes on with its own operation or lookup.
     Checked,
 }
 
@@ -2142,7 +2143,10 @@ where
     /// Whether the session store still holds `session_id`, checked under the
     /// same `pending_restores` coordination as a restore, so the check waits
     /// for a restore or DELETE in flight. Unlike a restore, it never asks the
-    /// session manager for a worker.
+    /// session manager for a worker. It always reads the store itself, also
+    /// after joining a restore that succeeded, because that restore may have
+    /// read the state before it expired. It publishes `Checked` even when
+    /// the state is gone, so a waiter with a live worker still tries it.
     async fn session_still_stored(&self, session_id: &SessionId) -> Result<bool, std::io::Error> {
         let (Some(pending_restores), Some(store)) =
             (&self.pending_restores, &self.config.session_store)
@@ -2152,29 +2156,24 @@ where
         while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
             return match result {
-                Some(RestoreStatus::Available) => Ok(true),
                 Some(RestoreStatus::Missing) => Ok(false),
-                Some(RestoreStatus::Checked) => continue,
+                Some(RestoreStatus::Available | RestoreStatus::Checked) => continue,
                 Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                     Err(status.wait_error())
                 }
                 None => Err(RestoreStatus::Failed.wait_error()),
             };
         }
-        let mut guard = PendingRestoreGuard {
+        let _guard = PendingRestoreGuard {
             pending_restores,
             session_id,
             result: RestoreStatus::Checked,
         };
-        let stored = store
+        Ok(store
             .load(session_id.as_ref())
             .await
             .map_err(std::io::Error::other)?
-            .is_some();
-        if !stored {
-            guard.result = RestoreStatus::Missing;
-        }
-        Ok(stored)
+            .is_some())
     }
 
     /// Hold `session_id`'s entry in `pending_restores` for a DELETE.

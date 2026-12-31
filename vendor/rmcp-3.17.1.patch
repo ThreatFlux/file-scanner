@@ -1141,7 +1141,7 @@
      }
 --- a/src/transport/streamable_http_server/tower.rs
 +++ b/src/transport/streamable_http_server/tower.rs
-@@ -220,12 +220,53 @@
+@@ -220,12 +220,54 @@
          .expect("valid response")
  }
  
@@ -1179,8 +1179,9 @@
      Failed,
 +    /// A DELETE that held the session failed before removing it.
 +    DeleteFailed,
-+    /// The holder only checked that the store still holds the session and
-+    /// started no worker; a waiting request makes its own attempt.
++    /// The holder only looked the session up in the store and started no
++    /// worker. Whatever it found, this is not a deletion: a waiting request
++    /// goes on with its own operation or lookup.
 +    Checked,
 +}
 +
@@ -1195,7 +1196,7 @@
  }
  
  type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
-@@ -1626,7 +1667,8 @@
+@@ -1626,7 +1668,8 @@
      }
  }
  
@@ -1205,7 +1206,7 @@
  ///
  /// Ensures the `pending_restores` map entry is always cleaned up — even when
  /// the future is cancelled mid-await.
-@@ -1949,26 +1991,17 @@
+@@ -1949,26 +1992,17 @@
          };
  
          // Only hold the lock while registering or joining a restore.
@@ -1238,7 +1239,7 @@
              };
          }
  
-@@ -2088,6 +2121,97 @@
+@@ -2088,6 +2122,95 @@
          Ok(true)
      }
  
@@ -1263,7 +1264,10 @@
 +    /// Whether the session store still holds `session_id`, checked under the
 +    /// same `pending_restores` coordination as a restore, so the check waits
 +    /// for a restore or DELETE in flight. Unlike a restore, it never asks the
-+    /// session manager for a worker.
++    /// session manager for a worker. It always reads the store itself, also
++    /// after joining a restore that succeeded, because that restore may have
++    /// read the state before it expired. It publishes `Checked` even when
++    /// the state is gone, so a waiter with a live worker still tries it.
 +    async fn session_still_stored(&self, session_id: &SessionId) -> Result<bool, std::io::Error> {
 +        let (Some(pending_restores), Some(store)) =
 +            (&self.pending_restores, &self.config.session_store)
@@ -1273,29 +1277,24 @@
 +        while let Some(mut rx) = Self::register_or_join(pending_restores, session_id) {
 +            let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
 +            return match result {
-+                Some(RestoreStatus::Available) => Ok(true),
 +                Some(RestoreStatus::Missing) => Ok(false),
-+                Some(RestoreStatus::Checked) => continue,
++                Some(RestoreStatus::Available | RestoreStatus::Checked) => continue,
 +                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
 +                    Err(status.wait_error())
 +                }
 +                None => Err(RestoreStatus::Failed.wait_error()),
 +            };
 +        }
-+        let mut guard = PendingRestoreGuard {
++        let _guard = PendingRestoreGuard {
 +            pending_restores,
 +            session_id,
 +            result: RestoreStatus::Checked,
 +        };
-+        let stored = store
++        Ok(store
 +            .load(session_id.as_ref())
 +            .await
 +            .map_err(std::io::Error::other)?
-+            .is_some();
-+        if !stored {
-+            guard.result = RestoreStatus::Missing;
-+        }
-+        Ok(stored)
++            .is_some())
 +    }
 +
 +    /// Hold `session_id`'s entry in `pending_restores` for a DELETE.
@@ -1336,7 +1335,7 @@
      /// Wait for any in-flight restore of `session_id` to finish.
      ///
      /// Returns `None` when no restore is currently in progress. The mutex is
-@@ -2120,12 +2244,11 @@
+@@ -2120,12 +2243,11 @@
      /// changing the `SessionManager` trait contract.
      async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
          match self.wait_for_pending_restore(session_id).await {
@@ -1353,7 +1352,7 @@
          }
      }
  
-@@ -2137,7 +2260,9 @@
+@@ -2137,7 +2259,9 @@
          if self
              .try_restore_from_store(session_id, parts)
              .await
@@ -1364,7 +1363,7 @@
          {
              Ok(())
          } else {
-@@ -2146,7 +2271,20 @@
+@@ -2146,7 +2270,20 @@
      }
  
      /// The session can close between the presence check and the operation.
@@ -1386,7 +1385,7 @@
      async fn with_session_retry<I, T, F>(
          &self,
          session_id: &SessionId,
-@@ -2160,20 +2298,63 @@
+@@ -2160,20 +2297,63 @@
          I: Clone,
          F: Future<Output = Result<T, M::Error>>,
      {
@@ -1453,7 +1452,7 @@
      pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
      where
          B: Body + Send + 'static,
-@@ -2731,10 +2912,18 @@
+@@ -2731,10 +2911,18 @@
          let Some(session_id) = session_id else {
              return Ok(session_id_required_response());
          };
@@ -1476,7 +1475,7 @@
          // check if session exists
          let has_session = self
              .session_manager
-@@ -2753,24 +2942,32 @@
+@@ -2753,24 +2941,32 @@
                  None => false,
              };
              if !in_store {
