@@ -44,6 +44,11 @@ GitHub Release as the `threatflux-automation` GitHub App
 (`TF_AUTOMATION_APP_ID` / `TF_AUTOMATION_APP_PRIVATE_KEY`). Because the App
 pushes the tag, the tag push itself starts `release.yml` and `docker.yml`.
 
+The release notes list those commits. Only when the tag has no GitHub Release
+yet, such as for a manual run, does `release.yml` write them: from the
+`CHANGELOG.md` section of that version, or as GitHub's generated list of merged
+pull requests when there is no such section.
+
 To rehearse a release without creating anything:
 
 ```bash
