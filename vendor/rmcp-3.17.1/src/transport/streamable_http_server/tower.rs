@@ -1626,7 +1626,8 @@ where
     }
 }
 
-/// Guard used inside [`StreamableHttpService::try_restore_from_store`].
+/// Guard used inside [`StreamableHttpService::try_restore_from_store`] and while
+/// a DELETE holds the session (see `reserve_session_for_delete`).
 ///
 /// Ensures the `pending_restores` map entry is always cleaned up — even when
 /// the future is cancelled mid-await.
@@ -2086,6 +2087,41 @@ where
             "session restored from external store"
         );
         Ok(true)
+    }
+
+    /// Hold `session_id`'s entry in `pending_restores` for a DELETE.
+    ///
+    /// Waits for any restore already in flight, then registers the entry so
+    /// that a restore starting later waits for the deletion and receives the
+    /// guard's result instead of loading from the store. Returns `None` when
+    /// no session store is configured, because nothing can be restored then.
+    async fn reserve_session_for_delete<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> Option<PendingRestoreGuard<'a>> {
+        let pending_restores = self.pending_restores.as_ref()?;
+        loop {
+            let waiter = {
+                let mut pending = pending_restores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match pending.entry(session_id.clone()) {
+                    Entry::Occupied(entry) => entry.get().subscribe(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(RestoreResultSender::new(None));
+                        return Some(PendingRestoreGuard {
+                            pending_restores,
+                            session_id,
+                            result: RestoreStatus::Failed,
+                        });
+                    }
+                }
+            };
+            let mut waiter = waiter;
+            // The holder removes its entry before it wakes waiters, so the
+            // next pass finds the slot free or held by a newer request.
+            let _ = waiter.wait_for(Option::is_some).await;
+        }
     }
 
     /// Wait for any in-flight restore of `session_id` to finish.
@@ -2731,10 +2767,11 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
-        // Serialize with any restore already in flight before checking
-        // `has_session`, avoiding a mid-handshake Close or deleting from
-        // `session_store` ahead of an in-flight insert.
-        let _ = self.wait_for_pending_restore(&session_id).await;
+        // Reserve the session against restores for the whole deletion. This
+        // waits for a restore already in flight, and a restore that starts
+        // later waits here and then reports the session missing, so it cannot
+        // reinstall state loaded from `session_store` before the delete below.
+        let mut reservation = self.reserve_session_for_delete(&session_id).await;
         // check if session exists
         let has_session = self
             .session_manager
@@ -2753,6 +2790,9 @@ where
                 None => false,
             };
             if !in_store {
+                if let Some(reservation) = reservation.as_mut() {
+                    reservation.result = RestoreStatus::Missing;
+                }
                 // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
                 return Ok(session_not_found_response());
             }
@@ -2771,6 +2811,10 @@ where
                 tracing::warn!("Failed to delete session {} from store: {e}", session_id);
             });
         }
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.result = RestoreStatus::Missing;
+        }
+        drop(reservation);
         Ok(accepted_response())
     }
 
