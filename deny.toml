@@ -5,6 +5,8 @@
 targets = []
 
 [advisories]
+# Preserve coverage of transitive dependencies across cargo-deny upgrades.
+unmaintained = "all"
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = []

@@ -148,8 +148,8 @@ benchmark compilation, MSRV, audit, dependency policy, and every workflow file.
 Tests and timeouts propagate failure; no integration failures are suppressed.
 
 Install actionlint 1.7.12 and yamllint 1.38.0 before the workflow gate. Tool paths
-can be supplied through `ACTIONLINT_BIN` and `YAMLLINT_BIN`. Cargo audit 0.22.2
-and cargo-deny 0.20.2 are the pinned security tools used by CI.
+can be supplied through `ACTIONLINT_BIN` and `YAMLLINT_BIN`. Cargo audit 0.23.0
+and cargo-deny 0.22.3 are the pinned security tools used by CI.
 
 The optional `.pre-commit-config.yaml` adds file validation and extra Rust checks
 with the pre-commit framework. Install it with `uv tool install pre-commit`, then
