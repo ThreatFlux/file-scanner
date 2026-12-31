@@ -1125,7 +1125,39 @@
                      notification = ?notification.notification,
 --- a/src/transport/streamable_http_server/tower.rs
 +++ b/src/transport/streamable_http_server/tower.rs
-@@ -1626,7 +1626,8 @@
+@@ -220,6 +220,31 @@
+         .expect("valid response")
+ }
+ 
++/// The session's saved state exists, but no live worker could be confirmed
++/// for it yet, for example while a terminated worker awaits cleanup. The
++/// client may retry the request.
++fn session_unavailable_response() -> BoxResponse {
++    Response::builder()
++        .status(http::StatusCode::SERVICE_UNAVAILABLE)
++        .header(http::header::RETRY_AFTER, "1")
++        .body(
++            Full::new(Bytes::from(
++                "Service Unavailable: Session is being restored, retry",
++            ))
++            .boxed(),
++        )
++        .expect("valid response")
++}
++
++/// How many times an operation that found its session's worker gone may
++/// restore the session and try again.
++const MAX_SESSION_RESTORES: usize = 2;
++
++/// How long a second restore waits for a terminated worker's handle to be
++/// removed before it gives up and asks the client to retry.
++const STALE_SESSION_REMOVAL_WAIT: Duration = Duration::from_secs(1);
++const STALE_SESSION_REMOVAL_POLL: Duration = Duration::from_millis(20);
++
+ /// A failed restore must not tell waiting clients that their session expired.
+ #[derive(Clone, Copy)]
+ enum RestoreStatus {
+@@ -1626,7 +1651,8 @@
      }
  }
  
@@ -1135,7 +1167,7 @@
  ///
  /// Ensures the `pending_restores` map entry is always cleaned up — even when
  /// the future is cancelled mid-await.
-@@ -2088,6 +2089,41 @@
+@@ -2088,6 +2114,41 @@
          Ok(true)
      }
  
@@ -1177,7 +1209,69 @@
      /// Wait for any in-flight restore of `session_id` to finish.
      ///
      /// Returns `None` when no restore is currently in progress. The mutex is
-@@ -2731,10 +2767,18 @@
+@@ -2147,6 +2208,14 @@
+ 
+     /// The session can close between the presence check and the operation.
+     /// If the check already triggered a restore, don't try another one.
++    ///
++    /// A restore can find the terminated worker's handle still in the session
++    /// manager, because the worker removes it when its own task ends. The
++    /// restore then reports the session available and the retry reaches the
++    /// same dead worker. Before the second restore, wait for that handle to be
++    /// removed so the restore starts a new worker. If the operation still
++    /// finds the worker gone, the saved state exists but no live worker could
++    /// be confirmed, so the client gets a retryable 503, not a 404.
+     async fn with_session_retry<I, T, F>(
+         &self,
+         session_id: &SessionId,
+@@ -2160,20 +2229,43 @@
+         I: Clone,
+         F: Future<Output = Result<T, M::Error>>,
+     {
+-        let mut retry = (was_present_at_check && self.config.session_store.is_some())
++        let saved = (was_present_at_check && self.config.session_store.is_some())
+             .then(|| (input.clone(), parts.clone()));
++        let mut restores = 0;
+         loop {
+             match run(input, parts).await {
+                 Ok(value) => return Ok(value),
+                 Err(error) if self.session_manager.is_session_gone(&error) => {
+-                    (input, parts) = retry.take().ok_or_else(session_not_found_response)?;
+-                    self.restore_or_not_found(session_id, &parts).await?;
++                    let Some((saved_input, saved_parts)) = &saved else {
++                        return Err(session_not_found_response().into());
++                    };
++                    if restores == MAX_SESSION_RESTORES {
++                        return Err(session_unavailable_response().into());
++                    }
++                    if restores > 0 {
++                        self.wait_for_stale_session_removal(session_id).await;
++                    }
++                    self.restore_or_not_found(session_id, saved_parts).await?;
++                    restores += 1;
++                    (input, parts) = (saved_input.clone(), saved_parts.clone());
+                 }
+                 Err(error) => return Err(internal_error_response(context)(error).into()),
+             }
+         }
+     }
+ 
++    /// Wait, for a bounded time, until the session manager no longer lists
++    /// the session, so that a following restore replaces a terminated worker
++    /// instead of reporting its stale handle as present.
++    async fn wait_for_stale_session_removal(&self, session_id: &SessionId) {
++        let deadline = tokio::time::Instant::now() + STALE_SESSION_REMOVAL_WAIT;
++        while matches!(self.session_manager.has_session(session_id).await, Ok(true))
++            && tokio::time::Instant::now() < deadline
++        {
++            tokio::time::sleep(STALE_SESSION_REMOVAL_POLL).await;
++        }
++    }
++
+     pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
+     where
+         B: Body + Send + 'static,
+@@ -2731,10 +2823,18 @@
          let Some(session_id) = session_id else {
              return Ok(session_id_required_response());
          };
@@ -1200,7 +1294,7 @@
          // check if session exists
          let has_session = self
              .session_manager
-@@ -2753,24 +2797,32 @@
+@@ -2753,24 +2853,32 @@
                  None => false,
              };
              if !in_store {

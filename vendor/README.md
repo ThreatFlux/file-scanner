@@ -21,11 +21,11 @@ The crates' own lockfiles, original manifests, VCS metadata, integration tests a
 The [local patch](rmcp-3.17.1.patch) disables the Git-hook installer, removes entries for omitted upstream
 integration tests, separates the tool and prompt pagination flags and reads each one before the request is dispatched,
 checks JSON-RPC error codes against the original decimal digits, preserves the scanner's diagnostic when an
-initialized notification precedes initialization, and holds a session against store restores while a DELETE removes
-it. The
-message envelope decodes the error before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol
-to validate the original JSON number. If an outer untagged wrapper has already buffered the message, only integer
-tokens are accepted.
+initialized notification precedes initialization, holds a session against store restores while a DELETE removes it
+and reports a failed store delete, and waits for a terminated worker's handle to be removed before restoring its
+session again, answering 503 with `Retry-After` if it stays. The message envelope decodes the error before untagged
+dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol to validate the original JSON number. If an outer
+untagged wrapper has already buffered the message, only integer tokens are accepted.
 
 Chrono is optional upstream, and the scanner leaves it out by disabling the default features.
 

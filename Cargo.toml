@@ -119,6 +119,8 @@ dunce = "1.0.5"
 tokio-test = "0.4.6"
 wiremock = "0.6.5"
 once_cell = "1.21.4"
+# `Stream` for a test session manager that wraps the local one.
+futures-core = "0.3.34"
 
 [workspace.metadata.docs]
 # Workspace-wide documentation configuration
@@ -281,6 +283,7 @@ tokio-test = { workspace = true }
 reqwest = { workspace = true }
 wiremock = { workspace = true }
 once_cell = { workspace = true }
+futures-core = { workspace = true }
 
 [[bench]]
 name = "hash_benchmark"
