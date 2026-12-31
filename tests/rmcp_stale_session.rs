@@ -271,6 +271,16 @@ fn list_tools() -> http::Request<Body> {
         .unwrap()
 }
 
+fn delete() -> http::Request<Body> {
+    http::Request::builder()
+        .method("DELETE")
+        .uri("http://localhost/mcp")
+        .header(http::header::HOST, "localhost")
+        .header("Mcp-Session-Id", SESSION)
+        .body(Body::empty())
+        .unwrap()
+}
+
 /// The response asks the client to retry later, without claiming that a
 /// restore is in progress.
 async fn assert_retryable(
@@ -500,4 +510,76 @@ async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_s
         status_b.is_success(),
         "the request with a live worker got {status_b}"
     );
+}
+
+#[tokio::test]
+async fn a_request_with_a_live_worker_is_served_while_a_restore_finds_the_state_expired() {
+    let (service, manager, store) = stored_session();
+    let first = service.handle(list_tools()).await.status();
+    assert!(first.is_success(), "the first restore failed with {first}");
+
+    // Request A finds its worker gone once, although the worker is live, and
+    // restores. That restore's load, load 2 (load 1 was the first restore),
+    // finds the saved state expired and is held.
+    manager.failing_streams.store(1, Ordering::SeqCst);
+    store.expire_and_hold_load.store(2, Ordering::SeqCst);
+    let request_a = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::timeout(WAIT, store.load_held.notified())
+        .await
+        .expect("the restore did not start");
+
+    // Request B finds the live worker and waits on A's restore.
+    let request_b = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.release_load.notify_one();
+
+    let status_a = tokio::time::timeout(WAIT, request_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status_a, http::StatusCode::NOT_FOUND);
+    let status_b = tokio::time::timeout(WAIT, request_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status_b.is_success(),
+        "the request with a live worker got {status_b}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_with_a_live_worker_waiting_on_a_delete_gets_not_found() {
+    let (service, manager, _store) = stored_session();
+    let first = service.handle(list_tools()).await.status();
+    assert!(first.is_success(), "the first restore failed with {first}");
+
+    // The DELETE holds the session and stops while it closes the worker,
+    // before the handle is removed.
+    let deleting = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(delete()).await.status() }
+    });
+    tokio::time::timeout(WAIT, manager.cleanup_started.notified())
+        .await
+        .expect("the DELETE did not start closing the session");
+
+    // A request still finds the worker listed and waits on the DELETE.
+    let reader = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    manager.gate.send_replace(true);
+
+    let delete_status = tokio::time::timeout(WAIT, deleting).await.unwrap().unwrap();
+    assert_eq!(delete_status, http::StatusCode::ACCEPTED);
+    let status = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
+    assert_eq!(status, http::StatusCode::NOT_FOUND);
 }

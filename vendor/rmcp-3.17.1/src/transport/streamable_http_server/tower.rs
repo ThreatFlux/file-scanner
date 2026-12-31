@@ -250,7 +250,12 @@ const STALE_SESSION_REMOVAL_POLL: Duration = Duration::from_millis(20);
 #[derive(Clone, Copy)]
 enum RestoreStatus {
     Available,
+    /// A DELETE removed the session, or found it absent.
     Missing,
+    /// A restore found no saved state, or the session manager cannot
+    /// restore. This is not a deletion: a waiting request that already has a
+    /// live worker still uses it.
+    NotRestored,
     Failed,
     /// A DELETE that held the session failed before removing it.
     DeleteFailed,
@@ -1996,7 +2001,7 @@ where
             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
             return match result {
                 Some(RestoreStatus::Available) => Ok(true),
-                Some(RestoreStatus::Missing) => Ok(false),
+                Some(RestoreStatus::Missing | RestoreStatus::NotRestored) => Ok(false),
                 // The holder started no worker, so try again.
                 Some(RestoreStatus::Checked) => continue,
                 Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
@@ -2016,7 +2021,7 @@ where
         let state = match store.load(session_id.as_ref()).await {
             Ok(Some(s)) => s,
             Ok(None) => {
-                guard.result = RestoreStatus::Missing;
+                guard.result = RestoreStatus::NotRestored;
                 return Ok(false);
             }
             Err(e) => {
@@ -2045,7 +2050,7 @@ where
                 return Ok(true);
             }
             Ok(RestoreOutcome::NotSupported) => {
-                guard.result = RestoreStatus::Missing;
+                guard.result = RestoreStatus::NotRestored;
                 return Ok(false);
             }
             Err(e) => {
@@ -2157,7 +2162,9 @@ where
             let result = rx.wait_for(Option::is_some).await.ok().and_then(|r| *r);
             return match result {
                 Some(RestoreStatus::Missing) => Ok(false),
-                Some(RestoreStatus::Available | RestoreStatus::Checked) => continue,
+                Some(
+                    RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
+                ) => continue,
                 Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                     Err(status.wait_error())
                 }
@@ -2243,7 +2250,11 @@ where
     /// changing the `SessionManager` trait contract.
     async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
         match self.wait_for_pending_restore(session_id).await {
-            None | Some(RestoreStatus::Available | RestoreStatus::Checked) => Ok(()),
+            // Only a DELETE makes a request with a live worker give up.
+            None
+            | Some(
+                RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
+            ) => Ok(()),
             Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
             Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                 Err(internal_error_response("wait for session")(status.wait_error()).into())
