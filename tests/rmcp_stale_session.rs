@@ -661,8 +661,7 @@ async fn a_replacement_that_finished_before_the_request_registered_is_used() {
 }
 
 #[tokio::test]
-async fn a_failed_lookup_after_a_store_miss_gives_a_retryable_error_to_the_restorer_and_its_waiter()
-{
+async fn a_failed_lookup_after_a_store_miss_gives_a_retryable_error_and_spares_a_live_waiter() {
     let (service, manager, store) = stored_session();
     let first = service.handle(list_tools()).await.status();
     assert!(first.is_success(), "the first restore failed with {first}");
@@ -695,11 +694,17 @@ async fn a_failed_lookup_after_a_store_miss_gives_a_retryable_error_to_the_resto
         .unwrap()
         .unwrap();
     assert_retryable(response_a).await;
+    // B already has a live worker, and A's failed lookup says nothing
+    // against it.
     let response_b = tokio::time::timeout(WAIT, request_b)
         .await
         .unwrap()
         .unwrap();
-    assert_retryable(response_b).await;
+    assert!(
+        response_b.status().is_success(),
+        "the request with a live worker got {}",
+        response_b.status()
+    );
 }
 
 #[tokio::test]

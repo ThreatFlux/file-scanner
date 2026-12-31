@@ -265,7 +265,8 @@ enum RestoreStatus {
     Checked,
     /// The store had no saved copy and the session manager's lookup for a
     /// replacement worker failed or timed out, so it is not known whether
-    /// the session is live. Waiting requests get a retryable error.
+    /// the session is live. A waiting restore gets a retryable error; a
+    /// waiting request that already has a live worker still uses it.
     LookupFailed,
 }
 
@@ -2327,13 +2328,16 @@ where
     /// changing the `SessionManager` trait contract.
     async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
         match self.wait_for_pending_restore(session_id).await {
-            // Only a DELETE makes a request with a live worker give up.
+            // Only a DELETE makes a request with a live worker give up. A
+            // failed lookup elsewhere says nothing against this worker.
             None
             | Some(
-                RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
+                RestoreStatus::Available
+                | RestoreStatus::Checked
+                | RestoreStatus::NotRestored
+                | RestoreStatus::LookupFailed,
             ) => Ok(()),
             Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
-            Some(RestoreStatus::LookupFailed) => Err(session_unavailable_response().into()),
             Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                 Err(internal_error_response("wait for session")(status.wait_error()).into())
             }
