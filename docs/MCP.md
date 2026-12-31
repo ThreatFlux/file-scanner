@@ -437,13 +437,13 @@ the valid ones. Calling a tool that does not exist is a JSON-RPC `-32602` error.
 Absolute paths are recommended. A relative path is accepted and resolved against the server's working directory, which
 for a client-launched server is often not the directory you expect, so the same call can read a different file (or none)
 from one launch to the next. A leading `~/` is expanded. Symbolic links are resolved. FIFOs, sockets and device files
-are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In
-the `analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`,
-also under `--allow-root`. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that under
-`--allow-root` a link that points outside the roots refuses the call. With `--allow-root`, every path you name must
-resolve (symlinks and `..` included) to a place under one of the roots. The tools that report what earlier calls
-stored (`cache_status`, `search_strings` without `file_path`, `string_details`) also show only files inside a root;
-see [The cache](#the-cache).
+are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In the
+`analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`, also
+under `--allow-root`. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that under
+`--allow-root` a link that points outside the roots refuses the call. With `--allow-root` or `--allow-file`, every path
+you name must resolve (symlinks and `..` included) to a place under one of the roots or to a granted file. The tools
+that report what earlier calls stored (`cache_status`, `search_strings` without `file_path`, `string_details`) also show
+only files inside a root; see [The cache](#the-cache).
 
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
@@ -990,8 +990,8 @@ With `file_path` the answer is `scope: "file"` and lists each match with its off
 Without it, `scope: "session"`: each item has `total_occurrences`, `files_total` and up to 5 `files`, and a `hint`
 that says `file_path` searches one file and gives offsets. Strings are indexed by `analyze_file` and by this tool;
 files you have not touched are not searched. `next_steps` are `{tool, arguments, gives}` objects: `string_details` for
-the first string and, in session scope, the same search on one file. With `--allow-root` the session search lists
-only strings of files inside a root.
+the first string and, in session scope, the same search on one file. With `--allow-root` or `--allow-file` the
+session search lists only strings of files inside a root (see [The cache](#the-cache)).
 
 The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
 including searches that reuse an existing index or rescan to match a particular encoding.
@@ -1039,11 +1039,11 @@ query gives the exact count and offsets in one file and records them here.
 ```
 
 After that `search_strings` call the marks are gone (`total_occurrences` is 40 for a string that occurs 40 times).
-Exactly 10 occurrences cannot be told from "at least 10", so a string that occurs exactly 10 times keeps the marks
-after the search. REST `POST /strings/details` returns the raw tracker entry and shows the capped count without a
-mark. A value that was never tracked is an error that says how to get it tracked. With `--allow-root` only files
-inside a root are shown: a string that is tracked only in files that no longer resolve inside a root (for example
-a file that was replaced by a link out of the root after it was indexed) is answered like an untracked one.
+Exactly 10 occurrences cannot be told from "at least 10", so a string that occurs exactly 10 times keeps the marks after
+the search. REST `POST /strings/details` returns the raw tracker entry and shows the capped count without a mark. A
+value that was never tracked is an error that says how to get it tracked. With a scope set, only files inside a root
+(see [The cache](#the-cache)) are shown: a string that is tracked only in files that no longer resolve inside a root
+(for example a file that was replaced by a link out of the root after it was indexed) is answered like an untracked one.
 
 ### llm_analyze_file
 
@@ -1640,14 +1640,15 @@ What the caches hold, and where.
 
 `next_steps` are `{tool, arguments, gives}` objects; advice that is not a call is in `hint`. The analysis history is
 stored in the cache directory, so every server that uses the same directory reads and writes the same history. With
-`--allow-root`, `list` and `search` show only entries whose stored path is inside a root, and a step that names a file
-names a visible one. The rows print the canonical path (symlinks and `..` resolved): a file stored as
-`<D>/outside_zone/../in/a.bin` is listed as `<D>/in/a.bin`, in `file_path`, in `tool_args` (also for a long path that
-the history stores in cut form) and in the `search_strings` step, and `file_path_pattern` matches that printed path, so
-`outside` finds nothing there. Other path arguments in a listed row (keys ending in `path`, such as the `rule_path` of
-`yara_scan_file`) show in the same canonical spelling, or as `<outside the allowed roots>` when they lie outside the
-roots. The `stats` action is not filtered: its counts (history entries and files, calls by tool,
-section and string totals) include entries of files outside the roots, and name no path.
+`--allow-root` or `--allow-file`, `list` and `search` show only entries whose stored path is inside a root or is a
+granted file that still exists, and a step that names a file names a visible one. The rows print the canonical path
+(symlinks and `..` resolved): a file stored as `<D>/outside_zone/../in/a.bin` is listed as `<D>/in/a.bin`, in
+`file_path`, in `tool_args` (also for a long path that the history stores in cut form) and in the `search_strings` step,
+and `file_path_pattern` matches that printed path, so `outside` finds nothing there. Other path arguments in a listed
+row (keys ending in `path`, such as the `rule_path` of `yara_scan_file`) show in the same canonical spelling, or as
+`<outside the allowed roots>` when they lie outside the roots. The `stats` action is not filtered: its counts (history
+entries and files, calls by tool, section and string totals) include entries of files outside the roots, and name no
+path.
 
 ### cache_clear
 
@@ -2053,7 +2054,7 @@ the route (optional `scope` query parameter, optional `CacheClearBody` request b
 same rules.
 
 `POST /strings/search` (default `limit` 100) and `POST /strings/related` (default 20) count only visible results
-against `limit` on a server with `--allow-root`, so matches of files outside the roots do not use it up. To do so the
+against `limit` on a server with a scope, so matches of files outside it do not use it up. To do so the
 rooted server loads every match before it drops the hidden ones, which grows with the size of the tracker (a search
 whose 10,000 matches were all hidden took about 0.6 s on a tracker of 80,000 strings; a server without roots is not
 affected). On a rooted server the related list of `string_details` (`related_limit`) and the `most_common`,

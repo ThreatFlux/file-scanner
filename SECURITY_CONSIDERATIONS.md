@@ -68,16 +68,17 @@ file-scanner mcp-stdio --allow-root ~/samples
 
 Use `--allow-file` to grant one file without its directory.
 
-With a root set, every tool path must resolve to a place under a root. The check resolves symlinks and
-`..` first, so a link that points outside the root is refused. A refused call returns an error that
-names the allowed directories. Without `--allow-root` (and without `FILE_SCANNER_ALLOWED_ROOTS`), every
-readable path is allowed. The server expands a leading `~/` in `--allow-root` and in
-`FILE_SCANNER_ALLOWED_ROOTS` to the home directory, so a JSON client config may use it. The startup banner
-prints the expanded path.
+With a scope set, every tool path must resolve to a place under a root or to a granted file. The check resolves symlinks
+and `..` first, so a link that points outside the scope is refused. A refused call returns an error that names the
+allowed directories. Every readable path is allowed only when the server has no scope flag (neither `--allow-root` nor
+`--allow-file`) and no `FILE_SCANNER_ALLOWED_ROOTS`; either flag replaces the environment roots. The server expands a
+leading `~/` in `--allow-root` and in `FILE_SCANNER_ALLOWED_ROOTS` to the home directory, so a JSON client config may
+use it. The startup banner prints the expanded path.
 
-A root also limits what the server reports from earlier calls. The analysis history is kept in the cache directory
-and is shared by every server that uses that directory, so a rooted server can share a directory with an
-unrestricted one. The rooted server shows only entries whose stored path is inside its roots:
+A scope also limits what the server reports from earlier calls. The analysis history is kept in the cache directory
+and is shared by every server that uses that directory, so a scoped server can share a directory with an
+unrestricted one. The scoped server shows only entries whose stored path is inside one of its directory roots or is a
+file granted with `--allow-file` that still exists:
 
 - Filtered: `cache_status` `list` and `search`, `search_strings` without `file_path`, `string_details`, and over HTTP
   `/cache/list`, `/cache/search`, `/strings/search`, `/strings/details`, `/strings/related`, and the string values

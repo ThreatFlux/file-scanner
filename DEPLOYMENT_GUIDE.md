@@ -7,7 +7,7 @@ It needs no network port.
 ## What the server does and does not protect
 
 The server reads files and returns what it finds in them. Whoever can call it can read every file
-the server's user can read, unless you narrow that with `--allow-root`.
+the server's user can read, unless you narrow that with `--allow-root` or `--allow-file`.
 
 What exists:
 
@@ -185,8 +185,8 @@ WantedBy=multi-user.target
 
 `/etc/file-scanner.env` holds one line, `FILE_SCANNER_AUTH_TOKEN=...`, readable by root only. This unit
 binds loopback; put the reverse proxy on the same host. This unit was not run for this guide. Servers that point at
-the same `FILE_SCANNER_CACHE_DIR` share one analysis history; a server with `--allow-root` lists only the entries of
-files inside its roots.
+the same `FILE_SCANNER_CACHE_DIR` share one analysis history; a server with a scope lists only the entries of
+files inside its roots or of granted files that still exist.
 
 ### Reverse proxy
 

@@ -264,11 +264,11 @@ Design rules every tool follows:
 
 - Section cache: compressed JSON in memory (256 MiB) and on disk (1 GiB), keyed by file SHA-256 and options.
 - Analysis history: one file per file hash (bounded in bytes and entries, LRU), read by `cache_status` and the REST
-  `/cache/*` routes. Every server that uses the same cache directory shares it. With `--allow-root`, `cache_status`
-  `list` and `search`, `search_strings`, `string_details`, `/cache/list`, `/cache/search` and `/strings/*` show only
-  entries of files inside a root (`/strings/related` included), and print each row's canonical path in `file_path` and
-  `tool_args`, matched by `file_path_pattern`; counts and sizes (`cache_status` `stats`, `/cache/stats`, string
-  totals) stay global.
+  `/cache/*` routes. Every server that uses the same cache directory shares it. With a scope, `cache_status` `list` and
+  `search`, `search_strings`, `string_details`, `/cache/list`, `/cache/search` and `/strings/*` show only entries of
+  files inside a root or of an existing granted file (`/strings/related` included), and print each row's canonical path
+  in `file_path` and `tool_args`, matched by `file_path_pattern`; counts and sizes (`cache_status` `stats`,
+  `/cache/stats`, string totals) stay global.
 - The threats, enhanced_threats and package section keys carry a revision, so ratings stored by an earlier build are
   recomputed. `binary_info` and `yara_indicators` keys carry a name class (`java-archive`, `java-class`, `content`),
   `taint` is keyed per path, and the `signatures` section stays in the scanner's memory only. A `.sig` or `.asc`
