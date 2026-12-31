@@ -2021,6 +2021,15 @@ where
         let state = match store.load(session_id.as_ref()).await {
             Ok(Some(s)) => s,
             Ok(None) => {
+                // The saved copy can expire while a worker that another
+                // request restored, perhaps one that finished before this
+                // request registered, is still live. Check for it while this
+                // request still holds the entry, so a DELETE cannot run in
+                // between.
+                if self.replacement_listed(session_id).await {
+                    guard.result = RestoreStatus::Available;
+                    return Ok(true);
+                }
                 guard.result = RestoreStatus::NotRestored;
                 return Ok(false);
             }
@@ -2125,6 +2134,20 @@ where
             "session restored from external store"
         );
         Ok(true)
+    }
+
+    /// Whether the session manager lists a worker for `session_id`, bounded
+    /// like the wait for a stale handle's removal. A listed worker can still
+    /// turn out to be terminated; the caller's retry budget covers that.
+    async fn replacement_listed(&self, session_id: &SessionId) -> bool {
+        matches!(
+            tokio::time::timeout(
+                STALE_SESSION_REMOVAL_WAIT,
+                self.session_manager.has_session(session_id),
+            )
+            .await,
+            Ok(Ok(true))
+        )
     }
 
     /// Register `session_id` in `pending_restores`, returning `None`, or

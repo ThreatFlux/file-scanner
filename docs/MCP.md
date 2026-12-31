@@ -1927,7 +1927,7 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Default value for `--analysis-timeout-seconds`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | Memory budget of the section cache in MiB (default 256). |
 | `FILE_SCANNER_SNAPSHOT_DIR` | Existing private directory for the temporary copies (see [analyze_file](#analyze_file)). |
-| `FILE_SCANNER_SNAPSHOT_MAX_BYTES` | Limit across all live copies in bytes (default 4 GiB). |
+| `FILE_SCANNER_SNAPSHOT_MAX_BYTES` | Live-copy limit for each scanner process, in bytes (default 4 GiB). |
 
 These are the only `FILE_SCANNER_*` variables. The default cache location also depends on `HOME`, `XDG_CACHE_HOME`
 and the temp directory (see [The cache](#the-cache)). There is no log-level setting; the server prints a startup

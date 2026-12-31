@@ -124,6 +124,11 @@ struct DelayedCleanup {
     gate: watch::Sender<bool>,
     cleanup_started: Notify,
     has_session_calls: AtomicUsize,
+    /// When set, the first lookup that finds the session gone signals
+    /// `removal_seen` and waits for `resume` before it returns.
+    pause_when_removed: AtomicBool,
+    removal_seen: Notify,
+    resume: Notify,
     restore_calls: AtomicUsize,
     /// When set to N, the Nth restore releases the held cleanup afterwards
     /// and waits until the dead worker's handle is gone.
@@ -145,6 +150,9 @@ impl DelayedCleanup {
             gate: watch::Sender::new(false),
             cleanup_started: Notify::new(),
             has_session_calls: AtomicUsize::new(0),
+            pause_when_removed: AtomicBool::new(false),
+            removal_seen: Notify::new(),
+            resume: Notify::new(),
             restore_calls: AtomicUsize::new(0),
             release_cleanup_after_restore: AtomicUsize::new(0),
             stall_has_session_from: AtomicUsize::new(0),
@@ -186,7 +194,12 @@ impl SessionManager for DelayedCleanup {
         if stall_from != 0 && call >= stall_from {
             std::future::pending::<()>().await;
         }
-        self.inner.has_session(id).await
+        let listed = self.inner.has_session(id).await?;
+        if !listed && self.pause_when_removed.swap(false, Ordering::SeqCst) {
+            self.removal_seen.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(listed)
     }
 
     fn is_session_gone(&self, error: &Self::Error) -> bool {
@@ -539,11 +552,16 @@ async fn a_request_with_a_live_worker_is_served_while_a_restore_finds_the_state_
     tokio::time::sleep(Duration::from_millis(200)).await;
     store.release_load.notify_one();
 
+    // A's restore finds no saved copy but the worker still listed, so A
+    // retries its operation on that worker too.
     let status_a = tokio::time::timeout(WAIT, request_a)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status_a, http::StatusCode::NOT_FOUND);
+    assert!(
+        status_a.is_success(),
+        "the restoring request got {status_a}"
+    );
     let status_b = tokio::time::timeout(WAIT, request_b)
         .await
         .unwrap()
@@ -582,4 +600,41 @@ async fn a_request_with_a_live_worker_waiting_on_a_delete_gets_not_found() {
     assert_eq!(delete_status, http::StatusCode::ACCEPTED);
     let status = tokio::time::timeout(WAIT, reader).await.unwrap().unwrap();
     assert_eq!(status, http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_replacement_that_finished_before_the_request_registered_is_used() {
+    let (service, manager, store) = session_with_stale_worker().await;
+    manager.pause_when_removed.store(true, Ordering::SeqCst);
+
+    // Request A restores once, finds the dead worker again and waits for its
+    // handle to be removed.
+    let request_a = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await.status() }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    manager.gate.send_replace(true);
+    tokio::time::timeout(WAIT, manager.removal_seen.notified())
+        .await
+        .expect("request A did not see the handle removed");
+
+    // Before A registers its next restore, request B restores a replacement
+    // worker and finishes, and then the saved copy expires.
+    let status_b = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .unwrap()
+        .status();
+    assert!(status_b.is_success(), "request B got {status_b}");
+    store.sessions.lock().unwrap().remove(SESSION);
+    manager.resume.notify_one();
+
+    let status_a = tokio::time::timeout(WAIT, request_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status_a.is_success(), "request A got {status_a}");
+    // The setup's restore, A's first restore and B's restore; A's second
+    // attempt found no saved copy and used B's worker without restoring.
+    assert_eq!(manager.restore_calls.load(Ordering::SeqCst), 3);
 }

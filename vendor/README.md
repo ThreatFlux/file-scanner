@@ -26,9 +26,10 @@ failed store delete to the DELETE and to requests waiting on it, and waits for a
 removed, for at most a second, before restoring its session again, answering 503 with `Retry-After` if it stays and the
 store still holds the session, or 404 if it does not. That last store check reads the store itself, also after joining
 another request's restore, and starts no worker; a request with a live worker that waited on it, or on a restore that
-found no saved state, still uses that worker; only a DELETE makes it give up. The message envelope decodes the error
-before untagged dispatch, and `ErrorCode` uses serde_json's `raw_value` protocol to validate the original JSON number.
-If an outer untagged wrapper has already buffered the message, only integer tokens are accepted.
+found no saved state, still uses that worker, and a restore that finds no saved state but a listed worker reports the
+session available; only a DELETE makes them give up. The message envelope decodes the error before untagged dispatch,
+and `ErrorCode` uses serde_json's `raw_value` protocol to validate the original JSON number. If an outer untagged
+wrapper has already buffered the message, only integer tokens are accepted.
 
 Chrono is optional upstream, and the scanner leaves it out by disabling the default features.
 
