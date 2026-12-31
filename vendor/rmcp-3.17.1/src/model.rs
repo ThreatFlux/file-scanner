@@ -636,11 +636,48 @@ impl<'de> Deserialize<'de> for ErrorCode {
     where
         __D: serde::Deserializer<'de>,
     {
-        // Preserve the decimal token even through JsonRpcMessage's untagged
-        // buffer. A floating-point round trip can hide a small fraction.
-        let number = serde_json::Number::deserialize(deserializer)?;
-        Self::from_decimal(number.as_str())
-            .ok_or_else(|| serde::de::Error::custom("expected an integral i32 error code"))
+        struct CodeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CodeVisitor {
+            type Value = ErrorCode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an integral i32 error code")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<ErrorCode, A::Error> {
+                // serde_json supplies the entire token here, including the braces
+                // of any object imitating a private number or raw-value marker.
+                let raw = Box::<serde_json::value::RawValue>::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                let token = raw.get();
+                if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+                    if let Some(code) = ErrorCode::from_decimal(token) {
+                        return Ok(code);
+                    }
+                }
+                Err(serde::de::Error::custom(
+                    "expected an integral i32 error code",
+                ))
+            }
+
+            fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<ErrorCode, D::Error> {
+                // An outer untagged wrapper may already have buffered the
+                // value. Only an integer is lossless there, never a map or f64.
+                i32::deserialize(deserializer).map(ErrorCode)
+            }
+        }
+
+        // Request serde_json's RawValue protocol explicitly so the visitor
+        // can also handle Serde's ordinary buffered newtype representation.
+        deserializer.deserialize_newtype_struct("$serde_json::private::RawValue", CodeVisitor)
     }
 }
 
@@ -672,12 +709,16 @@ impl ErrorCode {
             return Some(Self(0));
         }
         // An i32 needs at most ten digits, including any implicit zeros.
-        let zeros = exponent.saturating_sub(i64::try_from(fraction.len()).ok()?).max(0);
+        let zeros = exponent
+            .saturating_sub(i64::try_from(fraction.len()).ok()?)
+            .max(0);
         if zeros > 9 {
             return None;
         }
         let value = value.checked_mul(10_i64.pow(u32::try_from(zeros).ok()?))?;
-        i32::try_from(if negative { -value } else { value }).ok().map(Self)
+        i32::try_from(if negative { -value } else { value })
+            .ok()
+            .map(Self)
     }
 
     /// The request used a protocol version the server does not support.
@@ -983,18 +1024,17 @@ impl<'de> Deserialize<'de> for JsonRpcMessageShape {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let (mut method, mut id, mut result, mut error) = (false, false, false, false);
+                let (mut method, mut id, mut result) = (false, false, false);
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "method" => method = true,
                         "id" => id = true,
                         "result" => result = true,
-                        "error" => error = true,
                         _ => {}
                     }
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
-                JsonRpcMessageShape::classify_object_keys(method, id, result, error)
+                JsonRpcMessageShape::classify_object_keys(method, id, result)
             }
         }
 
@@ -1007,13 +1047,14 @@ impl JsonRpcMessageShape {
         method: bool,
         id: bool,
         result: bool,
-        error: bool,
     ) -> Result<Self, E> {
-        match (method, id, result, error) {
-            (true, true, false, false) => Ok(Self::Request),
-            (true, false, false, false) => Ok(Self::Notification),
-            (false, _, true, false) => Ok(Self::Response),
-            (false, _, false, true) => Ok(Self::Error),
+        // The envelope has already taken the error field. Its presence is
+        // checked against this shape after dispatch, independent of key order.
+        match (method, id, result) {
+            (true, true, false) => Ok(Self::Request),
+            (true, false, false) => Ok(Self::Notification),
+            (false, _, true) => Ok(Self::Response),
+            (false, _, false) => Ok(Self::Error),
             _ => Err(E::custom(UNRECOGNIZED_MESSAGE)),
         }
     }
@@ -1054,24 +1095,30 @@ where
     where
         __D: serde::Deserializer<'de>,
     {
-        // A derived untagged enum silently drops a stray `result`/`error`
-        // (#1283). Check field presence before dispatching to a variant.
-        // Serde's buffer preserves borrowed payloads, including through outer
-        // untagged wrappers, without relying on serde_json's private protocol.
-        Self::from_buffered_deserializer(deserializer)
-    }
-}
+        // Read error.code from the original JSON before untagged dispatch
+        // can round it or erase the distinction between numbers and objects.
+        // The remaining fields retain Serde's support for borrowed payloads.
+        #[derive(Deserialize)]
+        struct Envelope<T> {
+            #[serde(default, deserialize_with = "present_error")]
+            error: Option<ErrorData>,
+            #[serde(flatten)]
+            fields: T,
+        }
 
-impl<'de, Req, Resp, Noti> JsonRpcMessage<Req, Resp, Noti>
-where
-    Req: Deserialize<'de>,
-    Resp: Deserialize<'de>,
-    Noti: Deserialize<'de>,
-{
-    fn from_buffered_deserializer<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+        fn present_error<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<ErrorData>, D::Error> {
+            // An explicit null must not behave like an absent error field.
+            ErrorData::deserialize(deserializer).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        struct ErrorHeader {
+            jsonrpc: JsonRpcVersion2_0,
+            id: Option<RequestId>,
+        }
+
         #[derive(Deserialize)]
         #[serde(untagged, expecting = "unrecognized JSON-RPC message")]
         enum Message<Req, Resp, Noti> {
@@ -1087,14 +1134,20 @@ where
                     { JsonRpcMessageShape::Notification as u8 },
                 >,
             ),
-            Error(ShapeCheckedMessage<JsonRpcError, { JsonRpcMessageShape::Error as u8 }>),
+            Error(ShapeCheckedMessage<ErrorHeader, { JsonRpcMessageShape::Error as u8 }>),
         }
 
-        match Message::deserialize(deserializer)? {
-            Message::Request(checked) => Ok(Self::Request(checked.message)),
-            Message::Response(checked) => Ok(Self::Response(checked.message)),
-            Message::Notification(checked) => Ok(Self::Notification(checked.message)),
-            Message::Error(checked) => Ok(Self::Error(checked.message)),
+        let envelope = Envelope::<Message<Req, Resp, Noti>>::deserialize(deserializer)?;
+        match (envelope.fields, envelope.error) {
+            (Message::Request(checked), None) => Ok(Self::Request(checked.message)),
+            (Message::Response(checked), None) => Ok(Self::Response(checked.message)),
+            (Message::Notification(checked), None) => Ok(Self::Notification(checked.message)),
+            (Message::Error(checked), Some(error)) => Ok(Self::Error(JsonRpcError {
+                jsonrpc: checked.message.jsonrpc,
+                id: checked.message.id,
+                error,
+            })),
+            _ => Err(serde::de::Error::custom(UNRECOGNIZED_MESSAGE)),
         }
     }
 }
