@@ -137,6 +137,12 @@ struct DelayedCleanup {
     stall_has_session_from: AtomicUsize,
     /// When set to N, the Nth `has_session` lookup returns an error.
     fail_has_session_at: AtomicUsize,
+    /// When set, the next lookup that succeeds signals `lookup_done` just
+    /// before it returns. On the test's single-threaded runtime, the caller
+    /// then runs on to its next await, which is joining a pending restore
+    /// or DELETE, before the test task wakes.
+    signal_next_lookup: AtomicBool,
+    lookup_done: Notify,
     /// Number of stream requests left that fail as if the worker were gone,
     /// although it is live.
     failing_streams: AtomicUsize,
@@ -159,6 +165,8 @@ impl DelayedCleanup {
             release_cleanup_after_restore: AtomicUsize::new(0),
             stall_has_session_from: AtomicUsize::new(0),
             fail_has_session_at: AtomicUsize::new(0),
+            signal_next_lookup: AtomicBool::new(false),
+            lookup_done: Notify::new(),
             failing_streams: AtomicUsize::new(0),
             terminate_before_stream: AtomicBool::new(false),
         }
@@ -204,6 +212,9 @@ impl SessionManager for DelayedCleanup {
         if !listed && self.pause_when_removed.swap(false, Ordering::SeqCst) {
             self.removal_seen.notify_one();
             self.resume.notified().await;
+        }
+        if self.signal_next_lookup.swap(false, Ordering::SeqCst) {
+            self.lookup_done.notify_one();
         }
         Ok(listed)
     }
@@ -509,11 +520,15 @@ async fn a_request_with_a_live_worker_is_served_while_a_final_lookup_finds_the_s
         .expect("the final lookup did not start");
 
     // Request B finds the live worker and waits on A's lookup.
+    manager.signal_next_lookup.store(true, Ordering::SeqCst);
+    let waiter_joined = manager.lookup_done.notified();
     let request_b = tokio::spawn({
         let service = service.clone();
         async move { service.handle(list_tools()).await.status() }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(WAIT, waiter_joined)
+        .await
+        .expect("the waiting request did not look the session up");
     store.release_load.notify_one();
 
     let status_a = tokio::time::timeout(WAIT, request_a)
@@ -551,11 +566,15 @@ async fn a_request_with_a_live_worker_is_served_while_a_restore_finds_the_state_
         .expect("the restore did not start");
 
     // Request B finds the live worker and waits on A's restore.
+    manager.signal_next_lookup.store(true, Ordering::SeqCst);
+    let waiter_joined = manager.lookup_done.notified();
     let request_b = tokio::spawn({
         let service = service.clone();
         async move { service.handle(list_tools()).await.status() }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(WAIT, waiter_joined)
+        .await
+        .expect("the waiting request did not look the session up");
     store.release_load.notify_one();
 
     // A's restore finds no saved copy but the worker still listed, so A
@@ -595,11 +614,15 @@ async fn a_request_with_a_live_worker_waiting_on_a_delete_gets_not_found() {
         .expect("the DELETE did not start closing the session");
 
     // A request still finds the worker listed and waits on the DELETE.
+    manager.signal_next_lookup.store(true, Ordering::SeqCst);
+    let waiter_joined = manager.lookup_done.notified();
     let reader = tokio::spawn({
         let service = service.clone();
         async move { service.handle(list_tools()).await.status() }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(WAIT, waiter_joined)
+        .await
+        .expect("the waiting request did not look the session up");
     manager.gate.send_replace(true);
 
     let delete_status = tokio::time::timeout(WAIT, deleting).await.unwrap().unwrap();
@@ -682,11 +705,15 @@ async fn a_failed_lookup_after_a_store_miss_gives_a_retryable_error_and_spares_a
         .expect("the restore did not start");
 
     // Request B finds the live worker and waits on A's restore.
+    manager.signal_next_lookup.store(true, Ordering::SeqCst);
+    let waiter_joined = manager.lookup_done.notified();
     let request_b = tokio::spawn({
         let service = service.clone();
         async move { service.handle(list_tools()).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(WAIT, waiter_joined)
+        .await
+        .expect("the waiting request did not look the session up");
     store.release_load.notify_one();
 
     let response_a = tokio::time::timeout(WAIT, request_a)
