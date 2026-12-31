@@ -341,6 +341,7 @@ features = [
 
 [dependencies.serde_json]
 version = "1.0"
+features = ["arbitrary_precision"]
 
 [dependencies.serde_path_to_error]
 version = "0.1"

@@ -636,11 +636,50 @@ impl<'de> Deserialize<'de> for ErrorCode {
     where
         __D: serde::Deserializer<'de>,
     {
-        serde_impl::json_integer::value(deserializer).map(Self)
+        // Preserve the decimal token even through JsonRpcMessage's untagged
+        // buffer. A floating-point round trip can hide a small fraction.
+        let number = serde_json::Number::deserialize(deserializer)?;
+        Self::from_decimal(number.as_str())
+            .ok_or_else(|| serde::de::Error::custom("expected an integral i32 error code"))
     }
 }
 
 impl ErrorCode {
+    /// Parse a validated JSON number without expanding exponents or rounding.
+    fn from_decimal(token: &str) -> Option<Self> {
+        let (negative, unsigned) = match token.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, token),
+        };
+        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+            None => (unsigned, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let point = i64::try_from(whole.len()).ok()?.saturating_add(exponent);
+        let mut value = 0_i64;
+        for (index, byte) in whole.bytes().chain(fraction.bytes()).enumerate() {
+            let digit = i64::from(byte.checked_sub(b'0')?);
+            let before_point = i64::try_from(index).ok()? < point;
+            if digit > 9 || (digit != 0 && !before_point) {
+                return None;
+            }
+            if before_point {
+                value = value.checked_mul(10)?.checked_add(digit)?;
+            }
+        }
+        if value == 0 {
+            return Some(Self(0));
+        }
+        // An i32 needs at most ten digits, including any implicit zeros.
+        let zeros = exponent.saturating_sub(i64::try_from(fraction.len()).ok()?).max(0);
+        if zeros > 9 {
+            return None;
+        }
+        let value = value.checked_mul(10_i64.pow(u32::try_from(zeros).ok()?))?;
+        i32::try_from(if negative { -value } else { value }).ok().map(Self)
+    }
+
     /// The request used a protocol version the server does not support.
     pub const UNSUPPORTED_PROTOCOL_VERSION: Self = Self(-32022);
     /// Processing the request requires a client capability that was not declared.
