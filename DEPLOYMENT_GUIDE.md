@@ -7,7 +7,8 @@ It needs no network port.
 ## What the server does and does not protect
 
 The server reads files and returns what it finds in them. Whoever can call it can read every file
-the server's user can read, unless you narrow that with `--allow-root` or `--allow-file`.
+the server's user can read, unless you narrow that with `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`
+(either flag replaces the environment roots).
 
 What exists:
 

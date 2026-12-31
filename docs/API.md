@@ -208,6 +208,6 @@ to them as it does to MCP calls: `/tools/call` refuses paths outside the scope, 
 strings of files inside a root or of a granted file that still exists. The cache routes print each entry's canonical
 path (symlinks and `..` resolved) in `file_path`, in `tool_args` and in any result string equal to the stored path, and
 `file_path_pattern` matches the printed path. The analysis history is shared by every server that uses the same cache
-directory, so a rooted server filters it by stored path. Counts and sizes are not filtered: `/cache/stats` and the
+directory, so a scoped server filters it by stored path. Counts and sizes are not filtered: `/cache/stats` and the
 totals in `/strings/stats` and `/strings/filter` include entries of files outside the roots and name no path. For
 anything that needs a session or streaming, use `/mcp`.

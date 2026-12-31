@@ -2053,13 +2053,14 @@ The same value in both is accepted. If `?scope=` is repeated, the last value win
 the route (optional `scope` query parameter, optional `CacheClearBody` request body, a 400 response) describe the
 same rules.
 
-`POST /strings/search` (default `limit` 100) and `POST /strings/related` (default 20) count only visible results
-against `limit` on a server with a scope, so matches of files outside it do not use it up. To do so the
-rooted server loads every match before it drops the hidden ones, which grows with the size of the tracker (a search
-whose 10,000 matches were all hidden took about 0.6 s on a tracker of 80,000 strings; a server without roots is not
-affected). On a rooted server the related list of `string_details` (`related_limit`) and the `most_common`,
-`suspicious_strings` and `high_entropy_strings` lists of `/strings/stats` and `/strings/filter` drop hidden values
-after the list was cut, so they can show fewer entries than asked for, or none, even when visible ones exist.
+`POST /strings/search` (default `limit` 100) and `POST /strings/related` (default 20) count only visible results against
+`limit` on a scoped server, so matches of files outside the scope do not use it up. To do so the scoped server loads
+every match before it drops the hidden ones, which grows with the size of the tracker (a search whose 10,000 matches
+were all hidden took about 0.6 s on a tracker of 80,000 strings). Only a server with neither directory nor file grants,
+from flags or from `FILE_SCANNER_ALLOWED_ROOTS`, skips this full load; a server started with only `--allow-file` pays it
+too. On a scoped server the related list of `string_details` (`related_limit`) and the `most_common`,
+`suspicious_strings` and `high_entropy_strings` lists of `/strings/stats` and `/strings/filter` drop hidden values after
+the list was cut, so they can show fewer entries than asked for, or none, even when visible ones exist.
 
 REST requests time out after 120 seconds (504), and at most 16 run at once. An example call:
 
@@ -2133,7 +2134,7 @@ root when it is under a directory root or is a file granted with `--allow-file` 
   `search_strings` without `file_path`, `string_details`, and REST `POST /strings/search`, `/strings/details`,
   `/strings/related` and the value lists of `GET /strings/stats` and `POST /strings/filter` (`most_common`) show only
   strings of files inside a root.
-- Printed by canonical path: on a rooted server the same listings (`cache_status` `list` and `search`, REST
+- Printed by canonical path: on a scoped server the same listings (`cache_status` `list` and `search`, REST
   `GET /cache/list` and `POST /cache/search`) show each row's `file_path` and `tool_args` with symlinks and `..`
   resolved, so a `..` spelling stored by another server does not reveal a directory outside the roots. In REST
   entries every result string equal to the stored path is printed the same way. `file_path_pattern` and the REST
