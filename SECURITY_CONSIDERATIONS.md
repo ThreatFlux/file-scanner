@@ -48,7 +48,7 @@ Treat the scanner as a program that opens hostile files, because that is what it
 | `read_hex` | `length` at most 4096 per call |
 | `yara_scan_file` | default/max: `max_file_size` 100/100 MB, `max_files` 10000/100000, `timeout_seconds` 60/600 |
 | Concurrent MCP analyses | bounded; further calls wait |
-| Private copies of analyzed files | 4 GiB across all live copies (`FILE_SCANNER_SNAPSHOT_MAX_BYTES`) |
+| Private copies of analyzed files | 4 GiB of live copies per process by default (`FILE_SCANNER_SNAPSHOT_MAX_BYTES`) |
 | REST routes | 16 at a time, 120 second timeout |
 
 There is no per-call CPU or memory limit for a single analysis, except in the `--isolation bwrap` sandbox, which runs
@@ -158,8 +158,9 @@ Most MCP analyses first copy the file to a private directory under the system te
 `FILE_SCANNER_SNAPSHOT_DIR` at a dedicated private directory to control where they go; see
 [analyze_file](docs/MCP.md#analyze_file) in the MCP guide.
 
-If you analyze files that are confidential, put the cache and the temporary copies on an encrypted volume or a tmpfs, or
-use `--no-cache` to store no results.
+If you analyze files that are confidential, put the cache and the temporary copies on an encrypted volume or a tmpfs.
+`--no-cache` turns off the analysis caches, but the server still keeps extracted strings in its in-memory index for
+`search_strings`, and it still makes the temporary copies above, so protect temporary storage either way.
 
 ## Dependencies and supply chain
 
