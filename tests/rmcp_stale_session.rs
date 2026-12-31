@@ -135,6 +135,8 @@ struct DelayedCleanup {
     release_cleanup_after_restore: AtomicUsize,
     /// When set to N, the Nth and later `has_session` lookups never return.
     stall_has_session_from: AtomicUsize,
+    /// When set to N, the Nth `has_session` lookup returns an error.
+    fail_has_session_at: AtomicUsize,
     /// Number of stream requests left that fail as if the worker were gone,
     /// although it is live.
     failing_streams: AtomicUsize,
@@ -156,6 +158,7 @@ impl DelayedCleanup {
             restore_calls: AtomicUsize::new(0),
             release_cleanup_after_restore: AtomicUsize::new(0),
             stall_has_session_from: AtomicUsize::new(0),
+            fail_has_session_at: AtomicUsize::new(0),
             failing_streams: AtomicUsize::new(0),
             terminate_before_stream: AtomicBool::new(false),
         }
@@ -193,6 +196,9 @@ impl SessionManager for DelayedCleanup {
         let stall_from = self.stall_has_session_from.load(Ordering::SeqCst);
         if stall_from != 0 && call >= stall_from {
             std::future::pending::<()>().await;
+        }
+        if call == self.fail_has_session_at.load(Ordering::SeqCst) {
+            return Err(LocalSessionManagerError::SessionNotFound(id.clone()));
         }
         let listed = self.inner.has_session(id).await?;
         if !listed && self.pause_when_removed.swap(false, Ordering::SeqCst) {
@@ -652,4 +658,71 @@ async fn a_replacement_that_finished_before_the_request_registered_is_used() {
     // The setup's restore, A's first restore and B's restore; A's second
     // attempt found no saved copy and used B's worker without restoring.
     assert_eq!(manager.restore_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_failed_lookup_after_a_store_miss_gives_a_retryable_error_to_the_restorer_and_its_waiter()
+{
+    let (service, manager, store) = stored_session();
+    let first = service.handle(list_tools()).await.status();
+    assert!(first.is_success(), "the first restore failed with {first}");
+
+    // Request A finds its live worker gone once and restores. Its load,
+    // load 2, finds the saved copy expired and is held. Lookup 1 was the first
+    // request's check, lookup 2 is A's and lookup 3 is B's; A's lookup for a
+    // replacement worker, lookup 4, returns an error.
+    manager.failing_streams.store(1, Ordering::SeqCst);
+    manager.fail_has_session_at.store(4, Ordering::SeqCst);
+    store.expire_and_hold_load.store(2, Ordering::SeqCst);
+    let request_a = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await }
+    });
+    tokio::time::timeout(WAIT, store.load_held.notified())
+        .await
+        .expect("the restore did not start");
+
+    // Request B finds the live worker and waits on A's restore.
+    let request_b = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(list_tools()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.release_load.notify_one();
+
+    let response_a = tokio::time::timeout(WAIT, request_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_retryable(response_a).await;
+    let response_b = tokio::time::timeout(WAIT, request_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_retryable(response_b).await;
+}
+
+#[tokio::test]
+async fn a_stalled_lookup_after_a_store_miss_gives_a_retryable_error() {
+    let (service, manager, store) = stored_session();
+    let first = service.handle(list_tools()).await.status();
+    assert!(first.is_success(), "the first restore failed with {first}");
+
+    // Request A finds its live worker gone once and restores, but the saved
+    // copy has expired. Lookup 1 was the first request's check and lookup 2
+    // is A's; A's lookup for a replacement worker, lookup 3, never returns.
+    store.sessions.lock().unwrap().remove(SESSION);
+    manager.failing_streams.store(1, Ordering::SeqCst);
+    manager.stall_has_session_from.store(3, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
+        .await
+        .expect("the lookup was not bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the request took {:?}",
+        started.elapsed()
+    );
+    assert_retryable(response).await;
 }

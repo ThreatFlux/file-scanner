@@ -263,16 +263,56 @@ enum RestoreStatus {
     /// worker. Whatever it found, this is not a deletion: a waiting request
     /// goes on with its own operation or lookup.
     Checked,
+    /// The store had no saved copy and the session manager's lookup for a
+    /// replacement worker failed or timed out, so it is not known whether
+    /// the session is live. Waiting requests get a retryable error.
+    LookupFailed,
 }
 
 impl RestoreStatus {
     /// The error reported to a request that waited on a failed operation.
     fn wait_error(self) -> std::io::Error {
-        std::io::Error::other(match self {
-            Self::DeleteFailed => "concurrent session delete failed",
-            _ => "concurrent session restore failed",
-        })
+        match self {
+            Self::DeleteFailed => std::io::Error::other("concurrent session delete failed"),
+            Self::LookupFailed => std::io::Error::other(SessionUnavailable),
+            _ => std::io::Error::other("concurrent session restore failed"),
+        }
     }
+}
+
+/// Whether the session is live could not be established for now; the
+/// request gets a retryable 503 instead of a 404 or a 500.
+#[derive(Debug)]
+struct SessionUnavailable;
+
+impl std::fmt::Display for SessionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session lookup failed or timed out")
+    }
+}
+
+impl std::error::Error for SessionUnavailable {}
+
+/// The response for an error from restoring a session or waiting on
+/// another request's restore or DELETE.
+fn open_session_error(error: std::io::Error) -> BoxResponse {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SessionUnavailable>())
+    {
+        tracing::warn!("session unavailable: {error}");
+        session_unavailable_response()
+    } else {
+        internal_error_response("open session")(error)
+    }
+}
+
+/// What the session manager said about a worker for a session.
+enum Listed {
+    Yes,
+    No,
+    /// The lookup failed or did not return in time.
+    Unknown,
 }
 
 type RestoreResultSender = tokio::sync::watch::Sender<Option<RestoreStatus>>;
@@ -2004,9 +2044,11 @@ where
                 Some(RestoreStatus::Missing | RestoreStatus::NotRestored) => Ok(false),
                 // The holder started no worker, so try again.
                 Some(RestoreStatus::Checked) => continue,
-                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
-                    Err(status.wait_error())
-                }
+                Some(
+                    status @ (RestoreStatus::Failed
+                    | RestoreStatus::DeleteFailed
+                    | RestoreStatus::LookupFailed),
+                ) => Err(status.wait_error()),
                 None => Err(RestoreStatus::Failed.wait_error()),
             };
         }
@@ -2026,12 +2068,20 @@ where
                 // request registered, is still live. Check for it while this
                 // request still holds the entry, so a DELETE cannot run in
                 // between.
-                if self.replacement_listed(session_id).await {
-                    guard.result = RestoreStatus::Available;
-                    return Ok(true);
+                match self.replacement_listed(session_id).await {
+                    Listed::Yes => {
+                        guard.result = RestoreStatus::Available;
+                        return Ok(true);
+                    }
+                    Listed::No => {
+                        guard.result = RestoreStatus::NotRestored;
+                        return Ok(false);
+                    }
+                    Listed::Unknown => {
+                        guard.result = RestoreStatus::LookupFailed;
+                        return Err(RestoreStatus::LookupFailed.wait_error());
+                    }
                 }
-                guard.result = RestoreStatus::NotRestored;
-                return Ok(false);
             }
             Err(e) => {
                 tracing::error!(
@@ -2139,15 +2189,17 @@ where
     /// Whether the session manager lists a worker for `session_id`, bounded
     /// like the wait for a stale handle's removal. A listed worker can still
     /// turn out to be terminated; the caller's retry budget covers that.
-    async fn replacement_listed(&self, session_id: &SessionId) -> bool {
-        matches!(
-            tokio::time::timeout(
-                STALE_SESSION_REMOVAL_WAIT,
-                self.session_manager.has_session(session_id),
-            )
-            .await,
-            Ok(Ok(true))
+    async fn replacement_listed(&self, session_id: &SessionId) -> Listed {
+        match tokio::time::timeout(
+            STALE_SESSION_REMOVAL_WAIT,
+            self.session_manager.has_session(session_id),
         )
+        .await
+        {
+            Ok(Ok(true)) => Listed::Yes,
+            Ok(Ok(false)) => Listed::No,
+            Ok(Err(_)) | Err(_) => Listed::Unknown,
+        }
     }
 
     /// Register `session_id` in `pending_restores`, returning `None`, or
@@ -2188,9 +2240,11 @@ where
                 Some(
                     RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
                 ) => continue,
-                Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
-                    Err(status.wait_error())
-                }
+                Some(
+                    status @ (RestoreStatus::Failed
+                    | RestoreStatus::DeleteFailed
+                    | RestoreStatus::LookupFailed),
+                ) => Err(status.wait_error()),
                 None => Err(RestoreStatus::Failed.wait_error()),
             };
         }
@@ -2279,6 +2333,7 @@ where
                 RestoreStatus::Available | RestoreStatus::Checked | RestoreStatus::NotRestored,
             ) => Ok(()),
             Some(RestoreStatus::Missing) => Err(session_not_found_response().into()),
+            Some(RestoreStatus::LookupFailed) => Err(session_unavailable_response().into()),
             Some(status @ (RestoreStatus::Failed | RestoreStatus::DeleteFailed)) => {
                 Err(internal_error_response("wait for session")(status.wait_error()).into())
             }
@@ -2293,9 +2348,9 @@ where
         if self
             .try_restore_from_store(session_id, parts)
             .await
-            // Neutral wording: the error can come from this restore or from
-            // another request's restore or DELETE that this one waited on.
-            .map_err(internal_error_response("open session"))?
+            // The error can come from this restore or from another request's
+            // restore or DELETE that this one waited on.
+            .map_err(open_session_error)?
         {
             Ok(())
         } else {
@@ -2353,7 +2408,7 @@ where
                         let stored = self
                             .session_still_stored(session_id)
                             .await
-                            .map_err(internal_error_response("open session"))?;
+                            .map_err(open_session_error)?;
                         return Err(if stored {
                             session_unavailable_response()
                         } else {
