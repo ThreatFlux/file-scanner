@@ -5,3 +5,5 @@ Images for ThreatFlux/file-scanner#368: client-visible DELETE behavior when the 
 `delete-wait-*.png` and `first-restore-*.png` compare heads 2dca997 and 00f487c, produced by `delete-wait-demo.rs` and `first-restore-demo.rs`.
 
 `final-check-*.png` compare heads 00f487c and 9bfd75e, produced by `final-check-demo.rs`.
+
+`restore-count-*.png` compare heads 9bfd75e and 69be9e3, produced by `restore-count-demo.rs`.
