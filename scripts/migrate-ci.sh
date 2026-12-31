@@ -28,9 +28,9 @@ echo "🔧 Installing recommended local development tools..."
 
 # Cargo skips matching installed versions and replaces stale tool versions.
 echo "📦 Installing cargo-llvm-cov for faster coverage..."
-cargo install cargo-llvm-cov --locked --version 0.9.1
+cargo install cargo-llvm-cov --locked --version 0.9.4
 echo "📦 Installing sccache for faster builds..."
-cargo install sccache --locked --version 0.19.0
+cargo install sccache --locked --version 0.23.0
 
 # Configure sccache for local development
 echo "⚙️  Configuring sccache..."
