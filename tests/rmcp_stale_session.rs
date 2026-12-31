@@ -35,6 +35,18 @@ use tokio::sync::{watch, Notify};
 const SESSION: &str = "stored-session";
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Take one from `counter` if it is above zero, and say whether it was.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current > 0 {
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 struct Handler;
 
 impl ServerHandler for Handler {
@@ -238,11 +250,7 @@ impl SessionManager for DelayedCleanup {
         if self.terminate_before_stream.swap(false, Ordering::SeqCst) {
             self.terminate_worker(id).await;
         }
-        if self
-            .failing_streams
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if take_one(&self.failing_streams) {
             return Err(LocalSessionManagerError::SessionNotFound(id.clone()));
         }
         self.inner.create_stream(id, message).await

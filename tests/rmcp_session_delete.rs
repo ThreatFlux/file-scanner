@@ -28,6 +28,18 @@ use tokio::sync::Notify;
 const SESSION: &str = "stored-only-session";
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Take one from `counter` if it is above zero, and say whether it was.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current > 0 {
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 struct Handler;
 
 impl ServerHandler for Handler {
@@ -119,10 +131,7 @@ impl SessionStore for TestStore {
         Self: 'c,
     {
         Box::pin(async move {
-            let fail = self
-                .failing_deletes
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+            let fail = take_one(&self.failing_deletes);
             if fail {
                 return Err("store unavailable".into());
             }
