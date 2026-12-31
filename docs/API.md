@@ -202,9 +202,10 @@ curl -s -X POST http://127.0.0.1:3000/tools/call \
  "isError":false}
 ```
 
-REST calls run at most 16 at a time and time out after 120 seconds. The `--allow-root` and `--allow-file` scope applies
-to them as it does to MCP calls: `/tools/call` refuses paths outside the scope, and `/cache/list`, `/cache/search`,
-`/strings/search`, `/strings/details`, `/strings/related`, `/strings/filter` and `/strings/stats` show only entries and
+REST calls run at most 16 at a time and time out after 120 seconds. A scope set by `--allow-root`, `--allow-file` or
+`FILE_SCANNER_ALLOWED_ROOTS` applies to them as it does to MCP calls: `/tools/call` refuses paths outside the scope, and
+`/cache/list`, `/cache/search`, `/strings/search`, `/strings/details`, `/strings/related`, `/strings/filter` and
+`/strings/stats` show only entries and
 strings of files inside a root or of a granted file that still exists. The cache routes print each entry's canonical
 path (symlinks and `..` resolved) in `file_path`, in `tool_args` and in any result string equal to the stored path, and
 `file_path_pattern` matches the printed path. The analysis history is shared by every server that uses the same cache

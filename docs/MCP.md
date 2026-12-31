@@ -440,10 +440,10 @@ from one launch to the next. A leading `~/` is expanded. Symbolic links are reso
 are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In the
 `analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`, also
 on a scoped server. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that on a scoped
-server a link that points outside the scope refuses the call. With `--allow-root` or `--allow-file`, every path
-you name must resolve (symlinks and `..` included) to a place under one of the roots or to a granted file. The tools
-that report what earlier calls stored (`cache_status`, `search_strings` without `file_path`, `string_details`) also show
-only files inside a root; see [The cache](#the-cache).
+server a link that points outside the scope refuses the call. With a scope set by `--allow-root`, `--allow-file` or
+`FILE_SCANNER_ALLOWED_ROOTS`, every path you name must resolve (symlinks and `..` included) to a place under one of
+the directory roots or to a granted file. The tools that report what earlier calls stored (`cache_status`,
+`search_strings` without `file_path`, `string_details`) also show only files inside a root; see [The cache](#the-cache).
 
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
@@ -990,8 +990,8 @@ With `file_path` the answer is `scope: "file"` and lists each match with its off
 Without it, `scope: "session"`: each item has `total_occurrences`, `files_total` and up to 5 `files`, and a `hint`
 that says `file_path` searches one file and gives offsets. Strings are indexed by `analyze_file` and by this tool;
 files you have not touched are not searched. `next_steps` are `{tool, arguments, gives}` objects: `string_details` for
-the first string and, in session scope, the same search on one file. With `--allow-root` or `--allow-file` the
-session search lists only strings of files inside a root (see [The cache](#the-cache)).
+the first string and, in session scope, the same search on one file. On a scoped server, the session search lists
+only strings of files inside a root (see [The cache](#the-cache)).
 
 The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
 including searches that reuse an existing index or rescan to match a particular encoding.
@@ -1639,9 +1639,9 @@ What the caches hold, and where.
 ```
 
 `next_steps` are `{tool, arguments, gives}` objects; advice that is not a call is in `hint`. The analysis history is
-stored in the cache directory, so every server that uses the same directory reads and writes the same history. With
-`--allow-root` or `--allow-file`, `list` and `search` show only entries whose stored path is inside a root or is a
-granted file that still exists, and a step that names a file names a visible one. The rows print the canonical path
+stored in the cache directory, so every server that uses the same directory reads and writes the same history. On a
+scoped server, `list` and `search` show only entries whose stored path is inside a directory root or is a granted
+file that still exists, and a step that names a file names a visible one. The rows print the canonical path
 (symlinks and `..` resolved): a file stored as `<D>/outside_zone/../in/a.bin` is listed as `<D>/in/a.bin`, in
 `file_path`, in `tool_args` (also for a long path that the history stores in cut form) and in the `search_strings` step,
 and `file_path_pattern` matches that printed path, so `outside` finds nothing there. Other path arguments in a listed
@@ -1999,9 +1999,9 @@ them: stdio answers `-32600` and HTTP answers 415. Send one message at a time.
 3. **Bearer token.** With `--auth-token`, every route except `/health` needs `Authorization: Bearer <token>`. A
    missing or wrong token gets 401 with `WWW-Authenticate: Bearer realm="file-scanner"`. The token is compared in
    constant time and never logged.
-4. **Path scope.** With `--allow-root` or `--allow-file`, tools refuse paths outside the scope, and the cache and
-   string routes and tools show only entries of files inside a root or of a granted file that still exists (see
-   [The cache](#the-cache)).
+4. **Path scope.** With `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`, tools refuse paths outside
+   the scope, and the cache and string routes and tools show only entries of files inside a directory root or of a
+   granted file that still exists (see [The cache](#the-cache)).
 
 To serve other machines, bind a non-loopback address, name the host clients use, and set the token and roots:
 
@@ -2069,11 +2069,12 @@ curl -s -X POST http://127.0.0.1:3000/tools/call -H 'Content-Type: application/j
   -d '{"name":"read_hex","arguments":{"file_path":"/samples/test_programs/c_advanced_binary","length":16}}'
 ```
 
-`--allow-root` applies to these routes as it does to the tools: `/cache/list`, `/cache/search`, `/strings/search`,
+The same path scope applies to these routes as it does to the tools: `/cache/list`, `/cache/search`, `/strings/search`,
 `/strings/details`, `/strings/related`, `/strings/filter` and `/strings/stats` show only entries and strings of files
-inside a root (`/strings/related` also drops related strings that live only outside the roots). The cache routes
-print each entry's canonical path, as `cache_status` does (see [The cache](#the-cache)). `/cache/stats` and the totals
-of `/strings/stats` and `/strings/filter` are not filtered. `POST /strings/details` answers HTTP 404 with
+inside a directory root or of a granted file that still exists. `/strings/related` also drops related strings that
+live only outside the scope. The cache routes print each entry's canonical path, as `cache_status` does (see
+[The cache](#the-cache)). `/cache/stats` and the totals of `/strings/stats` and `/strings/filter` are not filtered.
+`POST /strings/details` answers HTTP 404 with
 `{"error":"String not found"}` for a string that is unknown or not visible, and the OpenAPI document lists 404 for that
 route.
 
@@ -2125,9 +2126,10 @@ Override with `--cache-dir` or `FILE_SCANNER_CACHE_DIR`. The directory is create
 If it cannot be used, the server prints one line on stderr and keeps the cache in memory only. Several servers can
 share one directory, and then they share the analysis history: a server sees the calls that the others recorded.
 
-With `--allow-root` or `--allow-file`, a server shows only what concerns files inside its roots, even when the shared
-history holds entries of files outside them. In this section and the ones that point here, a file counts as inside a
-root when it is under a directory root or is a file granted with `--allow-file` that still exists:
+On a server with a scope set by `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`, only results inside
+that scope are shown, even when the shared history holds entries of files outside it. In this section and the ones
+that point here, a file counts as inside a root when it is under a directory root or is a file granted with
+`--allow-file` that still exists:
 
 - Filtered by stored path: `cache_status` `list` and `search`, and REST `GET /cache/list` and `POST /cache/search`
   (an entry whose stored path is not inside a root, or no longer resolves inside one, is left out);
