@@ -2,12 +2,12 @@
 
 ![File Scanner Logo](data/file-scanner.png)
 
-[![CI](https://github.com/ThreatFlux/file-scanner/workflows/CI/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions)
-[![Security Audit](https://github.com/ThreatFlux/file-scanner/workflows/Security%20Audit/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions)
-[![Performance](https://github.com/ThreatFlux/file-scanner/workflows/Performance%20Benchmarks/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions)
+[![CI](https://github.com/ThreatFlux/file-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions/workflows/ci.yml)
+[![Security Audit](https://github.com/ThreatFlux/file-scanner/actions/workflows/security.yml/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions/workflows/security.yml)
+[![Performance](https://github.com/ThreatFlux/file-scanner/actions/workflows/performance.yml/badge.svg)](https://github.com/ThreatFlux/file-scanner/actions/workflows/performance.yml)
 [![codecov](https://codecov.io/github/ThreatFlux/file-scanner/graph/badge.svg?token=rcBpaFdgV3)](https://codecov.io/github/ThreatFlux/file-scanner)
 [![Rust](https://img.shields.io/badge/rust-1.97.1%2B-orange.svg)](https://www.rust-lang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-blue.svg)](https://modelcontextprotocol.io)
 
@@ -17,6 +17,20 @@ A static file analyzer for security research, malware triage and forensics, with
 [API](docs/API.md) | [Contributing](CONTRIBUTING.md)
 
 ---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Built on ThreatFlux libraries](#built-on-threatflux-libraries)
+- [Quick Start](#quick-start)
+- [MCP tools](#mcp-tools)
+- [Example CLI output](#example-cli-output)
+- [Development](#development)
+- [Contributing](#contributing)
+- [Security](#security)
+- [Performance](#performance)
+- [Docker](#docker)
+- [License](#license)
 
 ## Overview
 
@@ -63,6 +77,9 @@ cargo build --release --locked
 cargo install --path . --locked
 ```
 
+On x86_64 Linux a build from this checkout also needs `clang` and `lld`; see the
+[installation guide](docs/INSTALLATION.md#linux).
+
 [GitHub Releases](https://github.com/ThreatFlux/file-scanner/releases) carry
 prebuilt binaries with SHA-256 checksums; releases cut by the release workflow
 cover Linux (x86_64, arm64), macOS (arm64, x86_64) and Windows (x86_64) and
@@ -70,6 +87,10 @@ attach a CycloneDX SBOM. Container images are published to
 `ghcr.io/threatflux/file-scanner`.
 
 #### From crates.io
+
+Until [crates.io](https://crates.io/crates/threatflux-file-scanner) lists a
+release, install from source or GitHub Releases, and depend on the repository to
+use the library (see [docs/API.md](docs/API.md#rust-library)).
 
 On crates.io the crate is named `threatflux-file-scanner`, because the
 `file-scanner` name belongs to an unrelated crate (`cargo install file-scanner`
@@ -79,15 +100,9 @@ does not install this project). It installs the same `file-scanner` binary:
 cargo install threatflux-file-scanner --locked
 ```
 
-Until [crates.io](https://crates.io/crates/threatflux-file-scanner) lists a
-release, install from source or GitHub Releases instead. As a library, add
-`threatflux-file-scanner` to `Cargo.toml` and import it as `file_scanner`.
-
-The crates.io build resolves the upstream YARA-X 1.25.0 release, which pins
-Wasmtime 48.0.10. Release binaries and container images build from this repository
-with the vendored YARA-X security patch (Wasmtime 50.0.5); see
-[vendor/README.md](vendor/README.md) for why the crates.io build is not exposed
-to the Wasmtime advisories that patch addresses.
+A crates.io build resolves the upstream YARA-X release and its older Wasmtime.
+Release binaries and container images build from this repository with the vendored
+YARA-X patch; see [vendor/README.md](vendor/README.md#distribution-scope).
 
 ### Basic Usage
 
@@ -229,6 +244,8 @@ file-scanner/
 │   └── ...                    # one module per analysis (metadata, hash, strings, binary_parser, ...)
 ├── benches/                   # performance benchmarks
 ├── tests/                     # unit and integration tests
+├── test_programs/             # sample binaries and sources that the tests and examples use
+├── vendor/                    # patched dependencies (see vendor/README.md)
 └── docs/                      # documentation
 ```
 
@@ -236,11 +253,14 @@ file-scanner/
 
 The project uses GitHub Actions workflows:
 
-- **CI** - Build, test, and lint across Linux, macOS, Windows
+- **CI** - Build, test, and lint on Linux and macOS
 - **Security Audit** - Dependency scanning, SBOM generation, vulnerability checks
 - **Performance Benchmarks** - Continuous performance tracking with history
 - **Auto Release** - Automated versioning and release management
+- **Release** - Binaries for Linux, macOS and Windows on each version tag
 - **Docker** - Multi-platform container builds
+
+[.github/workflows/README.md](.github/workflows/README.md) describes every workflow and the release process.
 
 ## Contributing
 
@@ -249,7 +269,8 @@ The root workspace is checked by `make ci-local`. Workflow validation uses
 actionlint 1.7.12 and
 yamllint 1.38.0; set `ACTIONLINT_BIN` and `YAMLLINT_BIN` for tools outside `PATH`.
 
-We welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details.
+We welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details. Ideas and planned
+work are tracked in [GitHub issues](https://github.com/ThreatFlux/file-scanner/issues).
 
 ```bash
 # Fork and clone
@@ -270,16 +291,13 @@ make ci-local
 
 ## Security
 
+For security vulnerabilities, please see our [Security Policy](SECURITY.md) or email <security@threatflux.com>.
+
+[SECURITY_CONSIDERATIONS.md](SECURITY_CONSIDERATIONS.md) covers how to run the scanner and its MCP server safely.
+
 Source builds and Docker images use a documented temporary YARA-X patch with
 patched stable Wasmtime. Cargo does not propagate this root override to published
 library consumers; see the [patch provenance and distribution limits](vendor/README.md).
-The existing RSA advisory exception remains limited to public-key verification.
-
-For security vulnerabilities, please see our [Security Policy](SECURITY.md) or email <security@threatflux.com>.
-
-## Roadmap
-
-See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Performance
 
@@ -315,9 +333,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v "$PWD:/data:ro" ghcr.io/threatflux/fil
 
 Clients then send `/data/...` paths and the header `Authorization: Bearer <token>`. If the server must be reachable
 under a name other than `localhost`, add `--allowed-host <name>`. The tools return file contents, so never publish the
-port without a token. More in [docs/MCP.md](docs/MCP.md#docker).
-
-These MCP recipes were not run for this change: no image with these flags exists until the next release.
+port without a token. More in [docs/MCP.md](docs/MCP.md#docker) and the [deployment guide](DEPLOYMENT_GUIDE.md).
 
 The runtime image is based on Chainguard's `glibc-dynamic` (Wolfi): it runs as the unprivileged user 65532 and has no
 shell or package manager.

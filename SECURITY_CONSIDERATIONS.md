@@ -41,17 +41,19 @@ Treat the scanner as a program that opens hostile files, because that is what it
 ### Limits in the code
 
 | Area | Limit |
-|------|-------|
+| --- | --- |
 | MCP tool results | `max_output_bytes`, default 80000, ceiling 400000; lists are paged |
 | Package analysis (npm, Python) | at most 400 files scanned, 1 MiB per file, 16 MiB in total, 50000 listed entries |
 | `analyze_file` hex dump | `hex_dump_size` at most 4096 bytes per call (default 256), an error above that |
 | `read_hex` | `length` at most 4096 per call |
 | `yara_scan_file` | default/max: `max_file_size` 100/100 MB, `max_files` 10000/100000, `timeout_seconds` 60/600 |
 | Concurrent MCP analyses | bounded; further calls wait |
+| Private copies of analyzed files | 4 GiB across all live copies (`FILE_SCANNER_SNAPSHOT_MAX_BYTES`) |
 | REST routes | 16 at a time, 120 second timeout |
 
-There is no per-call CPU or memory limit for a single analysis. Run the process under the operating
-system's limits (cgroups, `ulimit`, container limits) if you scan files you do not trust.
+There is no per-call CPU or memory limit for a single analysis, except in the `--isolation bwrap` sandbox, which runs
+only the `metadata` section of `analyze_file` (see [docs/MCP.md](docs/MCP.md#options)). Run the process under the
+operating system's limits (cgroups, `ulimit`, container limits) if you scan files you do not trust.
 
 ## The MCP server
 
@@ -63,6 +65,8 @@ client that started it can read any file that user can read. Narrow that with `-
 ```bash
 file-scanner mcp-stdio --allow-root ~/samples
 ```
+
+Use `--allow-file` to grant one file without its directory.
 
 With a root set, every tool path must resolve to a place under a root. The check resolves symlinks and
 `..` first, so a link that points outside the root is refused. A refused call returns an error that
@@ -102,12 +106,12 @@ server `limit` of `/strings/search` and `/strings/related` counts visible rows o
 conservative; the protections are these:
 
 | Protection | How |
-|------------|-----|
+| --- | --- |
 | Loopback only | `--host` defaults to `127.0.0.1`. |
 | DNS rebinding | The `Host` header must be `localhost`, `127.0.0.1`, `::1` or an `--allowed-host`. Otherwise 403. |
 | Browser requests | An `Origin` header must be a loopback origin or an `--allowed-origin`. No CORS wildcard. |
 | Authentication | `--auth-token` or `FILE_SCANNER_AUTH_TOKEN`: one shared bearer token on every route but `/health`. |
-| File scope | `--allow-root`, as above. |
+| File scope | `--allow-root` and `--allow-file`, as above. |
 
 The startup banner on stderr lists which of these are active. If you bind a non-loopback address without a
 token, or with a `Host` list that no remote client can match, the server prints a warning.
@@ -147,13 +151,22 @@ and paths from the analyzed files.
   `FILE_SCANNER_CACHE_DISK_MB`).
 - If the directory cannot be used, the server says so on stderr and keeps results in memory.
 
-If you analyze files that are confidential, put the cache on an encrypted volume, or use `--no-cache`.
+### Temporary copies
+
+Most MCP analyses first copy the file to a private directory under the system temporary directory, also with
+`--no-cache`, and remove the copy after the request. A forced kill can leave copies behind. Point
+`FILE_SCANNER_SNAPSHOT_DIR` at a dedicated private directory to control where they go; see
+[analyze_file](docs/MCP.md#analyze_file) in the MCP guide.
+
+If you analyze files that are confidential, put the cache and the temporary copies on an encrypted volume or a tmpfs, or
+use `--no-cache` to store no results.
 
 ## Dependencies and supply chain
 
 Releases are built from locked dependencies (`Cargo.lock`, `cargo build --locked`). CI runs `cargo
-deny` and security scanners, and the container image is scanned and signed. See `deny.toml`, the files in
-`.github/workflows/` and `docs/security/` for what is checked and what has been reviewed.
+deny` and security scanners, and the container image is scanned and signed. See `deny.toml` and the
+[workflow guide](.github/workflows/README.md) for what is checked, [vendor/README.md](vendor/README.md) for the patched
+dependencies, and [SECURITY.md](SECURITY.md#known-scanner-findings) for reviewed findings.
 
 ## Checklist
 
@@ -163,4 +176,4 @@ deny` and security scanners, and the container image is scanned and signed. See 
 - [ ] Keep HTTP on loopback, or put TLS, a token and a rate limit in front of it.
 - [ ] Pass the token through `FILE_SCANNER_AUTH_TOKEN`.
 - [ ] Treat tool output as untrusted data.
-- [ ] Decide where the cache lives, or turn it off.
+- [ ] Decide where the cache and the temporary copies live, or turn the cache off.

@@ -8,17 +8,14 @@ the MCP endpoint. For the MCP tools themselves, see [MCP.md](MCP.md).
 The package is `threatflux-file-scanner`. The library is imported as `file_scanner`, and the installed
 binary is `file-scanner`. The unrelated `file-scanner` crate on crates.io is not this project.
 
-The examples below use items that are in release 0.4.0 and later, and not in older releases (`scan_strings`,
-`scan_bytes`, `calculate_sha256_only`, the `rule_path`, `max_files` and `timeout_seconds` fields of
-`YaraScanRequest`, `files_matched`, `StateConfig`, `with_config` and `HttpConfig`). The crate is not on
-crates.io yet, so no version requirement resolves to it: depend on the repository, pinned to a release tag
-(`tag = "v0.4.0"` or later). Without a tag, the git dependency resolves the default branch. A dependent build
-also does not apply this repository's `[patch.crates-io]` entries, which Cargo ignores outside the workspace root;
-that build was not tried here.
+The crate is not on crates.io yet, so no version requirement resolves to it: depend on the repository, pinned to a
+[release tag](https://github.com/ThreatFlux/file-scanner/tags). Without a tag, the git dependency resolves the default
+branch. A dependent build does not apply this repository's `[patch.crates-io]` entries, which Cargo ignores outside the
+workspace root (see [vendor/README.md](../vendor/README.md#distribution-scope)).
 
 ```toml
 [dependencies]
-threatflux-file-scanner = { git = "https://github.com/ThreatFlux/file-scanner" }
+threatflux-file-scanner = { git = "https://github.com/ThreatFlux/file-scanner", tag = "v0.8.3" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 anyhow = "1"
 ```
@@ -33,7 +30,7 @@ its surface is large and has changed between releases: pin the version you test 
 All modules are public. The ones most programs need:
 
 | Module | What it has |
-|--------|-------------|
+| --- | --- |
 | `metadata` | `FileMetadata`: size, timestamps, permissions, hashes and the optional analysis sections. |
 | `hash` | `calculate_all_hashes`, `calculate_sha256_only`, `calculate_md5`; `Hashes`. |
 | `strings` | `extract_strings`, `scan_strings`, `scan_bytes`; `ExtractedStrings`, `StringScan`. |
@@ -169,8 +166,6 @@ refuse a path outside the roots, or a link that leaves them, with the same messa
 serves Streamable HTTP and the REST routes below; `HttpConfig::default()` binds `127.0.0.1:3000` with no
 token.
 
-The examples above were compiled and run against the library at this revision (not against a release older than 0.4.0).
-
 ## REST helper routes
 
 `mcp-http` serves a few plain HTTP routes on the same address as `/mcp`. They exist for scripts and for
@@ -178,7 +173,7 @@ looking at the caches. They are protected by the same Host and Origin checks, an
 one is set. Only `/health` is open without the token.
 
 | Route | Method | Purpose |
-|-------|--------|---------|
+| --- | --- | --- |
 | `/health` | GET | `{"status":"ok","service":"file-scanner-mcp","version":"...","transports":["streamable-http"]}` |
 | `/api/info` | GET | Route list, version and uptime. |
 | `/api-docs/openapi.json` | GET | OpenAPI 3.1 description of these routes. |

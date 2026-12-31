@@ -3,7 +3,7 @@
 This directory contains malicious behavior simulation programs in multiple compiled languages for testing
 the file scanner's detection capabilities.
 
-## ⚠️ WARNING
+## Warning
 
 These programs simulate malicious behaviors for testing purposes only. They:
 
@@ -14,13 +14,13 @@ These programs simulate malicious behaviors for testing purposes only. They:
 
 ## Supported Languages
 
-### Successfully Compiled (9 languages)
+### Prebuilt binaries (7 languages)
 
 | Language | Source File | Binary | Compiler | Key Features |
-|----------|-------------|---------|----------|--------------|
+| --- | --- | --- | --- | --- |
 | **C** | `c_advanced.c` | `c_advanced_binary` | gcc | Buffer overflows, format strings, ptrace |
 | **C++** | `cpp_test.cpp` | `cpp_test_binary` | g++ | Templates, polymorphism, anti-debug |
-| **Go** | `go_test.go` | `go_test_binary` | go | Goroutines, network ops, VM detection |
+| **Go** | `simple_go.go` | `go_test_binary` | go | Environment check, HTTP request to the fake domain |
 | **Go** | `crypto_miner.go` | `crypto_miner_binary` | go | CPU exhaustion, mining simulation |
 | **Rust** | `rust_test.rs` | `rust_test_binary` | rustc | Unsafe blocks, memory manipulation |
 | **Rust** | `packed_rust.rs` | `packed_rust_binary` | rustc | Self-modification, packing |
@@ -28,13 +28,15 @@ These programs simulate malicious behaviors for testing purposes only. They:
 | **D** | `d_test.d` | `d_test_binary` | gdc-13 | Template obfuscation, parallelism |
 | **Fortran** | `fortran_test.f90` | `fortran_test_binary` | gfortran | Matrix operations, resource burn |
 
-### Partial Implementation
+### Source only
 
-| Language | Source File | Status | Issue |
-|----------|-------------|---------|-------|
-| **Pascal** | `pascal_test.pas` | Source only | Compilation errors with modern FPC |
-| **Ada** | `ada_test.adb` | Source only | Type system conflicts |
-| **Zig** | `zig_test.zig` | Source only | Compiler not installed |
+| Language | Source File | Note |
+| --- | --- | --- |
+| **Pascal** | `pascal_test.pas` | Compilation errors with modern FPC |
+| **Ada** | `ada_test.adb` | Compilation errors (type conflicts) |
+| **Ada** | `ada_simple.adb` | Smaller Ada sample |
+| **Go** | `go_test.go` | Goroutines, network operations, VM detection |
+| **Zig** | `zig_test.zig` | No binary is checked in |
 
 ## Common Malicious Patterns
 
@@ -102,6 +104,10 @@ sudo apt-get install -y golang-go
 ./compile_all.sh
 ```
 
+The script builds the Pascal, Nim, D, Fortran and Ada programs whose compiler is installed. Build the C, C++, Go and
+Rust programs by hand, as below. The checked-in binaries are test inputs with fixed hashes and offsets, so do not
+commit rebuilt ones without updating the tests.
+
 ### Manual Compilation Examples
 
 ```bash
@@ -112,7 +118,7 @@ gcc -O2 c_advanced.c -o c_advanced_binary -lpthread
 g++ -O2 cpp_test.cpp -o cpp_test_binary
 
 # Go
-go build -o go_test_binary go_test.go
+go build -o go_test_binary simple_go.go
 
 # Rust
 rustc -O rust_test.rs -o rust_test_binary

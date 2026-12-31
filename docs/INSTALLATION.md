@@ -5,8 +5,9 @@ This guide covers installing File Scanner on various platforms.
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
-- [Installing from crates.io](#installing-from-cratesio)
+- [Prebuilt Binaries](#prebuilt-binaries)
 - [Building from Source](#building-from-source)
+- [Installing from crates.io](#installing-from-cratesio)
 - [Docker Installation](#docker-installation)
 - [Platform-Specific Instructions](#platform-specific-instructions)
   - [Linux](#linux)
@@ -35,23 +36,17 @@ This guide covers installing File Scanner on various platforms.
 
 - **Git**: For cloning the repository
 - **Make**: For using the Makefile (optional)
+
+### Also needed to build
+
 - **C compiler**: Some dependencies compile C code (pkg-config and OpenSSL are not needed)
+- **clang and lld**, on x86_64 Linux only: `.cargo/config.toml` in this repository selects them as the linker
 
-## Installing from crates.io
+## Prebuilt Binaries
 
-The crate is published as `threatflux-file-scanner` (the `file-scanner` name on
-crates.io belongs to an unrelated crate) and installs the `file-scanner` binary:
-
-```bash
-cargo install threatflux-file-scanner --locked
-```
-
-Until [crates.io](https://crates.io/crates/threatflux-file-scanner) lists a
-release, build from source or download a binary from
-[GitHub Releases](https://github.com/ThreatFlux/file-scanner/releases). The
-crates.io build uses the upstream YARA-X release; release binaries and container
-images carry the vendored YARA-X security patch described in
-[vendor/README.md](../vendor/README.md).
+[GitHub Releases](https://github.com/ThreatFlux/file-scanner/releases) carry archives for Linux and macOS (x86_64 and
+arm64) and Windows (x86_64), each with a `.sha256` file beside it. Unpack the archive and put `file-scanner` on your
+`PATH`.
 
 ## Building from Source
 
@@ -84,18 +79,31 @@ cargo run -- /path/to/file
 ### Using Make
 
 ```bash
-# Build release version
-make build
+# Build release version (make build is the debug build)
+make release
 
-# Run tests
+# Run the fast unit tests
 make test
 
-# Install to system
+# Install to ~/.cargo/bin
 make install
 
 # Clean build artifacts
 make clean
 ```
+
+## Installing from crates.io
+
+This works once [crates.io](https://crates.io/crates/threatflux-file-scanner) lists a release. Until then use a prebuilt
+binary or build from source. The crate is named `threatflux-file-scanner`, because the `file-scanner` name belongs to an
+unrelated crate, and installs the `file-scanner` binary:
+
+```bash
+cargo install threatflux-file-scanner --locked
+```
+
+That build uses the upstream YARA-X release. Release binaries and container images carry the vendored YARA-X patch
+described in [vendor/README.md](../vendor/README.md#distribution-scope).
 
 ## Docker Installation
 
@@ -117,9 +125,6 @@ To run the MCP server from the image (which needs the files mounted at a path th
 # Build the image
 docker build -t file-scanner .
 
-# Run with volume mount
-docker run -v /path/to/files:/data file-scanner /data/file.bin
-
 # The runtime image has no shell; pass scanner arguments directly
 docker run --rm -v /path/to/files:/data:ro file-scanner /data/file.bin --all --format json
 ```
@@ -127,12 +132,11 @@ docker run --rm -v /path/to/files:/data:ro file-scanner /data/file.bin --all --f
 ### Docker Compose
 
 ```yaml
-version: '3.8'
 services:
   file-scanner:
     build: .
     volumes:
-      - ./samples:/data
+      - ./samples:/data:ro
     command: ["/data/sample.exe", "--format", "json"]
 ```
 
@@ -145,7 +149,7 @@ services:
 ```bash
 # Install build dependencies
 sudo apt-get update
-sudo apt-get install -y build-essential
+sudo apt-get install -y build-essential clang lld
 
 # Optional: Install signature verification tools
 sudo apt-get install -y osslsigncode gpg
@@ -158,7 +162,7 @@ cargo build --release
 
 ```bash
 # Install build dependencies
-sudo dnf install -y gcc
+sudo dnf install -y gcc clang lld
 
 # Optional: Install signature verification tools
 sudo dnf install -y osslsigncode gnupg2
@@ -171,10 +175,7 @@ cargo build --release
 
 ```bash
 # Install build dependencies
-sudo pacman -S base-devel
-
-# Optional: Install from AUR (coming soon)
-# yay -S file-scanner
+sudo pacman -S base-devel clang lld
 
 # Build File Scanner
 cargo build --release
@@ -186,13 +187,7 @@ cargo build --release
 # Install Xcode Command Line Tools
 xcode-select --install
 
-# Install Homebrew (if not installed)
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-# Install dependencies
-# No extra packages needed (Xcode command line tools suffice)
-
-# Optional: Install signature verification tools
+# Optional: Install signature verification tools (needs Homebrew)
 brew install osslsigncode gnupg
 
 # Build File Scanner
@@ -227,7 +222,7 @@ cargo build --release
 ```bash
 # Inside WSL2, follow Linux instructions
 sudo apt-get update
-sudo apt-get install -y build-essential
+sudo apt-get install -y build-essential clang lld
 cargo build --release
 ```
 
@@ -260,32 +255,8 @@ cargo build --release
 
 ### Test Program Compilers
 
-To compile the test programs:
-
-```bash
-# C/C++ compilers
-sudo apt-get install gcc g++
-
-# Go
-sudo apt-get install golang
-
-# Rust (already installed)
-
-# Nim
-curl https://nim-lang.org/choosenim/init.sh -sSf | sh
-
-# D Language
-sudo apt-get install gdc-13
-
-# Fortran
-sudo apt-get install gfortran
-
-# Pascal
-sudo apt-get install fpc
-
-# Ada
-sudo apt-get install gnat
-```
+The sample binaries in `test_programs/` are prebuilt. To rebuild them, see
+[test_programs/README.md](../test_programs/README.md).
 
 ## Verifying Installation
 
@@ -336,6 +307,10 @@ rustup default stable
 Install a C compiler (`build-essential` on Debian and Ubuntu, `gcc` on Fedora, Xcode command line tools on macOS).
 OpenSSL and pkg-config are not needed.
 
+#### "linker `clang` not found" or "invalid linker name in argument '-fuse-ld=lld'"
+
+On x86_64 Linux this repository links with clang and lld. Install both packages (`clang` and `lld`).
+
 #### Permission Denied
 
 ```bash
@@ -362,8 +337,7 @@ sudo swapon /swapfile
 ### Getting Help
 
 - Check [GitHub Issues](https://github.com/ThreatFlux/file-scanner/issues)
-- Join our [Discord Community](https://discord.gg/threatflux)
-- Email: <support@threatflux.com>
+- Ask in [GitHub Discussions](https://github.com/ThreatFlux/file-scanner/discussions)
 
 ## Next Steps
 

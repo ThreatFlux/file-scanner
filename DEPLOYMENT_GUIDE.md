@@ -14,8 +14,9 @@ What exists:
 - Loopback bind by default (`--host 127.0.0.1`).
 - A `Host` header allow-list and an `Origin` allow-list (`--allowed-host`, `--allowed-origin`).
 - An optional bearer token (`--auth-token` or `FILE_SCANNER_AUTH_TOKEN`) on every route except `/health`.
-- A path scope (`--allow-root`, repeatable, or `FILE_SCANNER_ALLOWED_ROOTS`): every tool path must
-  resolve, symlinks and `..` included, to a place under one of the roots. The cache and string tools and routes
+- A path scope (`--allow-root` for a directory and `--allow-file` for a single file, both repeatable, or
+  `FILE_SCANNER_ALLOWED_ROOTS`): every tool path must resolve, symlinks and `..` included, to a place under one of the
+  roots or to a granted file. The cache and string tools and routes
   also show only entries of files inside a root. Counts and sizes (`cache_status` `stats`, `/cache/stats`, string
   totals) stay global.
 - A limit of 16 concurrent REST requests and a 120 second REST timeout.
@@ -28,6 +29,9 @@ What does not exist, and belongs in the layer in front of the server:
 - A configuration file. Everything is a command-line flag or one of the environment variables below.
 - `/ready` and `/metrics` routes. Use `/health` for liveness and readiness.
 
+`--isolation bwrap` (Linux) runs the `metadata` section of `analyze_file` in a bubblewrap sandbox and refuses every
+other analysis; see [docs/MCP.md](docs/MCP.md#options).
+
 ## Command-line reference
 
 `file-scanner mcp-http` (`mcp-sse` is a deprecated alias that starts the same server):
@@ -39,21 +43,36 @@ What does not exist, and belongs in the layer in front of the server:
       --allowed-origin <ORIGIN>  Extra browser Origin to accept (`scheme://host[:port|:*]`); repeatable
       --auth-token <TOKEN>       Bearer token every request except /health must present
       --allow-root <DIR>         Directory the tools may read; repeatable
+      --allow-file <FILE>        Single existing file the tools may read; repeatable
+      --require-canonical-scope  Refuse to start when a granted path is redirected elsewhere
+      --release-catalog <FILE>   JSON catalog of release SHA-256 digests for offline comparison
       --cache-dir <DIR>          Directory for cached results (private, mode 0700)
       --no-cache                 Turn result caching off
+      --require-empty-snapshot-dir
+                                 Refuse to start unless FILE_SCANNER_SNAPSHOT_DIR is empty and writable
+      --isolation <PROFILE>      Where analyses run: none or bwrap [default: none]
+      --analysis-memory-mb <MIB>
+                                 Address-space limit per sandbox process (bwrap only, default 1024)
+      --analysis-timeout-seconds <SECONDS>
+                                 Deadline per sandboxed analysis (bwrap only, default 120)
 ```
 
-`file-scanner mcp-stdio` takes `--allow-root`, `--cache-dir` and `--no-cache`.
+`file-scanner mcp-stdio` takes the same options except the first five, which are for HTTP.
 
 Environment variables the binary reads:
 
 | Variable | Effect |
-|----------|--------|
+| --- | --- |
 | `FILE_SCANNER_AUTH_TOKEN` | Same as `--auth-token`. Prefer it: command lines are visible to other users. |
 | `FILE_SCANNER_ALLOWED_ROOTS` | `:`-separated directories; used when no `--allow-root` is given. |
 | `FILE_SCANNER_CACHE_DIR` | Same as `--cache-dir`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | In-memory budget of the section cache, in MiB (default 256). |
-| `FILE_SCANNER_CACHE_DISK_MB` | On-disk cache budget, in MiB. |
+| `FILE_SCANNER_CACHE_DISK_MB` | On-disk cache budget, in MiB (default 1024). |
+| `FILE_SCANNER_SNAPSHOT_DIR` | Existing private directory for the temporary copies of analyzed files. |
+| `FILE_SCANNER_SNAPSHOT_MAX_BYTES` | Limit across all live copies, in bytes (default 4 GiB). |
+| `FILE_SCANNER_ISOLATION` | Same as `--isolation`. |
+| `FILE_SCANNER_ANALYSIS_MEMORY_MB` | Same as `--analysis-memory-mb`. |
+| `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Same as `--analysis-timeout-seconds`. |
 | `XDG_CACHE_HOME`, `HOME` | Choose the default cache directory (below). |
 
 No other variable has an effect. `RUST_LOG` does nothing: the server has no logger. It prints a startup
@@ -73,7 +92,7 @@ file-scanner mcp-http --port 3000 --allow-root /srv/samples
 Real startup output (shortened):
 
 ```text
-file-scanner 0.4.0 MCP HTTP server listening on http://127.0.0.1:3000/mcp
+file-scanner 0.8.3 MCP HTTP server listening on http://127.0.0.1:3000/mcp
   REST helpers on the same address: /health, /api/info, /tools/list, /tools/call, /cache/*, /strings/*, ...
   Host allow-list: localhost, 127.0.0.1, ::1
   Origin check: loopback origins; no CORS wildcard
@@ -104,7 +123,7 @@ print the token there with `echo "$FILE_SCANNER_AUTH_TOKEN"` before you start it
 
 ```bash
 curl -s http://127.0.0.1:3000/health
-# {"status":"ok","service":"file-scanner-mcp","version":"0.4.0","transports":["streamable-http"]}
+# {"status":"ok","service":"file-scanner-mcp","version":"0.8.3","transports":["streamable-http"]}
 
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3000/tools/list
 # 401   (when a token is set and none is sent)
@@ -246,20 +265,17 @@ Notes:
   world-readable, run as yourself with `--user "$(id -u):$(id -g)"` (add `--cache-dir` under `/tmp`, as
   below, because that user cannot write to the image's own directories).
 - The cache directory should be writable. If it is not, the server prints "cache directory ... is not
-  usable" on stderr and keeps results in memory only. With `docker run --read-only`, add `--tmpfs /tmp` and
+  usable" on stderr and keeps results in memory only.
+- Most MCP analyses read a private copy of the file in the temporary directory, and fail if it is not writable. With
+  `docker run --read-only`, add `--tmpfs /tmp`, large enough for the files analyzed at the same time, and
   `--cache-dir /tmp/file-scanner-cache` to keep the on-disk cache.
 - The image's `HEALTHCHECK` runs `file-scanner --help`, which only proves that the binary starts. For
   the HTTP server, probe `GET /health`.
 - Build it yourself with `docker build -t file-scanner .`.
 
 The untagged image is `latest`, which follows the newest accepted build of the main branch, not a release.
-Release 0.3.13 and older images do not have `--allow-root`, `--host`, `--allowed-host` or token support:
-these commands need a newer image, such as one of release 0.4.0 or later (check the tags with
-`crane ls ghcr.io/threatflux/file-scanner`), or one you build yourself with `docker build -t file-scanner .`
-(then use `file-scanner` in place of `ghcr.io/threatflux/file-scanner`).
-The `docker run` commands above are written from the Dockerfile's `ENTRYPOINT` and `WORKDIR`. They were
-not run against a built image when this guide was written; the same arguments were run against the
-native binary.
+Pin a release with its version tag, for example `ghcr.io/threatflux/file-scanner:0.8.3`. Images of release 0.3.13
+and older do not have `--allow-root`, `--host`, `--allowed-host` or token support.
 
 ## Kubernetes
 
@@ -275,8 +291,7 @@ kubectl create secret generic file-scanner --from-literal=token="$(openssl rand 
 To read the token back for a client, run
 `kubectl get secret file-scanner -o jsonpath='{.data.token}' | base64 -d`.
 
-The example uses `:latest`. Choose an image whose `mcp-http --help` lists `--require-empty-snapshot-dir`,
-or build this revision. Give each scanner a dedicated snapshot volume. The example allows 4 GiB of
+The example uses `:latest`; pin a release tag for production. Give each scanner a dedicated snapshot volume. The example allows 4 GiB of
 live copies on a 5 GiB volume. Size the volume and node storage for your workload and filesystem overhead.
 
 ```yaml
@@ -432,7 +447,7 @@ call `/health` and `POST /tools/list` with your token, as shown above.
 ## Troubleshooting
 
 | Symptom | Cause |
-|---------|-------|
+| --- | --- |
 | `403` from a remote client | The client's `Host` is not allowed. Add `--allowed-host name[:port]`. |
 | `401` | A token is set and the request has no `Authorization: Bearer ...` header. |
 | Path is outside the directories the server may read | Not under any `--allow-root`. Pass a path under one. |

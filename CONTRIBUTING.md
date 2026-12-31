@@ -43,9 +43,8 @@ We are committed to providing a welcoming and inclusive environment. Please read
    # Install Rust
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-   # Install development tools
-   rustup component add rustfmt clippy
-   cargo install cargo-watch cargo-nextest
+   # On x86_64 Linux the repository links with clang and lld
+   sudo apt-get install -y build-essential clang lld
    ```
 
 3. **Build and Test**
@@ -56,16 +55,18 @@ We are committed to providing a welcoming and inclusive environment. Please read
    cargo clippy
    ```
 
+   rustup installs the pinned toolchain with rustfmt and clippy from `rust-toolchain.toml`.
+
 ## How to Contribute
 
 ### Ways to Contribute
 
-- 🐛 **Report Bugs**: Open an issue describing the bug
-- 💡 **Suggest Features**: Open an issue with your idea
-- 📝 **Improve Documentation**: Fix typos, clarify instructions
-- 🔧 **Submit Code**: Fix bugs or implement features
-- 🧪 **Add Tests**: Improve test coverage
-- 👀 **Code Review**: Review pull requests
+- **Report Bugs**: Open an issue describing the bug
+- **Suggest Features**: Open an issue with your idea
+- **Improve Documentation**: Fix typos, clarify instructions
+- **Submit Code**: Fix bugs or implement features
+- **Add Tests**: Improve test coverage
+- **Code Review**: Review pull requests
 
 ### Good First Issues
 
@@ -98,25 +99,27 @@ cargo build
 # Release build
 cargo build --release
 
-# Watch mode (auto-rebuild)
+# Watch mode (auto-rebuild; needs cargo-watch)
 cargo watch -x build
 ```
 
 ### Running
 
 ```bash
-# Run with debug output
-RUST_LOG=debug cargo run -- /path/to/file
+# Scan a file with the debug build
+cargo run -- /path/to/file
 
-# Run specific example
-cargo run --example basic_scan
+# Start the MCP server on stdin and stdout
+cargo run -- mcp-stdio
 ```
+
+The scanner has no log-level setting: `RUST_LOG` has no effect.
 
 ## Coding Standards
 
 ### Rust Style Guide
 
-We follow the official [Rust Style Guide](https://doc.rust-lang.org/1.0.0/style/):
+We follow the official [Rust Style Guide](https://doc.rust-lang.org/style-guide/):
 
 ```rust
 // Good: Use descriptive names
@@ -148,7 +151,8 @@ benchmark compilation, MSRV, audit, dependency policy, and every workflow file.
 Tests and timeouts propagate failure; no integration failures are suppressed.
 
 Install actionlint 1.7.12 and yamllint 1.38.0 before the workflow gate. Tool paths
-can be supplied through `ACTIONLINT_BIN` and `YAMLLINT_BIN`. Cargo audit 0.23.0
+can be supplied through `ACTIONLINT_BIN` and `YAMLLINT_BIN`. The hook installer and the workflow gate also need
+`ripgrep`, and actionlint uses `shellcheck` for embedded scripts. Cargo audit 0.23.0
 and cargo-deny 0.22.3 are the pinned security tools used by CI.
 
 The optional `.pre-commit-config.yaml` adds file validation and extra Rust checks
@@ -166,11 +170,8 @@ cargo fmt
 # Check formatting
 cargo fmt -- --check
 
-# Lint with strict warnings (library code)
-cargo clippy --lib --bins -- -D warnings
-
-# Lint tests (standard warnings)
-cargo clippy --tests -- -W clippy::all
+# Lint everything, as CI does
+make lint
 
 # Security audit
 cargo audit
@@ -183,21 +184,12 @@ cargo audit
 - Keep comments up-to-date with code
 
 ```rust
-/// Calculates the SHA256 hash of a file.
+/// Calculates the SHA-256 hash of a file, as lowercase hex.
 ///
-/// # Arguments
-/// * `path` - Path to the file
+/// # Errors
 ///
-/// # Returns
-/// * `Ok(String)` - Hex-encoded hash
-/// * `Err(Error)` - If file cannot be read
-///
-/// # Example
-/// ```
-/// let hash = calculate_sha256("/path/to/file")?;
-/// println!("SHA256: {}", hash);
-/// ```
-pub fn calculate_sha256(path: &Path) -> Result<String> {
+/// Returns an error if the file cannot be read.
+pub async fn calculate_sha256_only(path: &Path) -> Result<String> {
     // Implementation
 }
 ```
@@ -230,6 +222,9 @@ cargo test test_name
 # Run with output
 cargo test -- --nocapture
 
+# Run the two timing-sensitive hash tests, which are ignored by default
+cargo test --locked --test hash_test -- --ignored
+
 # Run benchmarks
 cargo bench
 ```
@@ -241,33 +236,34 @@ cargo bench
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_file_hash() {
-        let path = Path::new("test_data/sample.txt");
-        let hash = calculate_sha256(path).unwrap();
-        assert_eq!(hash, "expected_hash_value");
+    #[tokio::test]
+    async fn hashes_a_known_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            calculate_sha256_only(&path).await.unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
-    #[test]
-    #[should_panic(expected = "file not found")]
-    fn test_missing_file() {
-        let path = Path::new("nonexistent.txt");
-        calculate_sha256(path).unwrap();
+    #[tokio::test]
+    async fn a_missing_file_is_an_error() {
+        assert!(calculate_sha256_only(Path::new("nonexistent.txt")).await.is_err());
     }
 }
 ```
 
+Integration tests go in `tests/`. The sample binaries they use are in `test_programs/`.
+
 ### Test Coverage
 
 ```bash
-# Install cargo-tarpaulin
-cargo install cargo-tarpaulin
+# Install cargo-llvm-cov (this target also installs sccache)
+make setup-optimization
 
-# Generate coverage report
-cargo tarpaulin --out Html
-
-# View report
-open tarpaulin-report.html
+# Generate the report in target/llvm-cov/html/
+make coverage-html
 ```
 
 ## Pull Request Process
@@ -286,9 +282,7 @@ open tarpaulin-report.html
 3. **Test Your Changes**
 
    ```bash
-   cargo test
-   cargo clippy
-   cargo fmt
+   make ci-local
    ```
 
 4. **Commit Your Changes**
@@ -339,26 +333,7 @@ Please include:
 - Actual behavior
 - Error messages/logs
 
-**Template:**
-
-```markdown
-**Version:** 0.1.0
-**OS:** Ubuntu 22.04
-
-**Description:**
-Brief description of the bug
-
-**Steps to Reproduce:**
-1. Run `file-scanner /path/to/file`
-2. ...
-
-**Expected:** What should happen
-**Actual:** What actually happens
-
-**Logs:**
-```text
-Error output here
-```
+The [bug report form](.github/ISSUE_TEMPLATE/bug_report.md) asks for these.
 
 ### Feature Requests
 
@@ -369,23 +344,7 @@ Please include:
 - Alternative solutions
 - Additional context
 
-**Template:**
-
-```markdown
-**Feature:** Brief title
-
-**Use Case:**
-Describe when/why this would be useful
-
-**Proposed Solution:**
-How you think it should work
-
-**Alternatives:**
-Other ways to solve this
-
-**Additional Context:**
-Any other relevant information
-```
+The [feature request form](.github/ISSUE_TEMPLATE/feature_request.md) asks for these.
 
 ## Security Vulnerabilities
 
@@ -393,7 +352,8 @@ Any other relevant information
 
 Instead:
 
-1. Email <security@threatflux.com>
+1. Open a private [security advisory](https://github.com/ThreatFlux/file-scanner/security/advisories/new), or email
+   <security@threatflux.com>
 2. Include:
    - Description of vulnerability
    - Steps to reproduce
@@ -408,7 +368,6 @@ See [SECURITY.md](SECURITY.md) for details.
 
 - **GitHub Issues**: Bug reports, feature requests
 - **GitHub Discussions**: General questions, ideas
-- **Discord**: Real-time chat (coming soon)
 - **Email**: <contact@threatflux.com>
 
 ### Getting Help
@@ -416,15 +375,6 @@ See [SECURITY.md](SECURITY.md) for details.
 - Check existing issues/discussions
 - Read the documentation
 - Ask in GitHub Discussions
-- Join our Discord server
-
-### Recognition
-
-Contributors are recognized in:
-
-- Release notes
-- Contributors file
-- Project README
 
 ## Development Tips
 
@@ -450,11 +400,12 @@ cargo audit
 ### Performance Testing
 
 ```bash
-# Profile with flamegraph
+# Profile with flamegraph (needs cargo-flamegraph)
 cargo flamegraph -- /path/to/large/file
 
-# Benchmark specific function
-cargo bench -- hash
+# Run the hash or the parser benchmarks
+cargo bench --bench hash_benchmark
+cargo bench --bench parser_benchmark
 
 # Memory profiling
 valgrind --tool=massif target/release/file-scanner /path/to/file
@@ -468,9 +419,6 @@ rust-lldb target/debug/file-scanner /path/to/file
 
 # Debug with gdb
 rust-gdb target/debug/file-scanner /path/to/file
-
-# Enable debug logging
-RUST_LOG=file_scanner=debug cargo run -- /path/to/file
 ```
 
 ## License
@@ -479,4 +427,4 @@ By contributing, you agree that your contributions will be licensed under the MI
 
 ---
 
-Thank you for contributing to File Scanner! 🎉
+Thank you for contributing to File Scanner!

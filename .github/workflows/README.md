@@ -10,8 +10,8 @@ finding.
 ## Workflows
 
 - `ci.yml` (push and pull request to `main`): formatting, Clippy, tests on Linux
-  and macOS (stable and beta), MSRV, coverage, benchmark compilation, the MCP stdio
-  smoke test and a Docker build.
+  and macOS (pinned stable and beta), the YARA crypto harness, MSRV, coverage, benchmark
+  compilation, the MCP stdio smoke test and a Docker build.
 - `security.yml` (push and pull request to `main`, daily): cargo-audit, cargo-deny,
   CodeQL, dependency review, SBOM, TruffleHog and Semgrep.
 - `docker.yml` (source changes, `v*` tags, weekly): builds the minimal glibc image,
@@ -19,7 +19,8 @@ finding.
   before promoting its GHCR aliases.
 - `performance.yml` (push and pull request to `main`, weekly): Criterion
   benchmarks; results from `main` are published to GitHub Pages.
-- `validate.yml` (workflow changes): yamllint, actionlint and zizmor.
+- `validate.yml` (workflow changes): yamllint, actionlint and zizmor, plus a Docker
+  build when it runs outside a pull request.
 - `auto-release.yml` (successful CI and Security Audit on `main`, manual): opens
   a release PR or publishes an approved release after it lands on `main`.
 - `crate-chain.yml` (every three hours, manual): opens a pull request that moves
@@ -50,7 +51,7 @@ To rehearse a release without creating anything:
 gh workflow run auto-release.yml -f dry_run=true
 
 # Build, package and verify the current main as a release
-gh workflow run release.yml --ref main -f version=0.3.5 -f dry_run=true
+gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=true
 ```
 
 A `release.yml` dry run builds every target, generates the SBOM, runs the

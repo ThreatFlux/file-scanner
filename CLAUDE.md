@@ -3,8 +3,8 @@
 ## Project Overview
 
 A native file scanner written in Rust that provides detailed metadata, hash calculations,
-string extraction, binary analysis, hex dumping, and digital signature verification. Built using Rust 1.100.0
-with modern async capabilities and multiple output formats.
+string extraction, binary analysis, hex dumping, and digital signature verification. It is a command-line tool, a
+library and an MCP server in one crate.
 
 ## Key Features
 
@@ -25,6 +25,7 @@ with modern async capabilities and multiple output formats.
   typosquatting and a small built-in advisory table
 - **Python Package Analysis**: The same for Python packages (wheel, sdist, zip, directories), including setup.py
   checks
+- **Debian and Cargo Package Analysis**: Offline checks of `.deb` and `.crate` files and the files inside them
 - **Other Formats**: PDF and Office macro triage, scripts, archives (zip, tar, RAR, 7z) and Java archives
 
 ## Build and Test Commands
@@ -86,12 +87,18 @@ src/
 ├── package_scan.rs          # Shared loader and source scanner of the npm and Python analyzers
 ├── npm_analysis.rs, npm_vuln_db.rs               # analyze_npm_package, advisory and malicious-name tables
 ├── python_analysis.rs, python_vuln_db.rs         # analyze_python_package, advisory and malicious-name tables
+├── deb_analysis.rs, cargo_analysis.rs            # analyze_deb_package, analyze_cargo_package
+├── package_payload.rs       # YARA, script and entropy checks on files embedded in those packages
+├── isolation.rs             # --isolation bwrap: file admission and the sandboxed worker
 ├── cache.rs                 # Analysis history cache (per-hash files, bounded, LRU)
 ├── string_tracker_compat.rs # String tracker over the threatflux-string-analysis library
 ├── mcp_server.rs            # FileScannerMcp handler, request types, ServerHandler impl
 ├── mcp_server/
 │   ├── output.rs            # Compact JSON, the max_output_bytes budget, paging helper (page, PageArgs)
-│   ├── paths.rs             # ~ expansion, --allow-root policy, file-kind checks
+│   ├── paths.rs             # ~ expansion, --allow-root and --allow-file policy, file-kind checks
+│   ├── provenance.rs        # Release catalog (--release-catalog) and digest comparison
+│   ├── snapshot.rs          # Private temporary copies of analyzed files, with a size limit
+│   ├── string_filters.rs    # Shared filters of query_analysis and search_strings
 │   ├── state.rs             # ServerState: caches, string tracker, section cache, concurrency limit
 │   ├── tools_analyze.rs     # analyze_file, query_analysis, disassemble, read_hex, compare_files,
 │   │                        #   llm_analyze_file (helpers in tools_analyze/)
@@ -108,7 +115,6 @@ src/
     └── rest.rs              # REST helper routes (/health, /tools/*, /cache/*, /strings/*, OpenAPI)
 ```
 
-The old hand-written JSON-RPC dispatcher, the uncompiled `src/mcp/` tree and the `string_tracker.rs` file are gone.
 Add a tool by writing a `#[tool]` method in the matching `tools_*.rs` file; the SDK builds the tools/list entry and
 input schema from the request struct, and the REST `/tools/*` routes use the same definitions.
 
@@ -139,7 +145,7 @@ capabilities:
 
 - **C** (`c_advanced_binary`): Buffer overflows, format strings, anti-debugging
 - **C++** (`cpp_test_binary`): Polymorphism, templates, anti-analysis
-- **Go** (`go_test_binary`, `crypto_miner_binary`): Goroutines, crypto mining
+- **Go** (`go_test_binary`, `crypto_miner_binary`): Network beacon, crypto mining
 - **Rust** (`rust_test_binary`, `packed_rust_binary`): Unsafe operations, packing
 - **Nim** (`nim_test_binary`): Compile-time obfuscation, metaprogramming
 - **D** (`d_test_binary`): Template obfuscation, parallel processing
@@ -157,7 +163,7 @@ All test binaries simulate malicious behaviors including:
 
 ## Development Notes
 
-- Built with the project Rust 1.100.0 toolchain
+- Development uses the toolchain pinned in `rust-toolchain.toml` (1.101.0); the MSRV is `rust-version` in `Cargo.toml`
 - Uses async processing for hash calculations to improve performance on large files
 - Modular design allows easy extension for new file formats or analysis types
 - Memory-efficient processing with configurable limits for large files
@@ -211,7 +217,8 @@ working on the code.
   `Host` and `Origin` headers; `--auth-token` (or `FILE_SCANNER_AUTH_TOKEN`) requires a bearer token on every route
   except `/health`; no CORS wildcard. Options: `--port`, `--host`, `--allowed-host`, `--allowed-origin`.
 - `mcp-sse`: deprecated alias of `mcp-http`. The SSE transport and `/sse` route no longer exist.
-- All three take `--allow-root <dir>` (repeatable; `FILE_SCANNER_ALLOWED_ROOTS`, `:`-separated), `--cache-dir`
+- All three take `--allow-root <dir>` (repeatable; `FILE_SCANNER_ALLOWED_ROOTS`, `:`-separated), `--allow-file <file>`
+  (repeatable), `--require-canonical-scope`, `--release-catalog <file>`, `--require-empty-snapshot-dir`, `--cache-dir`
   (`FILE_SCANNER_CACHE_DIR`), `--no-cache` and `--isolation none|bwrap` (`FILE_SCANNER_ISOLATION`). With `bwrap`
   (Linux, needs `--allow-root`, `src/isolation.rs`) only `analyze_file` `sections: ["metadata"]` runs: one `openat2`
   descriptor beneath a preopened root, hashed and read only inside a bubblewrap sandbox, cached under
@@ -272,9 +279,10 @@ Design rules every tool follows:
 - Location: `--cache-dir`, else `FILE_SCANNER_CACHE_DIR`, else `$XDG_CACHE_HOME/file-scanner`, else
   `~/.cache/file-scanner` (Linux) or `~/Library/Caches/file-scanner` (macOS). Mode 0700 directory, 0600 files. An
   unusable directory degrades to memory-only with one line on stderr.
-- `FILE_SCANNER_CACHE_DISK_MB` and `FILE_SCANNER_SECTION_CACHE_MB` set the budgets. The only `FILE_SCANNER_*`
-  variables are these two plus `FILE_SCANNER_CACHE_DIR`, `FILE_SCANNER_ALLOWED_ROOTS`, `FILE_SCANNER_AUTH_TOKEN` and
-  `FILE_SCANNER_ISOLATION`.
+- `FILE_SCANNER_CACHE_DISK_MB` and `FILE_SCANNER_SECTION_CACHE_MB` set the budgets. The only other `FILE_SCANNER_*`
+  variables are `FILE_SCANNER_CACHE_DIR`, `FILE_SCANNER_ALLOWED_ROOTS`, `FILE_SCANNER_AUTH_TOKEN`,
+  `FILE_SCANNER_ISOLATION`, `FILE_SCANNER_ANALYSIS_MEMORY_MB`, `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS`,
+  `FILE_SCANNER_SNAPSHOT_DIR` and `FILE_SCANNER_SNAPSHOT_MAX_BYTES`.
 
 ### Client configuration
 
@@ -389,16 +397,8 @@ The same design for Python: a local `.whl`, `.tar.gz`/`.tgz`, `.zip`, a source d
 - Library: `file_scanner::python_analysis::analyze_python_package(path)`.
 - CLI: `file-scanner analyze-python <path>`.
 
-## Future Enhancement Ideas
+## Reviewed sources
 
-- Support for additional binary formats (.NET assemblies, DEX code)
-- Extended signature verification (jar signing, etc.)
-- File content classification using machine learning
-- Batch processing capabilities
-- Plugin architecture for custom analyzers
-- Enhanced MCP features (resources, prompts)
-- Ruby gem security analysis
-- Vulnerable-library (CVE) checks for Java archives
-- Container image scanning
-
-GitHub Pages is configured for benchmark results.
+Rust files that mention certificate or TLSH types, and the vendored YARA-X and zlib sources, are pinned by hash. After
+an edit to one of them `make codeql-review-check` or `make native-zlib-check` fails until the change is reviewed; see
+`docs/CODEQL_REVIEWED_FINDINGS.md` and `vendor/README.md`.

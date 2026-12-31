@@ -8,7 +8,7 @@
 #
 # Base images are pinned by multi-arch index digest for reproducibility.
 # Refresh with: docker buildx imagetools inspect <image>
-# Dependabot tracks both image references. See docs/security for fix evidence.
+# Dependabot tracks both image references.
 
 # rust 1.101.0 on Debian 13 (trixie); multi-arch index digest
 FROM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS rust-base
@@ -131,8 +131,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 #   MCP, HTTP:    docker run --rm -p 127.0.0.1:3000:3000 -v DIR:/data:ro <image> \
 #                   mcp-http --host 0.0.0.0 --allow-root /data \
 #                   (set FILE_SCANNER_AUTH_TOKEN with -e)
-# (These need an image newer than release 0.3.13, such as release 0.4.0 or later.) Tool calls name paths
-# inside the container, so only mounted files can be analyzed.
+# Tool calls name paths inside the container, so only mounted files can be analyzed.
 # The HTTP server must bind 0.0.0.0 here for Docker to reach it; publish the port on 127.0.0.1.
 # See DEPLOYMENT_GUIDE.md.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/file-scanner"]

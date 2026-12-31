@@ -22,8 +22,7 @@ then a paged drill-down. Full analysis runs are cached, so the follow-up questio
 
 ## Quick start
 
-Install the binary (see [INSTALLATION.md](INSTALLATION.md)); `cargo install threatflux-file-scanner --locked`
-(crates.io may not list a release yet; if the install fails, build from source or use GitHub Releases)
+Install the binary (see [INSTALLATION.md](INSTALLATION.md)); from a checkout, `cargo install --path . --locked`
 puts it at `~/.cargo/bin/file-scanner`. Then pick a transport.
 
 ### stdio (recommended)
@@ -284,8 +283,6 @@ Notes:
 - Inside the container the cache goes to the container user's cache directory, `$HOME/.cache/file-scanner`. If that
   is not writable, the server says so on stderr and caches in memory only. Pass `--cache-dir` (for example a tmpfs or
   a volume) to keep an on-disk cache, or `--no-cache` to turn caching off.
-- These Docker recipes were not run for this change: no image with these flags exists until the next release. Check
-  them against the image you use.
 - The image's entry point is the scanner itself, so always give the subcommand (`mcp-stdio` or `mcp-http`).
 - For HTTP in a container the server must listen on all container interfaces, and the published port should stay
   on the host's loopback unless you add a token:
@@ -359,20 +356,20 @@ Clients limit how much tool output they will inline: Claude Code warns above 10,
   top-level `file_path`, `package_path` or `path` echo is shortened only as a last resort, when nothing else is left to
   cut; that cut is listed in `truncated.cut` too. Over a 4,000-byte budget, the overview of
   `test_programs/c_advanced_binary` at a 470-character path keeps the path whole and loses its steps
-  (`{"path": "/next_steps", "kind": "array", "original": 5, "kept": 0}`, and it also keeps only 7 of its 8
-  `interesting_strings`, 6 under `--no-cache`), while `all: true` at a 909-character path on a
+  (`{"path": "/next_steps", "kind": "array", "original": 5, "kept": 0}`), while `all: true` at a 909-character path on a
   server started with `--no-cache` cuts the path to `"...[cut 909 of 909 bytes]"`
   (`{"path": "/file_path", "kind": "string", "original": 909, "kept": 0}`); with the cache on, the start of the path is
   kept, and how many bytes depends on the rest of the answer (60 to 64 in our runs).
 - Lists come back in pages (see below), so a large list is never sent whole.
 
-Real sizes, in characters of the default answer (test programs from this repository, section cache on):
+Typical sizes, in characters of the default answer (test programs from this repository, section cache on). They vary a
+little with the path and the version:
 
 | Call | 22 KB ELF | 3.8 MB ELF | 8.3 MB ELF |
 | --- | --- | --- | --- |
-| `analyze_file` (overview) | 3,135 | 4,280 | 3,828 |
-| `analyze_file` with `all: true` | 26,473 | 32,036 | 34,614 |
-| `llm_analyze_file` | 2,627 | 5,257 | 4,570 |
+| `analyze_file` (overview) | 3,200 | 4,300 | 4,000 |
+| `analyze_file` with `all: true` | 26,000 | 31,000 | 34,000 |
+| `llm_analyze_file` | 2,600 | 4,800 | 3,500 |
 
 `hex_dump` and `strings` through `analyze_file` return summaries and short samples. To read the actual lists use
 `query_analysis`; to read bytes use `read_hex`.
@@ -588,9 +585,7 @@ With no profile or section named, the answer is the overview:
   "entropy": { "overall": 3.37, "likely_packed": false, "likely_encrypted": false, ... },
   "interesting_strings": [
     { "category": "IP Address", "value": "127.0.0.1", "offset": 12327 },
-    { "category": "File Path", "value": "/proc/self/status", "offset": 12298 },
-    { "category": "Environment Variable", "value": "__FRAME_END__", "offset": 18684 },
-    { "category": "Debug Info", "value": "ptrace", "offset": 2046 }, ...
+    { "category": "File Path", "value": "/proc/self/status", "offset": 12298 }
   ],
   "counts": { "strings": 189, "unique_strings": 185, "functions": 57, "imported_symbols": 38, "exported_symbols": 18 },
   "available_sections": ["metadata", "hashes", "strings", ...],
@@ -631,8 +626,8 @@ slice as the overview does (`"arch": "arm64-subtype-12"`, never `arm64 (subtype 
 
 With sections or `all: true`, each section comes back as a summary (counts, headline numbers, a few top items) at the
 top level, plus `errors` (sections that failed), `notes` (sections that do not apply, with the reason), `next_steps`
-and `cache`. `all: true` on that file is 26,473 characters. For a directory the answer is `view: "directory"` with a
-paged `files` table (path, size, type, kind, sha256, entropy, `flags`), `total`, `next_offset`, and
+and `cache`. `all: true` on that file is about 26,000 characters. For a directory the answer is `view: "directory"`
+with a paged `files` table (path, size, type, kind, sha256, entropy, `flags`), `total`, `next_offset`, and
 `not_entered` when subdirectories were skipped. Symbolic links are never followed or listed (`links_skipped` counts
 them), and a FIFO, socket or device is listed under `skipped`. The first `next_steps` entry names the first file of
 the page.
@@ -671,12 +666,12 @@ the call that runs it). A directory walk stops after 200,000 entries or 10 secon
 tool for the file's kind (`analyze_document`, `analyze_script`, `inspect_archive`, `analyze_java_file`,
 `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`).
 
-Section cache keys: `binary_info` is stored under `binary_info[:arch=<a>]:name=<class>` and `yara_indicators` under
-`yara_indicators:min=<n>[:arch=<a>]:name=<class>`, where the class comes from the file name: `java-archive` for
-`.jar`, `.war`, `.ear`, `.apk` and `.aar` (any case), `java-class` for `.class`, `content` for anything else. `taint`
-is stored per path as `taint:<path>`. Answers stored by earlier builds under the old keys are not found, so the first
-call after an upgrade reports `cache: miss`. A native executable (an ELF, a thin Mach-O or a PE) that carries a Java
-archive name still gets `binary_info: not a recognized executable format (ZIP archive is damaged or cut short ...)`,
+Section cache keys: `binary_info` and `yara_indicators` are also keyed by the `arch` argument and by a class that comes
+from the file name: `java-archive` for `.jar`, `.war`, `.ear`, `.apk` and `.aar` (any case), `java-class` for `.class`,
+`content` for anything else. `taint` is stored per path. The keys carry revisions, so answers stored by an earlier
+build may not be found and the first call after an upgrade can report `cache: miss`. A native executable (an ELF, a
+thin Mach-O or a PE) that carries a Java archive name still gets
+`binary_info: not a recognized executable format (ZIP archive is damaged or cut short ...)`,
 and for it the `arch` check does not apply; `disassemble` still lists its functions.
 
 ### query_analysis
@@ -745,7 +740,7 @@ Other lists include `behavioral` (findings, plus each group) and `yara_indicator
   "total": 1, "returned": 1, "offset": 0,
   "section": "strings", "list": "strings", "unfiltered_total": 189,
   "applied": { "category": "IP Address" },
-  "available_lists": ["strings"],
+  "available_lists": ["strings", "highlights"],
   "cache": "hit"
 }
 ```
@@ -834,9 +829,9 @@ Known limits of these rules:
   and the Python socket, `dup2` and pty reverse shell are detected.
 - Text that quotes threat strings is still rated as the threat. Documents and sources that quote ransom-note phrases,
   reverse-shell command lines or miner pool strings as examples rate the same as the real thing:
-  `THREATFLUX_THREAT_DETECTION_LIBRARY_DESIGN.md` and `src/mcp_server/tools_yara.rs` rate Critical (Ransomware).
+  `src/mcp_server/tools_yara.rs` rates Critical (Ransomware).
 
-The threats and enhanced_threats sections are stored with a revision in their cache key (revision 3): results that an
+The threats and enhanced_threats sections are stored with a revision in their cache key (revision 5): results that an
 earlier build stored are recomputed, not served.
 
 ### disassemble
@@ -1068,7 +1063,7 @@ YARA rule or one answer that fits a small context; use `analyze_file` to investi
 {
   "sha256": "91f09b18...", "md5": "5ad5e32b...", "file_size": 22088,
   "file_type": "ELF 64-bit shared object or PIE executable (x86-64)", "architecture": "x86_64", "is_packed": false,
-  "key_strings": ["127.0.0.1", "/proc/self/status", "TracerPid:", "Debugger detected!", "msftupdater.com", ...],
+  "key_strings": ["127.0.0.1", "/proc/self/status", ..., "TracerPid:", "Debugger detected!", "msftupdater.com", ...],
   "hex_patterns": ["7F 45 4C 46 02 01 01 00 ...", ...],
   "imports": ["getenv", "free", "strcpy", "ptrace", "connect", ...],
   "opcodes": ["F3 0F 1E FA", "31 ED", ...],
@@ -1684,8 +1679,8 @@ An unknown ELF arrives. Start with the overview:
 { "name": "analyze_file", "arguments": { "file_path": "/samples/test_programs/c_advanced_binary" } }
 ```
 
-The overview shows an x86-64 ELF, not packed, with `127.0.0.1`, `/proc/self/status` and `ptrace` among its strings.
-That combination suggests anti-debugging. Ask for the threat sections:
+The overview shows an x86-64 ELF, not packed, with `127.0.0.1` and `/proc/self/status` as its most telling strings.
+Reading its own status file is a common anti-debugging check. Ask for the threat sections:
 
 ```json
 { "name": "analyze_file", "arguments": { "file_path": "/samples/test_programs/c_advanced_binary",
@@ -1931,6 +1926,8 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | `FILE_SCANNER_ANALYSIS_MEMORY_MB` | Default value for `--analysis-memory-mb`. |
 | `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Default value for `--analysis-timeout-seconds`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | Memory budget of the section cache in MiB (default 256). |
+| `FILE_SCANNER_SNAPSHOT_DIR` | Existing private directory for the temporary copies (see [analyze_file](#analyze_file)). |
+| `FILE_SCANNER_SNAPSHOT_MAX_BYTES` | Limit across all live copies in bytes (default 4 GiB). |
 
 These are the only `FILE_SCANNER_*` variables. The default cache location also depends on `HOME`, `XDG_CACHE_HOME`
 and the temp directory (see [The cache](#the-cache)). There is no log-level setting; the server prints a startup
@@ -2188,8 +2185,9 @@ What this server does and does not do.
   budget stops it. When you scan untrusted files, run the server under an OS or container memory and CPU limit
   (`ulimit -v`, a systemd `MemoryMax=`, or `docker run --memory`), with `--allow-root` set. `--isolation bwrap`
   sandboxes only the metadata section and refuses the other analyses (see [Options](#options)).
-- **Not a sandbox for the host.** The server reads only; it does not write outside its cache directory. But it will
-  read whatever a caller asks for within `--allow-root`, so scope it.
+- **Not a sandbox for the host.** The server never changes the files it analyzes; it writes only to its cache directory
+  and to private temporary copies that it removes after each request. But it will read whatever a caller asks for
+  within `--allow-root`, so scope it.
 
 ## Troubleshooting
 
