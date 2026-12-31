@@ -447,11 +447,11 @@ only files inside a root; see [The cache](#the-cache).
 
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
-`analyze_java_file`) gets the same confinement and the same error text as a registered tool when its `ServerState`
-was built with a scope (allowed roots or granted files): a path outside it, or a link that leaves it (also inside a
-scanned or package directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()` returns
-the scope policy. A state without a scope reads any path, as before. The library method `analyze_file` also applies the
-policy to a detached signature file beside the file (see [analyze_file](#analyze_file)).
+`analyze_java_file`) gets the same confinement and the same error text as a registered tool when its `ServerState` was
+built with a scope (allowed roots or granted files): a path outside it, or a link that leaves it (also inside a scanned
+or package directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()`
+returns the scope policy. A state without a scope reads any path, as before. The library method `analyze_file` also
+applies the policy to a detached signature file beside the file (see [analyze_file](#analyze_file)).
 
 ### Testing by hand
 
