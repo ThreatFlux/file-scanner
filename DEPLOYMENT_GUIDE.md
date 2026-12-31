@@ -64,7 +64,7 @@ Environment variables the binary reads:
 | Variable | Effect |
 | --- | --- |
 | `FILE_SCANNER_AUTH_TOKEN` | Same as `--auth-token`. Prefer it: command lines are visible to other users. |
-| `FILE_SCANNER_ALLOWED_ROOTS` | Directories split by `:` (`;` on Windows); only when no `--allow-root` or `--allow-file`. |
+| `FILE_SCANNER_ALLOWED_ROOTS` | Directories split by `:` (`;` on Windows); used only when no scope flag is given. |
 | `FILE_SCANNER_CACHE_DIR` | Same as `--cache-dir`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | In-memory budget of the section cache, in MiB (default 256). |
 | `FILE_SCANNER_CACHE_DISK_MB` | On-disk cache budget, in MiB (default 1024). |
@@ -75,8 +75,9 @@ Environment variables the binary reads:
 | `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Same as `--analysis-timeout-seconds`. |
 | `XDG_CACHE_HOME`, `HOME` | Choose the default cache directory (below). |
 
-Either scope flag replaces the environment directories: passing only `--allow-file` grants that file and nothing
-under `FILE_SCANNER_ALLOWED_ROOTS`. To grant a directory and a file outside it, pass both flags:
+Each scope flag, `--allow-root` or `--allow-file`, replaces the environment directories: passing only
+`--allow-file` grants that file and nothing under `FILE_SCANNER_ALLOWED_ROOTS`. To grant a directory and a file
+outside it, pass both flags:
 
 ```bash
 file-scanner mcp-http --port 3000 --allow-root /srv/samples --allow-file /srv/extra/sample.bin
