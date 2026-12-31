@@ -15,3 +15,5 @@ Images for ThreatFlux/file-scanner#368: client-visible DELETE behavior when the 
 `restore-miss-*.png` compare heads cd819f8 and 487059b, produced by `restore-miss-demo.rs`.
 
 `replacement-*.png` compare heads 487059b and 92ee400, produced by `replacement-demo.rs`.
+
+`lookup-*.png` compare heads 92ee400 and 42c04f3, produced by `lookup-demo.rs`.
