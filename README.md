@@ -11,3 +11,5 @@ Images for ThreatFlux/file-scanner#368: client-visible DELETE behavior when the 
 `unavailable-message-*.png` compare heads 69be9e3 and d3a25a4, produced by `restore-count-demo.rs`.
 
 `overlap-*.png` compare heads d3a25a4 and cd819f8, produced by `overlap-demo.rs`.
+
+`restore-miss-*.png` compare heads cd819f8 and 487059b, produced by `restore-miss-demo.rs`.
