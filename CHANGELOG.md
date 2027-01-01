@@ -290,6 +290,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Fixed
 
+- The enhanced threat analysis lists every pattern that matches, such as an IP address with a port. The engine dropped
+  some of them, and could report no match at all. It uses `threatflux-threat-detection` 0.3.5 now. The file's own
+  `threat_level` does not change, and `engine_threat_level` can be higher than before.
 - Tar reading: npm, Python, Debian and Cargo packages with sparse PAX records or sparse entries, whose stored name
   differs from the extracted path, are refused. So are empty or NUL-bearing name records, non-standard entry types and
   name prefixes outside ustar headers. `inspect_archive` lists a sparse file under the name and size GNU tar extracts,

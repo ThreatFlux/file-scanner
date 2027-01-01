@@ -28,11 +28,11 @@ def main():
     require("source" not in yara[0], "YARA-X no longer uses reviewed local source")
     shim = [package for package in users if package["name"] == "threatflux-threat-detection"]
     # The published producer contributes the pkcs1v15 feature for YARA.
-    # All 16 Rust files match the tagged source (v0.3.4, 5a67cf4a) and invoke
-    # no RSA API. They are byte-identical to the reviewed 0.3.3 files; 0.3.4
-    # only raises the async-trait and tokio requirements and changes CI files.
-    require(len(users) == 2 and len(shim) == 1 and shim[0]["version"] == "0.3.4"
-            and shim[0].get("checksum") == "fa843b7b339a8a34a072d051c42a5110c22860caad847d6e4c7f6b4de0606fa0",
+    # All 16 Rust files match the tagged source (v0.3.5, b22711de) and invoke
+    # no RSA API. 0.3.5 changes three of them, so that every matching pattern is
+    # reported, and raises the requirements of four dependencies.
+    require(len(users) == 2 and len(shim) == 1 and shim[0]["version"] == "0.3.5"
+            and shim[0].get("checksum") == "29b2d8e5e81a0817dd65fdbd08c8df98209d1dd22d22934f5dffa2eed3de9677",
             "RSA feature-only producer shim changed")
     for relative in (".cargo/audit.toml", "deny.toml"):
         require("RUSTSEC-2023-0071" not in (root / relative).read_text(),

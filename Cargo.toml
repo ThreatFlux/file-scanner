@@ -179,9 +179,9 @@ path = "src/main.rs"
 dunce = { workspace = true }
 # ThreatFlux libraries - migrated to crates.io
 threatflux-string-analysis = { version = "1.0.2" }
-threatflux-binary-analysis = { version = "0.4.4", features = ["serde-support"] }
+threatflux-binary-analysis = { version = "0.4.5", features = ["serde-support"] }
 # Enhanced threat detection with YARA integration and malware analysis
-threatflux-threat-detection = { version = "0.3.4", default-features = false, features = ["yara-engine", "builtin-rules", "pattern-matching", "serde-support"] }
+threatflux-threat-detection = { version = "0.3.5", default-features = false, features = ["yara-engine", "builtin-rules", "pattern-matching", "serde-support"] }
 
 # Core dependencies (using workspace versions)
 tokio = { workspace = true }
