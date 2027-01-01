@@ -21,8 +21,9 @@ finding.
   benchmarks; results from `main` are published to GitHub Pages.
 - `validate.yml` (workflow changes): yamllint, actionlint and zizmor, plus a Docker
   build when it runs outside a pull request.
-- `auto-release.yml` (successful CI and Security Audit on `main`, manual): opens
-  a release PR or publishes an approved release after it lands on `main`.
+- `auto-release.yml` (completed CI or Security Audit of a push to `main`, manual):
+  opens a release PR or publishes an approved release after it lands on `main`.
+  It does either only if both workflows passed for the commit.
 - `crate-chain.yml` (every three hours, manual): opens a pull request that moves
   to new versions of the ThreatFlux crates this repository uses, once they are
   live on crates.io and none of those repositories is part-way through a release.
@@ -33,9 +34,11 @@ finding.
 
 ## Releasing
 
-Release preparation is automatic. After CI and Security Audit pass on `main`,
-`auto-release.yml` calls `ThreatFlux/github_actions`'s reusable auto-release
-workflow. It derives the next version from the conventional commits since the
+Release preparation is automatic. Each time CI or Security Audit completes for a
+push to `main`, with any result, `auto-release.yml` calls
+`ThreatFlux/github_actions`'s reusable auto-release workflow. That workflow
+checks that both passed for the commit before it proposes or publishes a
+release. It derives the next version from the conventional commits since the
 last tag (`fix:` is a patch, `feat:` a minor release; `ci:`, `build:`,
 `chore:`, `docs:` and `test:` do not release) and proposes the version bump
 in a pull request for code-owner review. After the release PR merges and CI
@@ -43,6 +46,15 @@ and Security Audit pass on that `main` commit, the workflow creates the tag and
 GitHub Release as the `threatflux-automation` GitHub App
 (`TF_AUTOMATION_APP_ID` / `TF_AUTOMATION_APP_PRIVATE_KEY`). Because the App
 pushes the tag, the tag push itself starts `release.yml` and `docker.yml`.
+
+The first run that can tag the merged version uses the commit it ran for, also
+if `main` has moved on by then. That is normally the merge commit. It can be a
+later commit with the same version, for example if its checks finish first or if
+a check fails on the merge commit. `git rev-list -n 1 <tag>` shows which commit
+was released. If a check fails while a merged version waits for its tag, the run
+names the version and fails, or only warns if both checks also started for a
+newer commit. If the version is too low for later changes, the run for the
+current `main` proposes a higher one.
 
 The release notes list those commits. Only when the tag has no GitHub Release
 yet, such as for a manual run, does `release.yml` write them: from the

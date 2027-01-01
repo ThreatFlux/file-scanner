@@ -9,7 +9,8 @@ concurrency:
 
 # workflow_run only starts the reusable release on this repository's main: the
 # reusable workflow refuses runs that did not succeed or that come from another
-# repository (fork pull requests). It proposes or publishes a release only
+# repository (fork pull requests), and reports a failed check while a merged
+# version waits for its tag. It proposes or publishes a release only
 # after every required workflow passed for the target commit. Nothing from the
 # triggering run (artifacts, caches or untrusted inputs) is consumed.
 on:
@@ -44,14 +45,13 @@ jobs:
   release:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository)
     permissions:
       actions: write
       contents: write
       pull-requests: write
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@d4d335dabff8c5ca0462792affc779eae4650f36 # v0.9.0
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@68e807e963b9ad8d5b026173f4960621b01c15d2 # v0.9.1
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # Only a manual dispatch can request a dry run.
