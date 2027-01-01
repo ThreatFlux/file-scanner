@@ -645,18 +645,23 @@ and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
-- A link that resolves outside the scope (server started with `--allow-root`, `--allow-file` or
-  `FILE_SCANNER_ALLOWED_ROOTS`):
+- Outside the scope (server started with `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`): a link
+  that resolves outside it, or, beside a file reached only through an `--allow-file` grant, a `.sig` or `.asc` that
+  is not granted itself, even a regular file. The sentence says "link" in both cases:
   `Not checked: a detached signature file (.sig or .asc) exists beside the file but was not read because it is a link
   that leads to <outside the allowed roots>; copy it under an allowed root, or start the server with --allow-root for
   the directory it is in`
 
   Restarting with `--allow-root` for the signature's directory alone can drop the input and every other root,
   because any `--allow-root` or `--allow-file` flag replaces `FILE_SCANNER_ALLOWED_ROOTS` instead of adding to it.
-  Replacing the link with a copy of the signature (a regular file beside the input) leaves
-  the scope unchanged. Restarting with flags widens it on purpose: repeat every existing root and file grant that
-  should stay available, then add the signature's directory. For example, if `/srv/samples` was the only earlier
-  root and the input's `.sig` link points into `/srv/signatures`, use
+  Replacing the link with a copy of the signature (a regular file beside the input) leaves the scope unchanged, but
+  it only helps when the input's directory is allowed. A file grant covers that one file and none of its siblings,
+  so with only `--allow-file /srv/sample.bin` a regular `/srv/sample.bin.sig` beside it still gets this status: the
+  signature is checked on its own against the scope and is neither inside an allowed directory nor granted. The
+  narrow fix for two existing regular files is `--allow-file /srv/sample.bin --allow-file /srv/sample.bin.sig`, with
+  any other grants that should stay. Restarting with flags widens it on purpose: repeat every existing root and file
+  grant that should stay available, then add the signature's directory. For example, if `/srv/samples` was the only
+  earlier root and the input's `.sig` link points into `/srv/signatures`, use
   `--allow-root /srv/samples --allow-root /srv/signatures`; with
   `FILE_SCANNER_ALLOWED_ROOTS=/srv/samples:/srv/other`, add `--allow-root /srv/other` as well.
 - Not a regular file after following links (named pipe, socket, device, directory):
@@ -2191,7 +2196,9 @@ What this server does and does not do.
   `pip-audit` or OSV for real coverage.
 - **Signatures.** Signature checks report what is present. A missing verifier gives "Not checked", and Java
   signature files are listed, not verified. A detached `.sig` or `.asc` file is used only if it is a regular file of
-  at most 16 MiB and, on a scoped server, not a link that leaves the scope; the section then names the reason.
+  at most 16 MiB and, on a scoped server, inside the scope: a link that leaves it is not read, and neither is a
+  signature beside a file granted with `--allow-file` unless the signature is granted too. The section then names the
+  reason.
 - **Bounded work.** Sizes, counts and time are capped: results by `max_output_bytes`; string scans by count and
   bytes (a file with millions of strings keeps exact counts but a bounded list); disassembly to a bounded part of a
   large file (the rest is decoded on request); archives and packages by entry count, bytes read and decompressed
