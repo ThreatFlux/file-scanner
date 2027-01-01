@@ -21,8 +21,9 @@ finding.
   benchmarks; results from `main` are published to GitHub Pages.
 - `validate.yml` (workflow changes): yamllint, actionlint and zizmor, plus a Docker
   build when it runs outside a pull request.
-- `auto-release.yml` (successful CI and Security Audit on `main`, manual): opens
-  a release PR or publishes an approved release after it lands on `main`.
+- `auto-release.yml` (completed CI or Security Audit of a push to `main`, manual):
+  opens a release PR or publishes an approved release after it lands on `main`.
+  It does either only if both workflows passed for the commit.
 - `crate-chain.yml` (every three hours, manual): opens a pull request that moves
   to new versions of the ThreatFlux crates this repository uses, once they are
   live on crates.io and none of those repositories is part-way through a release.
@@ -33,9 +34,11 @@ finding.
 
 ## Releasing
 
-Release preparation is automatic. After CI and Security Audit pass on `main`,
-`auto-release.yml` calls `ThreatFlux/github_actions`'s reusable auto-release
-workflow. It derives the next version from the conventional commits since the
+Release preparation is automatic. Each time CI or Security Audit completes for a
+push to `main`, with any result, `auto-release.yml` calls
+`ThreatFlux/github_actions`'s reusable auto-release workflow. That workflow
+checks that both passed for the commit before it proposes or publishes a
+release. It derives the next version from the conventional commits since the
 last tag (`fix:` is a patch, `feat:` a minor release; `ci:`, `build:`,
 `chore:`, `docs:` and `test:` do not release) and proposes the version bump
 in a pull request for code-owner review. After the release PR merges and CI
