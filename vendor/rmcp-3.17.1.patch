@@ -1345,7 +1345,7 @@
                  return Ok(false);
              }
              Err(e) => {
-@@ -2088,6 +2206,149 @@
+@@ -2088,6 +2206,137 @@
          Ok(true)
      }
  
@@ -1468,34 +1468,22 @@
 +        session_id: &'a SessionId,
 +    ) -> Option<PendingRestoreGuard<'a>> {
 +        let pending_restores = self.pending_restores.as_ref()?;
-+        loop {
-+            let waiter = {
-+                let mut pending = pending_restores
-+                    .lock()
-+                    .unwrap_or_else(PoisonError::into_inner);
-+                match pending.entry(session_id.clone()) {
-+                    Entry::Occupied(entry) => entry.get().subscribe(),
-+                    Entry::Vacant(entry) => {
-+                        entry.insert(RestoreResultSender::new(None));
-+                        return Some(PendingRestoreGuard {
-+                            pending_restores,
-+                            session_id,
-+                            result: RestoreStatus::DeleteFailed,
-+                        });
-+                    }
-+                }
-+            };
-+            let mut waiter = waiter;
-+            // The holder removes its entry before it wakes waiters, so the
-+            // next pass finds the slot free or held by a newer request.
++        // The holder removes its entry before it wakes waiters, so the next
++        // pass finds the slot free or held by a newer request.
++        while let Some(mut waiter) = Self::register_or_join(pending_restores, session_id) {
 +            let _ = waiter.wait_for(Option::is_some).await;
 +        }
++        Some(PendingRestoreGuard {
++            pending_restores,
++            session_id,
++            result: RestoreStatus::DeleteFailed,
++        })
 +    }
 +
      /// Wait for any in-flight restore of `session_id` to finish.
      ///
      /// Returns `None` when no restore is currently in progress. The mutex is
-@@ -2120,12 +2381,22 @@
+@@ -2120,12 +2369,22 @@
      /// changing the `SessionManager` trait contract.
      async fn wait_for_restoring_session(&self, session_id: &SessionId) -> HttpResult<()> {
          match self.wait_for_pending_restore(session_id).await {
@@ -1523,7 +1511,7 @@
          }
      }
  
-@@ -2137,7 +2408,9 @@
+@@ -2137,7 +2396,9 @@
          if self
              .try_restore_from_store(session_id, parts)
              .await
@@ -1534,7 +1522,7 @@
          {
              Ok(())
          } else {
-@@ -2146,7 +2419,23 @@
+@@ -2146,7 +2407,23 @@
      }
  
      /// The session can close between the presence check and the operation.
@@ -1559,7 +1547,7 @@
      async fn with_session_retry<I, T, F>(
          &self,
          session_id: &SessionId,
-@@ -2160,20 +2449,64 @@
+@@ -2160,20 +2437,64 @@
          I: Clone,
          F: Future<Output = Result<T, M::Error>>,
      {
@@ -1627,7 +1615,7 @@
      pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
      where
          B: Body + Send + 'static,
-@@ -2731,10 +3064,18 @@
+@@ -2731,10 +3052,18 @@
          let Some(session_id) = session_id else {
              return Ok(session_id_required_response());
          };
@@ -1650,7 +1638,7 @@
          // check if session exists
          let has_session = self
              .session_manager
-@@ -2753,24 +3094,32 @@
+@@ -2753,24 +3082,32 @@
                  None => false,
              };
              if !in_store {

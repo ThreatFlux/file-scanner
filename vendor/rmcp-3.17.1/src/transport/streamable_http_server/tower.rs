@@ -2325,28 +2325,16 @@ where
         session_id: &'a SessionId,
     ) -> Option<PendingRestoreGuard<'a>> {
         let pending_restores = self.pending_restores.as_ref()?;
-        loop {
-            let waiter = {
-                let mut pending = pending_restores
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match pending.entry(session_id.clone()) {
-                    Entry::Occupied(entry) => entry.get().subscribe(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(RestoreResultSender::new(None));
-                        return Some(PendingRestoreGuard {
-                            pending_restores,
-                            session_id,
-                            result: RestoreStatus::DeleteFailed,
-                        });
-                    }
-                }
-            };
-            let mut waiter = waiter;
-            // The holder removes its entry before it wakes waiters, so the
-            // next pass finds the slot free or held by a newer request.
+        // The holder removes its entry before it wakes waiters, so the next
+        // pass finds the slot free or held by a newer request.
+        while let Some(mut waiter) = Self::register_or_join(pending_restores, session_id) {
             let _ = waiter.wait_for(Option::is_some).await;
         }
+        Some(PendingRestoreGuard {
+            pending_restores,
+            session_id,
+            result: RestoreStatus::DeleteFailed,
+        })
     }
 
     /// Wait for any in-flight restore of `session_id` to finish.
