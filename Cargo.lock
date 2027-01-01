@@ -4285,9 +4285,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-string-analysis"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7e233da306777fd6e3383318ddca7facee1c3dfd4abd898119eb197021d07b3"
+checksum = "23c0d394756d3695fb62c205d133a5f0f7984487b1a65fe1f3868168d391210b"
 dependencies = [
  "regex",
  "serde",
