@@ -650,6 +650,13 @@ The `verification_status` for each kind of side file:
   `Not checked: a detached signature file (.sig or .asc) exists beside the file but was not read because it is a link
   that leads to <outside the allowed roots>; copy it under an allowed root, or start the server with --allow-root for
   the directory it is in`
+
+  Restarting with `--allow-root` for the signature's directory alone can drop the input itself, because any
+  `--allow-root` or `--allow-file` flag replaces `FILE_SCANNER_ALLOWED_ROOTS` instead of adding to it. To keep the
+  original scope, either replace the link with a copy of the signature (a regular file beside the input, so nothing
+  outside the existing scope is read), or restart with a flag for every directory that the input and the signature
+  need, for example `--allow-root /srv/samples --allow-root /srv/signatures` for an input under `/srv/samples` whose
+  `.sig` link points into `/srv/signatures`.
 - Not a regular file after following links (named pipe, socket, device, directory):
   `Not checked: a detached signature file (a.txt.sig) exists beside the file but is a named pipe (FIFO) and was not
   read; only a regular file is used as a signature` (also `a socket`, `a device file`, `a directory`)
