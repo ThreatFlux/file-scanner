@@ -2299,7 +2299,9 @@ where
     /// live worker stays listed through the wait. So does a terminated
     /// worker whose cleanup takes longer, which the service cannot tell
     /// apart. A lookup that fails or does not return counts as listed,
-    /// because it does not show that the session is gone.
+    /// because it does not show that the session is gone. The bound covers
+    /// the whole wait, including such a lookup. The wait before a second
+    /// restore uses it too and ignores the answer.
     async fn listed_after_cleanup_wait(&self, session_id: &SessionId) -> bool {
         tokio::time::timeout(STALE_SESSION_REMOVAL_WAIT, async {
             loop {
@@ -2469,7 +2471,10 @@ where
                         .into());
                     }
                     if restores > 0 {
-                        self.wait_for_stale_session_removal(session_id).await;
+                        // Let a terminated worker's handle go first, so the
+                        // restore replaces it instead of reporting it
+                        // present. Whether it went makes no difference here.
+                        let _ = self.listed_after_cleanup_wait(session_id).await;
                     }
                     self.restore_or_not_found(session_id, saved_parts).await?;
                     restores += 1;
@@ -2478,21 +2483,6 @@ where
                 Err(error) => return Err(internal_error_response(context)(error).into()),
             }
         }
-    }
-
-    /// Wait, for a bounded time, until the session manager no longer lists
-    /// the session, so that a following restore replaces a terminated worker
-    /// instead of reporting its stale handle as present.
-    ///
-    /// The bound covers the whole wait, including a `has_session` lookup that
-    /// does not return.
-    async fn wait_for_stale_session_removal(&self, session_id: &SessionId) {
-        let _ = tokio::time::timeout(STALE_SESSION_REMOVAL_WAIT, async {
-            while matches!(self.session_manager.has_session(session_id).await, Ok(true)) {
-                tokio::time::sleep(STALE_SESSION_REMOVAL_POLL).await;
-            }
-        })
-        .await;
     }
 
     pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>

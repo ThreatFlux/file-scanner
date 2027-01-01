@@ -10,6 +10,10 @@ use rmcp::{
     RoleServer, ServerHandler, ServiceExt,
 };
 
+/// Bound on each wait, so a request that ends early fails the test instead of
+/// leaving it waiting.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct Lists {
     paginate_tools: bool,
 }
@@ -253,8 +257,15 @@ async fn a_first_page_finishing_during_an_unsolicited_cursor_request_does_not_va
         };
         // While the unsolicited request is held inside the handler, a
         // legitimate first page completes and records that the list paginates.
+        let kind = if tools { "tools" } else { "prompts" };
         let first_page = async {
-            entered.notified().await;
+            // An unsolicited request rejected before the handler never
+            // signals `entered`.
+            tokio::time::timeout(WAIT, entered.notified())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{kind}: the unsolicited request never reached the handler")
+                });
             let cursor = if tools {
                 client.list_tools(None).await.unwrap().next_cursor
             } else {
@@ -263,7 +274,10 @@ async fn a_first_page_finishing_during_an_unsolicited_cursor_request_does_not_va
             assert_eq!(cursor.as_deref(), Some("next"));
             release.notify_one();
         };
-        let (result, ()) = tokio::join!(unsolicited, first_page);
+        let (result, ()) =
+            tokio::time::timeout(WAIT, async { tokio::join!(unsolicited, first_page) })
+                .await
+                .unwrap_or_else(|_| panic!("{kind}: the two list requests did not finish"));
 
         assert!(is_invalid_params(result.unwrap_err()));
         client.cancel().await.unwrap();

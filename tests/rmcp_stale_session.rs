@@ -469,25 +469,73 @@ async fn a_session_deleted_during_the_last_retry_is_reported_missing() {
     assert!(!store.has_session());
 }
 
+/// Start a request on a session whose dead worker's handle stays listed, and
+/// return once its final check has found the store empty and its wait for the
+/// handle's removal has made a first lookup. Load 1 was the setup's restore
+/// and the request's two restores make loads 2 and 3. Load 4 is the final
+/// check's: it finds the state expired and is held until the test has armed
+/// the lookup signal, so the earlier wait before the second restore is over
+/// and the returned instant times the final wait alone.
+async fn start_final_wait<T: Send + 'static>(
+    manager: &DelayedCleanup,
+    store: &MemoryStore,
+    request: impl Future<Output = T> + Send + 'static,
+) -> (tokio::task::JoinHandle<T>, std::time::Instant) {
+    store.expire_and_hold_load.store(4, Ordering::SeqCst);
+    let request = tokio::spawn(request);
+    tokio::time::timeout(WAIT, store.load_held.notified())
+        .await
+        .expect("the final check did not read the store");
+    manager.signal_next_lookup.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    store.release_load.notify_one();
+    tokio::time::timeout(WAIT, manager.lookup_done.notified())
+        .await
+        .expect("the final check did not look for the handle after the store miss");
+    (request, started)
+}
+
 #[tokio::test]
 async fn a_handle_that_outlasts_the_cleanup_wait_gets_a_retry_after_the_state_expires() {
     let (service, manager, store) = session_with_stale_worker().await;
-    // As above, but the dead worker's handle stays listed. The final check
-    // cannot tell it from a live worker, so it does not report the session
-    // missing.
-    store.remove_after_load.store(3, Ordering::SeqCst);
+    let (request, started) = start_final_wait(&manager, &store, {
+        let service = service.clone();
+        async move { service.handle(list_tools()).await }
+    })
+    .await;
 
-    let started = std::time::Instant::now();
-    let response = tokio::time::timeout(WAIT, service.handle(list_tools()))
-        .await
-        .unwrap();
-    assert_retryable(response).await;
+    // The dead worker's handle stays listed. The final check cannot tell it
+    // from a live worker, so after its wait it does not report the session
+    // missing.
+    let response = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
     assert!(
         started.elapsed() >= Duration::from_secs(1),
-        "the final check did not wait for the handle's removal"
+        "the final check answered {:?} after the store miss, before its wait ended",
+        started.elapsed()
     );
+    assert_retryable(response).await;
     let id: SessionId = SESSION.into();
     assert!(manager.has_session(&id).await.unwrap());
+    assert!(!store.has_session());
+}
+
+#[tokio::test]
+async fn a_handle_removed_during_the_final_wait_reports_the_session_missing() {
+    let (service, manager, store) = session_with_stale_worker().await;
+    let (request, _started) = start_final_wait(&manager, &store, {
+        let service = service.clone();
+        async move { service.handle(list_tools()).await }
+    })
+    .await;
+
+    // The dead worker's handle is removed while the final check waits.
+    manager.gate.send_replace(true);
+
+    let response = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+    assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+    assert!(!response.headers().contains_key(http::header::RETRY_AFTER));
+    let id: SessionId = SESSION.into();
+    assert!(!manager.has_session(&id).await.unwrap());
     assert!(!store.has_session());
 }
 
