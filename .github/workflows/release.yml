@@ -380,11 +380,7 @@ jobs:
             !started && /^[[:space:]]*$/ { next }
             { started = 1; print }
           ' CHANGELOG.md > changelog_section.md
-          if [[ -s changelog_section.md ]]; then
-            cat changelog_section.md >> release_notes.md
-          else
-            echo "See CHANGELOG.md for details." >> release_notes.md
-          fi
+          cat changelog_section.md >> release_notes.md
 
       - name: Create GitHub Release if missing
         env:
@@ -404,8 +400,14 @@ jobs:
           if [[ "${VERSION}" == *-* || ( "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PRERELEASE}" == "true" ) ]]; then
             prerelease_args=(--prerelease)
           fi
+          # Without a CHANGELOG section for this version, let GitHub list the
+          # merged pull requests below the heading in release_notes.md.
+          notes_args=()
+          if [[ ! -s changelog_section.md ]]; then
+            notes_args=(--generate-notes)
+          fi
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
-            --title "File Scanner ${TAG}" --notes-file release_notes.md "${prerelease_args[@]}"
+            --title "File Scanner ${TAG}" --notes-file release_notes.md "${notes_args[@]}" "${prerelease_args[@]}"
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

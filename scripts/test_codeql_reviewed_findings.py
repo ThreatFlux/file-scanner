@@ -47,7 +47,7 @@ class ReviewedFindingsTests(unittest.TestCase):
         self.test_policy_digest = REVIEW.canonical_digest(self.policy)
         paths = set(self.policy["token_source_inventory"])
         paths.update(self.policy["call_path_sha256"])
-        paths.update(["Cargo.toml", "Cargo.lock", ".github/codeql-reviewed-findings.json"])
+        paths.update(["Cargo.toml", "Cargo.lock", ".github/codeql-reviewed-findings.json", "vendor/README.md"])
         for relative in paths:
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +326,22 @@ class ReviewedFindingsTests(unittest.TestCase):
         text = path.read_text().replace('name = "yara-x"\nversion = "1.25.0"',
                                         'name = "yara-x"\nversion = "1.23.0"')
         path.write_text(text)
+        self.assert_blocked_without_omissions()
+
+    def test_vendor_record_must_match_the_vendored_archive(self):
+        previous = {"published_crate_sha256": "46490aa1d13df1247f106e9620f4221fc8a13b351a9aeef5a34a9b0eaafd78cb",
+                    "upstream_commit": "ff2052503a06d660e71fb5acac4d4c43334c4b86", "version": "1.24.0"}
+        for field, value in previous.items():
+            with self.subTest(field=field):
+                policy = copy.deepcopy(self.policy)
+                policy["vendor"][field] = value
+                with self.assertRaisesRegex(REVIEW.ReviewError, "vendor/README.md"):
+                    REVIEW.check_vendor_record(self.root, policy)
+        REVIEW.check_vendor_record(self.root, self.policy)
+
+    def test_changed_vendor_archive_record_blocks_every_omission(self):
+        path = self.root / "vendor/README.md"
+        path.write_text(path.read_text().replace(self.policy["vendor"]["upstream_commit"], "0" * 40))
         self.assert_blocked_without_omissions()
 
     def test_query_improvement_may_remove_reviewed_findings(self):

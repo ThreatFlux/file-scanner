@@ -4195,9 +4195,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-binary-analysis"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94d1d88b5049faa81d426c59336bd0a35ce4d27fafffeb4c0fe46162bb8a9368"
+checksum = "194ca5d393e1bc11150999bb63d7f32e0a9060599b92972d499a2d6b611cb551"
 dependencies = [
  "goblin",
  "md-5",
@@ -4297,9 +4297,9 @@ dependencies = [
 
 [[package]]
 name = "threatflux-threat-detection"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa843b7b339a8a34a072d051c42a5110c22860caad847d6e4c7f6b4de0606fa0"
+checksum = "29b2d8e5e81a0817dd65fdbd08c8df98209d1dd22d22934f5dffa2eed3de9677"
 dependencies = [
  "aho-corasick",
  "anyhow",
