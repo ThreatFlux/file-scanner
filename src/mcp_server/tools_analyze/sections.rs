@@ -228,7 +228,7 @@ impl Planned {
 
 /// Revision of the stored `threats` and `enhanced_threats` sections. Bump it
 /// whenever the built-in rules or the weak-evidence logic change.
-const THREATS_REVISION: u32 = 5;
+const THREATS_REVISION: u32 = 6;
 
 /// Plan `name` under `options`. The metadata key holds the path
 /// and mtime because the metadata contains both.
@@ -3382,6 +3382,41 @@ mod tests {
             }
             assert_eq!(load(&native, "alias.class", section).1, 1);
         }
+    }
+
+    /// Earlier builds stored that the engine matched nothing in a file with only an IP:port.
+    #[test]
+    fn engine_matches_dropped_by_an_earlier_build_are_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.txt");
+        std::fs::write(&path, "primary: 192.0.2.10:8443\n").unwrap();
+        let admitted = crate::mcp_server::snapshot::Admission::new(
+            &Default::default(),
+            path.to_str().unwrap(),
+        )
+        .unwrap();
+        let input = Snapshot::capture(admitted).unwrap();
+        let cache = SectionCache::default();
+        cache.put(
+            &input.sha256,
+            "threats:enhanced:r5:snapshot1",
+            &json!({"enhanced_analysis": {"engine_matches": []}}),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = Ctx::new(
+            &input,
+            runtime.handle(),
+            Options::default(),
+            Default::default(),
+        );
+        let mut engine = Engine::new(&cache, ctx, true);
+        let planned = plan("enhanced_threats", &Options::default(), &input.display, 0);
+        let report = engine.load(&planned).unwrap();
+        assert_eq!(engine.cached, 0);
+        assert_eq!(
+            report.pointer("/enhanced_analysis/engine_matches"),
+            Some(&json!(["regex_pattern_2"]))
+        );
     }
 
     /// Every section that reads code is keyed by the slice, so two slices of
