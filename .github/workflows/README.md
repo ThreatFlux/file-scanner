@@ -41,7 +41,9 @@ last tag (`fix:` is a patch, `feat:` a minor release; `ci:`, `build:`,
 in a pull request for code-owner review. After the release PR merges and CI
 and Security Audit pass on that `main` commit, the workflow creates the tag and
 GitHub Release as the `threatflux-automation` GitHub App
-(`TF_AUTOMATION_APP_ID` / `TF_AUTOMATION_APP_PRIVATE_KEY`). Because the App
+(`TF_AUTOMATION_APP_ID` / `TF_AUTOMATION_APP_PRIVATE_KEY`), also if `main` has
+moved on by then. If a check fails there, the run names the version and fails, or
+only warns if both checks also started for a newer commit. Because the App
 pushes the tag, the tag push itself starts `release.yml` and `docker.yml`.
 
 The release notes list those commits. Only when the tag has no GitHub Release
