@@ -23,7 +23,7 @@ File Scanner is a static file analysis tool written in Rust. It provides:
 - Binary format analysis (PE, ELF, Mach-O)
 - Digital signature verification
 - Threat, behavioral and YARA indicator analysis
-- Analyzers for archives, PDF and Office files, scripts, Java files, and npm and Python packages
+- Analyzers for archives, PDF and Office files, scripts, Java files, and npm, Python, Debian and Cargo packages
 - An MCP server for AI assistants
 
 ### How does File Scanner compare to other tools?
@@ -54,7 +54,8 @@ Any file gets metadata, hashes, strings, hex dumps and entropy. Specialized anal
 - **Documents**: PDF and Microsoft Office files (MCP `analyze_document`)
 - **Scripts**: shell, PowerShell, JavaScript, Python, batch, VBScript (MCP `analyze_script`)
 - **Java**: JAR, WAR, EAR, AAR, APK and class files (`analyze-java`)
-- **Packages**: npm and Python packages (`analyze-npm`, `analyze-python`)
+- **Packages**: npm and Python packages (`analyze-npm`, `analyze-python`), Debian packages and Rust crates
+  (`analyze-deb`, `analyze-crate`)
 
 ## Installation Issues
 
@@ -75,11 +76,11 @@ rustup default stable
 
 A: The dependency set does not use OpenSSL (`Cargo.lock` has no `openssl-sys`), so you do not need
 `pkg-config` or `libssl-dev`. Some crates (for example `ring` and `aws-lc-sys`) compile C code, so a C
-compiler must be installed:
+compiler must be installed. On x86_64 Linux a build from the repository also links with `clang` and `lld`:
 
 ```bash
 # Ubuntu/Debian
-sudo apt-get install build-essential
+sudo apt-get install build-essential clang lld
 
 # macOS
 xcode-select --install
@@ -87,13 +88,13 @@ xcode-select --install
 
 ### Compilation errors
 
-#### Q: "error: linker cc not found"
+#### Q: "error: linker `cc` not found" or "linker `clang` not found"
 
 A: Install build tools:
 
 ```bash
 # Ubuntu/Debian
-sudo apt-get install build-essential
+sudo apt-get install build-essential clang lld
 
 # macOS
 xcode-select --install
@@ -217,9 +218,10 @@ The second reply should say 19 tools. Do not pretty-print the requests: each lin
 
 ### A tool says a path is outside the directories the server may read
 
-The server was started with `--allow-root` (or `FILE_SCANNER_ALLOWED_ROOTS`) and the path is not under a root. The
-message names the allowed directories. With a root set, `cache_status`, `search_strings` and `string_details` also
-show only files inside a root; their counts and sizes stay global (see [MCP.md](MCP.md#the-cache)).
+The server was started with `--allow-root` or `--allow-file` (or `FILE_SCANNER_ALLOWED_ROOTS`) and the path is not
+covered. The message names the allowed directories. With a scope set, `cache_status`, `search_strings` and
+`string_details` also show only files inside a root or granted files that still exist; their counts and sizes stay
+global (see [MCP.md](MCP.md#the-cache)).
 
 ### Can I run the MCP server from the Docker image?
 

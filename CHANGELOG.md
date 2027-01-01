@@ -279,7 +279,8 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
   readers to ZIP 9's fallible filename API.
 - Adopt the verified shared v0.7.11 release workflow and final stable ThreatFlux libraries; update the locked TLS
   verifier to 0.103.17.
-- Update the reviewed MCP SDK pin to 3.10.0, including its tool-schema dependency property-name fix.
+- Update the reviewed MCP SDK (rmcp) pin to 3.17.1, built from the vendored copy with the local patch described in
+  `vendor/README.md`.
 - Replace deprecated `serde_yaml`/unmaintained `unsafe-libyaml` with maintained `serde-saphyr` 2.1.1 under the
   existing source alias. YAML data remains compatible; emitted formatting may differ.
 - Consume the reviewed binary-analysis release with ZIP 9 and preserve the stable YARA-X runtime/crypto override.

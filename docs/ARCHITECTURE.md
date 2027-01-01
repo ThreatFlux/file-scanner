@@ -16,7 +16,7 @@ compiles the modules again. Add a module to both lists.
 The binary runs in one of these modes, chosen by the first argument:
 
 | Invocation | Code |
-|------------|------|
+| --- | --- |
 | `file-scanner <file> [flags]` | `main.rs` builds a `FileMetadata` and runs the analyses the flags ask for. |
 | `llm-analyze`, `yara-scan`, `analyze-npm`, `analyze-python`, `analyze-java` | Handlers in `main.rs`. |
 | `analyze-deb`, `analyze-crate` | Offline package scanners in `deb_analysis.rs` and `cargo_analysis.rs`. |
@@ -42,6 +42,9 @@ src/
   java_analysis.rs (+ java_analysis/)   Java archives and class files
   package_scan.rs          shared loader for package archives and directories
   npm_analysis.rs, npm_vuln_db.rs, python_analysis.rs, python_vuln_db.rs   package vetting
+  deb_analysis.rs, cargo_analysis.rs (+ cargo_analysis/)   Debian packages and Rust crates
+  package_payload.rs       checks on the files embedded in those two package formats
+  isolation.rs (+ isolation/)   --isolation bwrap: file admission and the sandboxed worker
   cache.rs                 on-disk analysis history (one file per file hash)
   string_tracker_compat.rs adapter over threatflux-string-analysis
   mcp_server.rs            FileScannerMcp handler, INSTRUCTIONS, tool router assembly
@@ -57,8 +60,8 @@ Three ThreatFlux crates from crates.io do part of the work: `threatflux-binary-a
 `string_tracker_compat.rs`) and `threatflux-threat-detection` (YARA engine and built-in rules, wrapped by
 `threat_detection.rs`). Hashing, caching and package analysis are in this crate.
 
-YARA rules run on `yara-x` (vendored under `vendor/`). The MCP runtime is the `rmcp` SDK, and the HTTP
-server is `axum`.
+YARA rules run on `yara-x`. The MCP runtime is the `rmcp` SDK, and the HTTP server is `axum`. `yara-x`, `rmcp`
+and `libz-sys` are vendored with local patches; see [vendor/README.md](../vendor/README.md).
 
 ## The MCP server
 
@@ -74,14 +77,14 @@ once per process, which owns:
 - the analysis cache (`src/cache.rs`) and the section cache (full per-section results, in memory and on
   disk, keyed by file hash),
 - the string tracker that `search_strings`, `string_details` and the `/strings/*` routes read,
-- the path scope (`--allow-root`), and
+- the path scope (`--allow-root`, `--allow-file`), the release catalog and the optional sandbox, and
 - a limit on how many analyses run at once. Analyses run on the blocking thread pool, and a panic inside
   one is caught and returned as a tool error.
 
 ### Tool modules
 
 | File (in `src/mcp_server/`) | Tools |
-|------|-------|
+| --- | --- |
 | `tools_analyze.rs` | `analyze_file`, `query_analysis`, `llm_analyze_file` |
 | (same file) | `disassemble`, `read_hex`, `compare_files` |
 | `tools_documents.rs` | `analyze_document`, `analyze_script` |
@@ -93,13 +96,17 @@ once per process, which owns:
 | `tools_yara.rs` | `yara_scan_file` |
 
 That is 19 tools. `tools_analyze/` splits the analysis tools: `triage.rs` (the overview),
-`sections.rs` (section summaries), `query.rs` (paged lists), `compare.rs`, `inspect.rs`, `llm.rs`.
+`sections.rs` (section summaries), `query.rs` (paged lists), `insights.rs` (profiles and assessment),
+`isolated.rs` (the sandboxed metadata section), `compare.rs`, `inspect.rs`, `llm.rs`.
 
-Two shared modules shape every result:
+These shared modules shape every result:
 
 - `output.rs` caps each result at `max_output_bytes` (default 80000, ceiling 400000). Lists are paged
   (`returned`, `next_offset`, `total`), and whatever is cut is listed under `truncated`.
-- `paths.rs` expands `~/`, applies `--allow-root`, and detects file kinds. Its errors say what to fix.
+- `paths.rs` expands `~/`, applies the path scope, and detects file kinds. Its errors say what to fix.
+- `snapshot.rs` makes the private copy that an analysis reads, so the digest, the cache key and the result belong to
+  the same bytes.
+- `provenance.rs` loads the release catalog (`--release-catalog`) and compares digests with it.
 
 The design rule across the tools is: overview first, then targeted, paged drill-down. The first call on a
 file returns a small summary and `next_steps`. A full analysis is computed once, stored in the section

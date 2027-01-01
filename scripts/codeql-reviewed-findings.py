@@ -13,7 +13,7 @@ import sys
 import tomllib
 
 
-POLICY_DIGEST = "28f538f1527a9cb815271248769caa8a4f9044790928a00c7144dcb903503bdf"
+POLICY_DIGEST = "f77aebbaa3c620efef50f65d50e9a6504641f38f73b8e7b952d39c64df480910"
 SOURCE_TOKENS = (
     "thumbprint", "pearson_hash", "TlshBuilder", "Certificate",
     "CertificateChain", "AuthenticodeSignature", "X509CertificateParser",

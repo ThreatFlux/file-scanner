@@ -8,7 +8,7 @@
 #
 # Base images are pinned by multi-arch index digest for reproducibility.
 # Refresh with: docker buildx imagetools inspect <image>
-# Dependabot tracks both image references. See docs/security for fix evidence.
+# Dependabot tracks both image references.
 
 # rust 1.101.0 on Debian 13 (trixie); multi-arch index digest
 FROM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS rust-base
@@ -81,11 +81,11 @@ RUN cargo install cargo-cyclonedx --locked --version 0.5.10 && \
 RUN mkdir -p /home/builder/out/bin /home/builder/out/doc /home/builder/runtime-skel/data && \
     cp "target/release/${BINARY_NAME}" /home/builder/out/bin/file-scanner && \
     cp "/build/${BINARY_NAME}-sbom.json" /home/builder/out/doc/sbom.cdx.json && \
-    cp vendor/rmcp-3.17.0/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
+    cp vendor/rmcp-3.17.1/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
     cp vendor/yara-x-1.25.0/LICENSE /home/builder/out/doc/LICENSE.yara-x
 
 # Wolfi glibc 2.44, nonroot uid/gid 65532; amd64/arm64 multi-arch index digest
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:8d154854285799e1f29d173513103a977f92d5445dd67477cda6d81c63f6042d AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:0030f5220c09b0a47231272acc7ecf03420603cba76bc586228e2f15ea064551 AS runtime
 
 # Placeholder: docker.yml passes the git ref name (vX.Y.Z on release tags) and the release
 # dry run passes vX.Y.Z with --build-arg VERSION. A build without it is labelled 0.0.0.
@@ -131,8 +131,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 #   MCP, HTTP:    docker run --rm -p 127.0.0.1:3000:3000 -v DIR:/data:ro <image> \
 #                   mcp-http --host 0.0.0.0 --allow-root /data \
 #                   (set FILE_SCANNER_AUTH_TOKEN with -e)
-# (These need an image newer than release 0.3.13, such as release 0.4.0 or later.) Tool calls name paths
-# inside the container, so only mounted files can be analyzed.
+# Tool calls name paths inside the container, so only mounted files can be analyzed.
 # The HTTP server must bind 0.0.0.0 here for Docker to reach it; publish the port on 127.0.0.1.
 # See DEPLOYMENT_GUIDE.md.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/file-scanner"]

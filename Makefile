@@ -214,8 +214,8 @@ install: release
 # Setup optimization tools
 setup-optimization:
 	@echo "Setting up CI/CD optimization tools..."
-	@$(CARGO) install cargo-llvm-cov --version 0.9.1 --locked
-	@$(CARGO) install sccache --version 0.19.0 --locked
+	@$(CARGO) install cargo-llvm-cov --version 0.9.4 --locked
+	@$(CARGO) install sccache --version 0.23.0 --locked
 	@echo "Optimization tools installed!"
 
 # Generate code coverage with llvm-cov (faster than tarpaulin)

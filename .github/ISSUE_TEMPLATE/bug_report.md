@@ -32,9 +32,9 @@ Paste any error messages or logs here
 **Environment (please complete the following information):**
 
 - OS: [e.g. Ubuntu 24.04, macOS 15.0, Windows 11]
-- Rust version: [e.g. 1.87.0]
-- File Scanner version: [e.g. 0.1.0 or commit hash]
-- Installation method: [cargo install, built from source, docker]
+- File Scanner version: [output of `file-scanner --version`, or the commit hash]
+- Rust version, if you built it: [output of `rustc --version`]
+- Installation method: [release binary, built from source, docker]
 
 **Sample file (if applicable)**
 If the issue is related to a specific file type, please provide:

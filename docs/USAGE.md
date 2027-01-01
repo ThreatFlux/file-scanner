@@ -17,7 +17,7 @@ It takes exactly one file. There is no `-` for stdin, no `-o`, no `--quiet` and 
 ## Subcommands
 
 | Command | What it does |
-|---------|--------------|
+| --- | --- |
 | `mcp-stdio` | Run the MCP server on stdin and stdout. |
 | `mcp-http` | Run the MCP server over Streamable HTTP at `/mcp`. |
 | `mcp-sse` | Deprecated alias of `mcp-http`. |
@@ -26,6 +26,8 @@ It takes exactly one file. There is no `-` for stdin, no `-o`, no `--quiet` and 
 | `analyze-npm` | Check an npm package for malicious code and vulnerable dependencies. |
 | `analyze-python` | Check a Python package the same way. |
 | `analyze-java` | Analyze a JAR, WAR, EAR, APK, AAR or class file. |
+| `analyze-deb` | Check a local Debian package, including the files inside it. |
+| `analyze-crate` | Check a local `.crate` archive, including the files inside it. |
 
 ## Scanning one file
 
@@ -188,6 +190,8 @@ file-scanner yara-scan ./samples --recursive \
 file-scanner analyze-npm ./some-package          # a directory, package.json, or the .tgz from `npm pack`
 file-scanner analyze-python ./pkg-1.0-py3-none-any.whl   # .whl, .tar.gz, .zip or a source directory
 file-scanner analyze-java ./app.jar              # JAR/WAR/EAR/APK/AAR or a class file
+file-scanner analyze-deb ./example_1.0-1_amd64.deb
+file-scanner analyze-crate ./example-1.0.0.crate
 ```
 
 Each prints a JSON report. The analysis is offline: the scanner does not download packages or contact

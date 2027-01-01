@@ -22,8 +22,7 @@ then a paged drill-down. Full analysis runs are cached, so the follow-up questio
 
 ## Quick start
 
-Install the binary (see [INSTALLATION.md](INSTALLATION.md)); `cargo install threatflux-file-scanner --locked`
-(crates.io may not list a release yet; if the install fails, build from source or use GitHub Releases)
+Install the binary (see [INSTALLATION.md](INSTALLATION.md)); from a checkout, `cargo install --path . --locked`
 puts it at `~/.cargo/bin/file-scanner`. Then pick a transport.
 
 ### stdio (recommended)
@@ -284,8 +283,6 @@ Notes:
 - Inside the container the cache goes to the container user's cache directory, `$HOME/.cache/file-scanner`. If that
   is not writable, the server says so on stderr and caches in memory only. Pass `--cache-dir` (for example a tmpfs or
   a volume) to keep an on-disk cache, or `--no-cache` to turn caching off.
-- These Docker recipes were not run for this change: no image with these flags exists until the next release. Check
-  them against the image you use.
 - The image's entry point is the scanner itself, so always give the subcommand (`mcp-stdio` or `mcp-http`).
 - For HTTP in a container the server must listen on all container interfaces, and the published port should stay
   on the host's loopback unless you add a token:
@@ -359,20 +356,20 @@ Clients limit how much tool output they will inline: Claude Code warns above 10,
   top-level `file_path`, `package_path` or `path` echo is shortened only as a last resort, when nothing else is left to
   cut; that cut is listed in `truncated.cut` too. Over a 4,000-byte budget, the overview of
   `test_programs/c_advanced_binary` at a 470-character path keeps the path whole and loses its steps
-  (`{"path": "/next_steps", "kind": "array", "original": 5, "kept": 0}`, and it also keeps only 7 of its 8
-  `interesting_strings`, 6 under `--no-cache`), while `all: true` at a 909-character path on a
+  (`{"path": "/next_steps", "kind": "array", "original": 5, "kept": 0}`), while `all: true` at a 909-character path on a
   server started with `--no-cache` cuts the path to `"...[cut 909 of 909 bytes]"`
   (`{"path": "/file_path", "kind": "string", "original": 909, "kept": 0}`); with the cache on, the start of the path is
   kept, and how many bytes depends on the rest of the answer (60 to 64 in our runs).
 - Lists come back in pages (see below), so a large list is never sent whole.
 
-Real sizes, in characters of the default answer (test programs from this repository, section cache on):
+Typical sizes, in characters of the default answer (test programs from this repository, section cache on). They vary a
+little with the path and the version:
 
 | Call | 22 KB ELF | 3.8 MB ELF | 8.3 MB ELF |
 | --- | --- | --- | --- |
-| `analyze_file` (overview) | 3,135 | 4,280 | 3,828 |
-| `analyze_file` with `all: true` | 26,473 | 32,036 | 34,614 |
-| `llm_analyze_file` | 2,627 | 5,257 | 4,570 |
+| `analyze_file` (overview) | 3,200 | 4,300 | 4,000 |
+| `analyze_file` with `all: true` | 26,000 | 31,000 | 34,000 |
+| `llm_analyze_file` | 2,600 | 4,800 | 3,500 |
 
 `hex_dump` and `strings` through `analyze_file` return summaries and short samples. To read the actual lists use
 `query_analysis`; to read bytes use `read_hex`.
@@ -440,21 +437,22 @@ the valid ones. Calling a tool that does not exist is a JSON-RPC `-32602` error.
 Absolute paths are recommended. A relative path is accepted and resolved against the server's working directory, which
 for a client-launched server is often not the directory you expect, so the same call can read a different file (or none)
 from one launch to the next. A leading `~/` is expanded. Symbolic links are resolved. FIFOs, sockets and device files
-are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In
-the `analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`,
-also under `--allow-root`. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that under
-`--allow-root` a link that points outside the roots refuses the call. With `--allow-root`, every path you name must
-resolve (symlinks and `..` included) to a place under one of the roots. The tools that report what earlier calls
-stored (`cache_status`, `search_strings` without `file_path`, `string_details`) also show only files inside a root;
-see [The cache](#the-cache).
+are refused as a path. Inside a directory, such an entry is skipped and listed as skipped; it is never opened. In the
+`analyze_file` triage table, symbolic links are never followed or listed: they are counted under `links_skipped`, also
+on a scoped server. In a `yara_scan_file` directory scan, a link is listed under `skipped`, except that on a scoped
+server a link that points outside the scope refuses the call. With a scope set by `--allow-root`, `--allow-file` or
+`FILE_SCANNER_ALLOWED_ROOTS`, every path you name must resolve (symlinks and `..` included) to a place under one of
+the directory roots or to a granted file. The tools that report what earlier calls stored (`cache_status`,
+`search_strings` without `file_path`, `string_details`) also show only files inside a root or granted files that still
+exist; see [The cache](#the-cache).
 
 A Rust program that embeds the server and calls the methods of `FileScannerMcp` directly (`analyze_file`,
 `analyze_npm_package`, `analyze_python_package`, `yara_scan_file` including its `rule_path`, `llm_analyze_file`,
-`analyze_java_file`) gets the same confinement and the same error text as a registered tool when its `ServerState`
-was built with allowed roots: a path outside them, or a link that leaves them (also inside a scanned or package
-directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()` returns
-the roots policy. A state without roots reads any path, as before. The library method `analyze_file` also applies the
-policy to a detached signature file beside the file (see [analyze_file](#analyze_file)).
+`analyze_java_file`) gets the same confinement and the same error text as a registered tool when its `ServerState` was
+built with a scope (allowed roots or granted files): a path outside it, or a link that leaves it (also inside a scanned
+or package directory), is refused. `ServerState::file_sha256` refuses such a path too, and `ServerState::path_policy()`
+returns the scope policy. A state without a scope reads any path, as before. The library method `analyze_file` also
+applies the policy to a detached signature file beside the file (see [analyze_file](#analyze_file)).
 
 ### Testing by hand
 
@@ -588,9 +586,7 @@ With no profile or section named, the answer is the overview:
   "entropy": { "overall": 3.37, "likely_packed": false, "likely_encrypted": false, ... },
   "interesting_strings": [
     { "category": "IP Address", "value": "127.0.0.1", "offset": 12327 },
-    { "category": "File Path", "value": "/proc/self/status", "offset": 12298 },
-    { "category": "Environment Variable", "value": "__FRAME_END__", "offset": 18684 },
-    { "category": "Debug Info", "value": "ptrace", "offset": 2046 }, ...
+    { "category": "File Path", "value": "/proc/self/status", "offset": 12298 }
   ],
   "counts": { "strings": 189, "unique_strings": 185, "functions": 57, "imported_symbols": 38, "exported_symbols": 18 },
   "available_sections": ["metadata", "hashes", "strings", ...],
@@ -631,8 +627,8 @@ slice as the overview does (`"arch": "arm64-subtype-12"`, never `arm64 (subtype 
 
 With sections or `all: true`, each section comes back as a summary (counts, headline numbers, a few top items) at the
 top level, plus `errors` (sections that failed), `notes` (sections that do not apply, with the reason), `next_steps`
-and `cache`. `all: true` on that file is 26,473 characters. For a directory the answer is `view: "directory"` with a
-paged `files` table (path, size, type, kind, sha256, entropy, `flags`), `total`, `next_offset`, and
+and `cache`. `all: true` on that file is about 26,000 characters. For a directory the answer is `view: "directory"`
+with a paged `files` table (path, size, type, kind, sha256, entropy, `flags`), `total`, `next_offset`, and
 `not_entered` when subdirectories were skipped. Symbolic links are never followed or listed (`links_skipped` counts
 them), and a FIFO, socket or device is listed under `skipped`. The first `next_steps` entry names the first file of
 the page.
@@ -649,10 +645,25 @@ and `verification_status` gives the reason. The scanner skips gpg in that case.
 
 The `verification_status` for each kind of side file:
 
-- A link that resolves outside the allowed roots (server started with `--allow-root`):
+- Outside the scope (server started with `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`): a link
+  that resolves outside it, or, beside a file reached only through an `--allow-file` grant, a `.sig` or `.asc` that
+  is not granted itself, even a regular file. The sentence says "link" in both cases:
   `Not checked: a detached signature file (.sig or .asc) exists beside the file but was not read because it is a link
   that leads to <outside the allowed roots>; copy it under an allowed root, or start the server with --allow-root for
   the directory it is in`
+
+  Restarting with `--allow-root` for the signature's directory alone can drop the input and every other root,
+  because any `--allow-root` or `--allow-file` flag replaces `FILE_SCANNER_ALLOWED_ROOTS` instead of adding to it.
+  Replacing the link with a copy of the signature (a regular file beside the input) leaves the scope unchanged, but
+  it only helps when the input's directory is allowed. A file grant covers that one file and none of its siblings,
+  so with only `--allow-file /srv/sample.bin` a regular `/srv/sample.bin.sig` beside it still gets this status: the
+  signature is checked on its own against the scope and is neither inside an allowed directory nor granted. The
+  narrow fix for two existing regular files is `--allow-file /srv/sample.bin --allow-file /srv/sample.bin.sig`, with
+  any other grants that should stay. Restarting with flags widens it on purpose: repeat every existing root and file
+  grant that should stay available, then add the signature's directory. For example, if `/srv/samples` was the only
+  earlier root and the input's `.sig` link points into `/srv/signatures`, use
+  `--allow-root /srv/samples --allow-root /srv/signatures`; with
+  `FILE_SCANNER_ALLOWED_ROOTS=/srv/samples:/srv/other`, add `--allow-root /srv/other` as well.
 - Not a regular file after following links (named pipe, socket, device, directory):
   `Not checked: a detached signature file (a.txt.sig) exists beside the file but is a named pipe (FIFO) and was not
   read; only a regular file is used as a signature` (also `a socket`, `a device file`, `a directory`)
@@ -660,9 +671,9 @@ The `verification_status` for each kind of side file:
   `Not checked: a detached signature file (a.txt.sig) exists beside the file but is 17000000 bytes, larger than the 16
   MiB a detached signature can be and was not read; only a regular file is used as a signature`
 
-The regular-file and 16 MiB rules apply with or without `--allow-root`, so a pipe named `a.txt.sig` no longer hangs
-the call. The roots rule applies on stdio, on `/mcp` and on REST `/tools/call`. On a rooted server a side-file link
-that stays inside the roots is verified (gpg gets the link's resolved path); without roots, links are followed. The
+The regular-file and 16 MiB rules apply with or without a scope, so a pipe named `a.txt.sig` no longer hangs
+the call. The scope rule applies on stdio, on `/mcp` and on REST `/tools/call`. On a scoped server a side-file link
+that stays inside the scope is verified (gpg gets the link's resolved path); without a scope, links are followed. The
 command-line `--verify-signatures` follows links but applies the same regular-file and 16 MiB rule and gives the same
 sentences. Under `--no-cache` every call recomputes the section anyway.
 
@@ -671,12 +682,12 @@ the call that runs it). A directory walk stops after 200,000 entries or 10 secon
 tool for the file's kind (`analyze_document`, `analyze_script`, `inspect_archive`, `analyze_java_file`,
 `analyze_npm_package`, `analyze_python_package`, `analyze_deb_package`, `analyze_cargo_package`).
 
-Section cache keys: `binary_info` is stored under `binary_info[:arch=<a>]:name=<class>` and `yara_indicators` under
-`yara_indicators:min=<n>[:arch=<a>]:name=<class>`, where the class comes from the file name: `java-archive` for
-`.jar`, `.war`, `.ear`, `.apk` and `.aar` (any case), `java-class` for `.class`, `content` for anything else. `taint`
-is stored per path as `taint:<path>`. Answers stored by earlier builds under the old keys are not found, so the first
-call after an upgrade reports `cache: miss`. A native executable (an ELF, a thin Mach-O or a PE) that carries a Java
-archive name still gets `binary_info: not a recognized executable format (ZIP archive is damaged or cut short ...)`,
+Section cache keys: `binary_info` and `yara_indicators` are also keyed by the `arch` argument and by a class that comes
+from the file name: `java-archive` for `.jar`, `.war`, `.ear`, `.apk` and `.aar` (any case), `java-class` for `.class`,
+`content` for anything else. `taint` is stored per path. The keys carry revisions, so answers stored by an earlier
+build may not be found and the first call after an upgrade can report `cache: miss`. A native executable (an ELF, a
+thin Mach-O or a PE) that carries a Java archive name still gets
+`binary_info: not a recognized executable format (ZIP archive is damaged or cut short ...)`,
 and for it the `arch` check does not apply; `disassemble` still lists its functions.
 
 ### query_analysis
@@ -745,7 +756,7 @@ Other lists include `behavioral` (findings, plus each group) and `yara_indicator
   "total": 1, "returned": 1, "offset": 0,
   "section": "strings", "list": "strings", "unfiltered_total": 189,
   "applied": { "category": "IP Address" },
-  "available_lists": ["strings"],
+  "available_lists": ["strings", "highlights"],
   "cache": "hit"
 }
 ```
@@ -834,9 +845,9 @@ Known limits of these rules:
   and the Python socket, `dup2` and pty reverse shell are detected.
 - Text that quotes threat strings is still rated as the threat. Documents and sources that quote ransom-note phrases,
   reverse-shell command lines or miner pool strings as examples rate the same as the real thing:
-  `THREATFLUX_THREAT_DETECTION_LIBRARY_DESIGN.md` and `src/mcp_server/tools_yara.rs` rate Critical (Ransomware).
+  `src/mcp_server/tools_yara.rs` rates Critical (Ransomware).
 
-The threats and enhanced_threats sections are stored with a revision in their cache key (revision 3): results that an
+The threats and enhanced_threats sections are stored with a revision in their cache key (revision 5): results that an
 earlier build stored are recomputed, not served.
 
 ### disassemble
@@ -995,8 +1006,8 @@ With `file_path` the answer is `scope: "file"` and lists each match with its off
 Without it, `scope: "session"`: each item has `total_occurrences`, `files_total` and up to 5 `files`, and a `hint`
 that says `file_path` searches one file and gives offsets. Strings are indexed by `analyze_file` and by this tool;
 files you have not touched are not searched. `next_steps` are `{tool, arguments, gives}` objects: `string_details` for
-the first string and, in session scope, the same search on one file. With `--allow-root` the session search lists
-only strings of files inside a root.
+the first string and, in session scope, the same search on one file. On a scoped server, the session search lists
+only strings of files inside a root or of granted files that still exist (see [The cache](#the-cache)).
 
 The index uses the SHA-256 of the captured file. File-scoped searches recompute the digest on each call,
 including searches that reuse an existing index or rescan to match a particular encoding.
@@ -1044,11 +1055,11 @@ query gives the exact count and offsets in one file and records them here.
 ```
 
 After that `search_strings` call the marks are gone (`total_occurrences` is 40 for a string that occurs 40 times).
-Exactly 10 occurrences cannot be told from "at least 10", so a string that occurs exactly 10 times keeps the marks
-after the search. REST `POST /strings/details` returns the raw tracker entry and shows the capped count without a
-mark. A value that was never tracked is an error that says how to get it tracked. With `--allow-root` only files
-inside a root are shown: a string that is tracked only in files that no longer resolve inside a root (for example
-a file that was replaced by a link out of the root after it was indexed) is answered like an untracked one.
+Exactly 10 occurrences cannot be told from "at least 10", so a string that occurs exactly 10 times keeps the marks after
+the search. REST `POST /strings/details` returns the raw tracker entry and shows the capped count without a mark. A
+value that was never tracked is an error that says how to get it tracked. With a scope set, only files inside a root
+(see [The cache](#the-cache)) are shown: a string that is tracked only in files that no longer resolve inside a root
+(for example a file that was replaced by a link out of the root after it was indexed) is answered like an untracked one.
 
 ### llm_analyze_file
 
@@ -1068,7 +1079,7 @@ YARA rule or one answer that fits a small context; use `analyze_file` to investi
 {
   "sha256": "91f09b18...", "md5": "5ad5e32b...", "file_size": 22088,
   "file_type": "ELF 64-bit shared object or PIE executable (x86-64)", "architecture": "x86_64", "is_packed": false,
-  "key_strings": ["127.0.0.1", "/proc/self/status", "TracerPid:", "Debugger detected!", "msftupdater.com", ...],
+  "key_strings": ["127.0.0.1", "/proc/self/status", ..., "TracerPid:", "Debugger detected!", "msftupdater.com", ...],
   "hex_patterns": ["7F 45 4C 46 02 01 01 00 ...", ...],
   "imports": ["getenv", "free", "strcpy", "ptrace", "connect", ...],
   "opcodes": ["F3 0F 1E FA", "31 ED", ...],
@@ -1134,9 +1145,9 @@ Failed to compile YARA rule (yara_rule): error[E025]: unknown pattern `$b`
 Limits: whatever was cut is named under `limits_reached`. When many files were skipped, one message says `skipped
 names the first N of M files` and `skipped_total` has the count. A symbolic link to a directory that you give as
 `path` is scanned and not listed under `skipped`; a link inside the tree is listed there as not followed, and a FIFO,
-socket or device is skipped without being opened. Under `--allow-root` the server checks each entry under
-`path` as the walk reaches it, inside `max_files` and `timeout_seconds`, not the whole tree first. A symbolic link
-that leaves the roots refuses the call when the walk reaches it, so a call with a small `max_files` may succeed on
+socket or device is skipped without being opened. On a scoped server each entry under `path` is checked
+as the walk reaches it, inside `max_files` and `timeout_seconds`, not the whole tree first. A symbolic link
+that leaves the scope refuses the call when the walk reaches it, so a call with a small `max_files` may succeed on
 a tree where a full scan is refused. `rule_path` is different: it is checked whole before the scan. A rule file
 named directly is loaded whatever its extension; only a directory is filtered to `.yar` and `.yara` files.
 
@@ -1644,15 +1655,16 @@ What the caches hold, and where.
 ```
 
 `next_steps` are `{tool, arguments, gives}` objects; advice that is not a call is in `hint`. The analysis history is
-stored in the cache directory, so every server that uses the same directory reads and writes the same history. With
-`--allow-root`, `list` and `search` show only entries whose stored path is inside a root, and a step that names a file
-names a visible one. The rows print the canonical path (symlinks and `..` resolved): a file stored as
-`<D>/outside_zone/../in/a.bin` is listed as `<D>/in/a.bin`, in `file_path`, in `tool_args` (also for a long path that
-the history stores in cut form) and in the `search_strings` step, and `file_path_pattern` matches that printed path, so
-`outside` finds nothing there. Other path arguments in a listed row (keys ending in `path`, such as the `rule_path` of
-`yara_scan_file`) show in the same canonical spelling, or as `<outside the allowed roots>` when they lie outside the
-roots. The `stats` action is not filtered: its counts (history entries and files, calls by tool,
-section and string totals) include entries of files outside the roots, and name no path.
+stored in the cache directory, so every server that uses the same directory reads and writes the same history. On a
+scoped server, `list` and `search` show only entries whose stored path is inside a directory root or is a granted
+file that still exists, and a step that names a file names a visible one. The rows print the canonical path
+(symlinks and `..` resolved): a file stored as `<D>/outside_zone/../in/a.bin` is listed as `<D>/in/a.bin`, in
+`file_path`, in `tool_args` (also for a long path that the history stores in cut form) and in the `search_strings` step,
+and `file_path_pattern` matches that printed path, so `outside` finds nothing there. Other path arguments in a listed
+row (keys ending in `path`, such as the `rule_path` of `yara_scan_file`) show in the same canonical spelling, or as
+`<outside the allowed roots>` when they lie outside the roots. The `stats` action is not filtered: its counts (history
+entries and files, calls by tool, section and string totals) include entries of files outside the roots, and name no
+path.
 
 ### cache_clear
 
@@ -1684,8 +1696,8 @@ An unknown ELF arrives. Start with the overview:
 { "name": "analyze_file", "arguments": { "file_path": "/samples/test_programs/c_advanced_binary" } }
 ```
 
-The overview shows an x86-64 ELF, not packed, with `127.0.0.1`, `/proc/self/status` and `ptrace` among its strings.
-That combination suggests anti-debugging. Ask for the threat sections:
+The overview shows an x86-64 ELF, not packed, with `127.0.0.1` and `/proc/self/status` as its most telling strings.
+Reading its own status file is a common anti-debugging check. Ask for the threat sections:
 
 ```json
 { "name": "analyze_file", "arguments": { "file_path": "/samples/test_programs/c_advanced_binary",
@@ -1931,6 +1943,8 @@ It reports a download-and-run on line 3 and a cron entry on line 4. If you are n
 | `FILE_SCANNER_ANALYSIS_MEMORY_MB` | Default value for `--analysis-memory-mb`. |
 | `FILE_SCANNER_ANALYSIS_TIMEOUT_SECONDS` | Default value for `--analysis-timeout-seconds`. |
 | `FILE_SCANNER_SECTION_CACHE_MB` | Memory budget of the section cache in MiB (default 256). |
+| `FILE_SCANNER_SNAPSHOT_DIR` | Existing private directory for the temporary copies (see [analyze_file](#analyze_file)). |
+| `FILE_SCANNER_SNAPSHOT_MAX_BYTES` | Live-copy limit for each scanner process, in bytes (default 4 GiB). |
 
 These are the only `FILE_SCANNER_*` variables. The default cache location also depends on `HOME`, `XDG_CACHE_HOME`
 and the temp directory (see [The cache](#the-cache)). There is no log-level setting; the server prints a startup
@@ -2001,8 +2015,9 @@ them: stdio answers `-32600` and HTTP answers 415. Send one message at a time.
 3. **Bearer token.** With `--auth-token`, every route except `/health` needs `Authorization: Bearer <token>`. A
    missing or wrong token gets 401 with `WWW-Authenticate: Bearer realm="file-scanner"`. The token is compared in
    constant time and never logged.
-4. **Path scope.** With `--allow-root`, tools refuse paths outside the roots, and the cache and string routes and
-   tools show only entries of files inside a root (see [The cache](#the-cache)).
+4. **Path scope.** With `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`, tools refuse paths outside
+   the scope, and the cache and string routes and tools show only entries of files inside a directory root or of a
+   granted file that still exists (see [The cache](#the-cache)).
 
 To serve other machines, bind a non-loopback address, name the host clients use, and set the token and roots:
 
@@ -2054,13 +2069,14 @@ The same value in both is accepted. If `?scope=` is repeated, the last value win
 the route (optional `scope` query parameter, optional `CacheClearBody` request body, a 400 response) describe the
 same rules.
 
-`POST /strings/search` (default `limit` 100) and `POST /strings/related` (default 20) count only visible results
-against `limit` on a server with `--allow-root`, so matches of files outside the roots do not use it up. To do so the
-rooted server loads every match before it drops the hidden ones, which grows with the size of the tracker (a search
-whose 10,000 matches were all hidden took about 0.6 s on a tracker of 80,000 strings; a server without roots is not
-affected). On a rooted server the related list of `string_details` (`related_limit`) and the `most_common`,
-`suspicious_strings` and `high_entropy_strings` lists of `/strings/stats` and `/strings/filter` drop hidden values
-after the list was cut, so they can show fewer entries than asked for, or none, even when visible ones exist.
+`POST /strings/search` (default `limit` 100) and `POST /strings/related` (default 20) count only visible results against
+`limit` on a scoped server, so matches of files outside the scope do not use it up. To do so the scoped server loads
+every match before it drops the hidden ones, which grows with the size of the tracker (a search whose 10,000 matches
+were all hidden took about 0.6 s on a tracker of 80,000 strings). Only a server with neither directory nor file grants,
+from flags or from `FILE_SCANNER_ALLOWED_ROOTS`, skips this full load; a server started with only `--allow-file` pays it
+too. On a scoped server the related list of `string_details` (`related_limit`) and the `most_common`,
+`suspicious_strings` and `high_entropy_strings` lists of `/strings/stats` and `/strings/filter` drop hidden values after
+the list was cut, so they can show fewer entries than asked for, or none, even when visible ones exist.
 
 REST requests time out after 120 seconds (504), and at most 16 run at once. An example call:
 
@@ -2069,11 +2085,12 @@ curl -s -X POST http://127.0.0.1:3000/tools/call -H 'Content-Type: application/j
   -d '{"name":"read_hex","arguments":{"file_path":"/samples/test_programs/c_advanced_binary","length":16}}'
 ```
 
-`--allow-root` applies to these routes as it does to the tools: `/cache/list`, `/cache/search`, `/strings/search`,
+The same path scope applies to these routes as it does to the tools: `/cache/list`, `/cache/search`, `/strings/search`,
 `/strings/details`, `/strings/related`, `/strings/filter` and `/strings/stats` show only entries and strings of files
-inside a root (`/strings/related` also drops related strings that live only outside the roots). The cache routes
-print each entry's canonical path, as `cache_status` does (see [The cache](#the-cache)). `/cache/stats` and the totals
-of `/strings/stats` and `/strings/filter` are not filtered. `POST /strings/details` answers HTTP 404 with
+inside a directory root or of a granted file that still exists. `/strings/related` also drops related strings that
+live only outside the scope. The cache routes print each entry's canonical path, as `cache_status` does (see
+[The cache](#the-cache)). `/cache/stats` and the totals of `/strings/stats` and `/strings/filter` are not filtered.
+`POST /strings/details` answers HTTP 404 with
 `{"error":"String not found"}` for a string that is unknown or not visible, and the OpenAPI document lists 404 for that
 route.
 
@@ -2125,15 +2142,17 @@ Override with `--cache-dir` or `FILE_SCANNER_CACHE_DIR`. The directory is create
 If it cannot be used, the server prints one line on stderr and keeps the cache in memory only. Several servers can
 share one directory, and then they share the analysis history: a server sees the calls that the others recorded.
 
-With `--allow-root`, a server shows only what concerns files inside its roots, even when the shared history holds
-entries of files outside them:
+On a server with a scope set by `--allow-root`, `--allow-file` or `FILE_SCANNER_ALLOWED_ROOTS`, only results inside
+that scope are shown, even when the shared history holds entries of files outside it. In this section and the ones
+that point here, a file counts as inside a root when it is under a directory root or is a file granted with
+`--allow-file` that still exists:
 
 - Filtered by stored path: `cache_status` `list` and `search`, and REST `GET /cache/list` and `POST /cache/search`
   (an entry whose stored path is not inside a root, or no longer resolves inside one, is left out);
   `search_strings` without `file_path`, `string_details`, and REST `POST /strings/search`, `/strings/details`,
   `/strings/related` and the value lists of `GET /strings/stats` and `POST /strings/filter` (`most_common`) show only
   strings of files inside a root.
-- Printed by canonical path: on a rooted server the same listings (`cache_status` `list` and `search`, REST
+- Printed by canonical path: on a scoped server the same listings (`cache_status` `list` and `search`, REST
   `GET /cache/list` and `POST /cache/search`) show each row's `file_path` and `tool_args` with symlinks and `..`
   resolved, so a `..` spelling stored by another server does not reveal a directory outside the roots. In REST
   entries every result string equal to the stored path is printed the same way. `file_path_pattern` and the REST
@@ -2177,7 +2196,9 @@ What this server does and does not do.
   `pip-audit` or OSV for real coverage.
 - **Signatures.** Signature checks report what is present. A missing verifier gives "Not checked", and Java
   signature files are listed, not verified. A detached `.sig` or `.asc` file is used only if it is a regular file of
-  at most 16 MiB and, on a rooted server, not a link that leaves the roots; the section then names the reason.
+  at most 16 MiB and, on a scoped server, inside the scope: a link that leaves it is not read, and neither is a
+  signature beside a file granted with `--allow-file` unless the signature is granted too. The section then names the
+  reason.
 - **Bounded work.** Sizes, counts and time are capped: results by `max_output_bytes`; string scans by count and
   bytes (a file with millions of strings keeps exact counts but a bounded list); disassembly to a bounded part of a
   large file (the rest is decoded on request); archives and packages by entry count, bytes read and decompressed
@@ -2186,10 +2207,11 @@ What this server does and does not do.
 - **Hostile files.** The parsers carry byte, count and time budgets, and a panic in one analyzer fails only that
   section. That is best-effort bounding, not a guarantee: a crafted file can still use a lot of memory or CPU before a
   budget stops it. When you scan untrusted files, run the server under an OS or container memory and CPU limit
-  (`ulimit -v`, a systemd `MemoryMax=`, or `docker run --memory`), with `--allow-root` set. `--isolation bwrap`
+  (`ulimit -v`, a systemd `MemoryMax=`, or `docker run --memory`), with a scope set. `--isolation bwrap`
   sandboxes only the metadata section and refuses the other analyses (see [Options](#options)).
-- **Not a sandbox for the host.** The server reads only; it does not write outside its cache directory. But it will
-  read whatever a caller asks for within `--allow-root`, so scope it.
+- **Not a sandbox for the host.** The server never changes the files it analyzes; it writes only to its cache directory
+  and to private temporary copies that it removes after each request. But it will read whatever a caller asks for
+  within `--allow-root`, so scope it.
 
 ## Troubleshooting
 
@@ -2216,8 +2238,10 @@ single object per request.
 **`-32601` for a `tools/call`.** The call has no `name`. The SDK layer answers this before any tool runs; the
 message is the method name.
 
-**"outside the directories this server may read".** The path is not under an `--allow-root`. The message names the
-allowed directories.
+**"outside the directories this server may read".** The path is outside the server's scope: the directories from
+`--allow-root` or `FILE_SCANNER_ALLOWED_ROOTS`, and the files from `--allow-file`. Either flag replaces the environment
+roots, so a server started with only `--allow-file` reads no environment directory. Use a path under an allowed
+directory or one of the granted files. The message names the allowed directories.
 
 **Answers are cut off.** Look for `truncated`, `hint`, `note`, `returned` and `next_offset`. Page with `offset`,
 narrow with `filter`, or raise `max_output_bytes` (ceiling 400,000). Clients may still limit what they inline.

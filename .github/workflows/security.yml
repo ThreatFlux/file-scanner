@@ -51,7 +51,7 @@ jobs:
       - name: Install security tools
         run: |
           cargo install cargo-audit --locked --version 0.23.0
-          cargo install cargo-deny --locked --version 0.20.2
+          cargo install cargo-deny --locked --version 0.22.3
 
       - name: Verify reviewed RSA exception conditions
         run: python3 scripts/check-rsa-exception.py
@@ -225,13 +225,13 @@ jobs:
           WORKFLOW_VALUE_3: ${{ github.event.pull_request.base.sha }}
           WORKFLOW_VALUE_4: ${{ github.event.pull_request.head.sha }}
       - name: Report informational verified TruffleHog findings
-        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # v3.100.2
+        uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
         with:
           path: ./
           base: ${{ steps.scan-strategy.outputs.base }}
           head: ${{ steps.scan-strategy.outputs.head }}
           extra_args: --log-level=2 --results=verified
-          version: 3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca
+          version: 3.101.0@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf
         continue-on-error: true
 
   semgrep-scan:

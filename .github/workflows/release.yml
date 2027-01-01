@@ -266,7 +266,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp "target/${TARGET}/release/${BINARY_NAME}" LICENSE README.md dist/
-          cp vendor/rmcp-3.17.0/LICENSE dist/LICENSE.rmcp
+          cp vendor/rmcp-3.17.1/LICENSE dist/LICENSE.rmcp
           cp vendor/yara-x-1.25.0/LICENSE dist/LICENSE.yara-x
           tar -czf "${ARCHIVE}" -C dist .
           shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
@@ -280,7 +280,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item "target/${env:TARGET}/release/${env:BINARY_NAME}.exe", LICENSE, README.md -Destination dist/
-          Copy-Item vendor/rmcp-3.17.0/LICENSE -Destination dist/LICENSE.rmcp
+          Copy-Item vendor/rmcp-3.17.1/LICENSE -Destination dist/LICENSE.rmcp
           Copy-Item vendor/yara-x-1.25.0/LICENSE -Destination dist/LICENSE.yara-x
           Compress-Archive -Path dist/* -DestinationPath $env:ARCHIVE
           $hash = (Get-FileHash $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -662,9 +662,9 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          version: v0.39.0
+          version: v0.39.1
           cache-binary: false
-          driver-opts: image=moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build runtime image without pushing
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

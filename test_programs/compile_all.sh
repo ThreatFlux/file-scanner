@@ -27,14 +27,15 @@ fi
 if command -v dmd &> /dev/null; then
     echo "Compiling D test with dmd..."
     dmd -O -release -of=d_test_binary d_test.d
-elif command -v gdc &> /dev/null; then
-    echo "Compiling D test with gdc..."
-    gdc -O2 -frelease -o d_test_binary d_test.d
+elif command -v gdc &> /dev/null || command -v gdc-13 &> /dev/null; then
+    gdc_bin=$(command -v gdc || command -v gdc-13)
+    echo "Compiling D test with ${gdc_bin##*/}..."
+    "$gdc_bin" -O2 -frelease -o d_test_binary d_test.d
 elif command -v ldc2 &> /dev/null; then
     echo "Compiling D test with ldc2..."
     ldc2 -O3 -release -of=d_test_binary d_test.d
 else
-    echo "Warning: No D compiler (dmd/gdc/ldc2) found - skipping D"
+    echo "Warning: No D compiler (dmd/gdc/gdc-13/ldc2) found - skipping D"
 fi
 
 # Fortran (requires gfortran)
