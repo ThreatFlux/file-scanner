@@ -10,8 +10,7 @@ binary is `file-scanner`. The unrelated `file-scanner` crate on crates.io is not
 
 The crate is not on crates.io yet, so no version requirement resolves to it: depend on the repository, pinned to a
 [release tag](https://github.com/ThreatFlux/file-scanner/tags). Without a tag, the git dependency resolves the default
-branch. A dependent build does not apply this repository's `[patch.crates-io]` entries, which Cargo ignores outside the
-workspace root (see [vendor/README.md](../vendor/README.md#distribution-scope)).
+branch.
 
 ```toml
 [dependencies]

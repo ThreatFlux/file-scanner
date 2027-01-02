@@ -16,13 +16,12 @@ on:
       - "Cargo.lock"
       - "Makefile"
       - "scripts/check-container-scan.py"
-      - "scripts/check-native-zlib.py"
       - "scripts/test_container_scan.py"
       - "scripts/container_publish_policy.py"
       - "scripts/test_container_publish_policy.py"
       - "src/**"
       - "benches/**"
-      - vendor/**
+      - "licenses/**"
   pull_request:
     branches:
       - main
@@ -36,13 +35,12 @@ on:
       - "Cargo.lock"
       - "Makefile"
       - "scripts/check-container-scan.py"
-      - "scripts/check-native-zlib.py"
       - "scripts/test_container_scan.py"
       - "scripts/container_publish_policy.py"
       - "scripts/test_container_publish_policy.py"
       - "src/**"
       - "benches/**"
-      - vendor/**
+      - "licenses/**"
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:

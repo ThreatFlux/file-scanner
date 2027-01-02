@@ -1,4 +1,0 @@
-rule test {
-  condition:
-    with re = /foo/ : ( defined re )
-}

@@ -100,10 +100,6 @@ does not install this project). It installs the same `file-scanner` binary:
 cargo install threatflux-file-scanner --locked
 ```
 
-A crates.io build resolves the upstream YARA-X release and its older Wasmtime.
-Release binaries and container images build from this repository with the vendored
-YARA-X patch; see [vendor/README.md](vendor/README.md#distribution-scope).
-
 ### Basic Usage
 
 ```bash
@@ -246,7 +242,7 @@ file-scanner/
 ├── benches/                   # performance benchmarks
 ├── tests/                     # unit and integration tests
 ├── test_programs/             # sample binaries and sources that the tests and examples use
-├── vendor/                    # patched dependencies (see vendor/README.md)
+├── licenses/                  # dependency licenses that ship with the binary
 └── docs/                      # documentation
 ```
 
@@ -295,10 +291,6 @@ make ci-local
 For security vulnerabilities, please see our [Security Policy](SECURITY.md) or email <security@threatflux.com>.
 
 [SECURITY_CONSIDERATIONS.md](SECURITY_CONSIDERATIONS.md) covers how to run the scanner and its MCP server safely.
-
-Source builds and Docker images use a documented temporary YARA-X patch with
-patched stable Wasmtime. Cargo does not propagate this root override to published
-library consumers; see the [patch provenance and distribution limits](vendor/README.md).
 
 ## Performance
 

@@ -102,9 +102,6 @@ unrelated crate, and installs the `file-scanner` binary:
 cargo install threatflux-file-scanner --locked
 ```
 
-That build uses the upstream YARA-X release. Release binaries and container images carry the vendored YARA-X patch
-described in [vendor/README.md](../vendor/README.md#distribution-scope).
-
 ## Docker Installation
 
 ### Using Pre-built Image

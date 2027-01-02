@@ -167,8 +167,8 @@ If you analyze files that are confidential, put the cache and the temporary copi
 
 Releases are built from locked dependencies (`Cargo.lock`, `cargo build --locked`). CI runs `cargo
 deny` and security scanners, and the container image is scanned and signed. See `deny.toml` and the
-[workflow guide](.github/workflows/README.md) for what is checked, [vendor/README.md](vendor/README.md) for the patched
-dependencies, and [SECURITY.md](SECURITY.md#known-scanner-findings) for reviewed findings.
+[workflow guide](.github/workflows/README.md) for what is checked, and [SECURITY.md](SECURITY.md#known-scanner-findings)
+for reviewed findings.
 
 ## Checklist
 

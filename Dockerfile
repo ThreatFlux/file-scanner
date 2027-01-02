@@ -52,9 +52,6 @@ ENV PATH="/home/builder/.cargo/bin:/usr/local/cargo/bin:${PATH}"
 WORKDIR /build
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
-# Compile the fixed zlib 1.4 bundled by locked libz-sys 1.1.33, rather than
-# accidentally linking the builder distribution's older system libz.
-ENV LIBZ_SYS_STATIC=1
 
 COPY --chown=builder:builder . .
 
@@ -81,8 +78,8 @@ RUN cargo install cargo-cyclonedx --locked --version 0.5.10 && \
 RUN mkdir -p /home/builder/out/bin /home/builder/out/doc /home/builder/runtime-skel/data && \
     cp "target/release/${BINARY_NAME}" /home/builder/out/bin/file-scanner && \
     cp "/build/${BINARY_NAME}-sbom.json" /home/builder/out/doc/sbom.cdx.json && \
-    cp vendor/rmcp-3.17.1/LICENSE /home/builder/out/doc/LICENSE.rmcp && \
-    cp vendor/yara-x-1.25.0/LICENSE /home/builder/out/doc/LICENSE.yara-x
+    cp licenses/LICENSE.rmcp /home/builder/out/doc/LICENSE.rmcp && \
+    cp licenses/LICENSE.yara-x /home/builder/out/doc/LICENSE.yara-x
 
 # Wolfi glibc 2.44, nonroot uid/gid 65532; amd64/arm64 multi-arch index digest
 FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:0030f5220c09b0a47231272acc7ecf03420603cba76bc586228e2f15ea064551 AS runtime

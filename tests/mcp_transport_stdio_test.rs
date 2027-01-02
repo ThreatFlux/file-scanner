@@ -1015,10 +1015,8 @@ async fn tool_calls_run_concurrently_with_a_shared_handler() {
     client.cancel().await.unwrap();
 }
 
-/// A client that opens with `notifications/initialized` instead of `initialize`
-/// gets one readable stderr line, not a Rust debug dump.
-#[test]
-fn initialized_before_initialize_gives_a_readable_error() {
+/// Run `mcp-stdio` with this input, then close it.
+fn mcp_stdio_output(input: &str) -> std::process::Output {
     use std::process::{Command, Stdio};
     let cache_home = TempDir::new().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_file-scanner"))
@@ -1030,16 +1028,38 @@ fn initialized_before_initialize_gives_a_readable_error() {
         .spawn()
         .expect("spawn");
     let mut stdin = child.stdin.take().unwrap();
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// A stray `notifications/initialized` has nothing to act on yet, so the
+/// server drops it and still answers the `initialize` that follows.
+#[test]
+fn initialized_before_initialize_does_not_end_the_session() {
+    let output = mcp_stdio_output(concat!(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","#,
+        r#""capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#,
+        "\n",
+    ));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reply: Value = serde_json::from_str(stdout.lines().next().expect("a reply")).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
+}
+
+/// A client that opens with a message no session can start from gets one
+/// readable stderr line, not a Rust debug dump.
+#[test]
+fn a_response_before_initialize_gives_a_readable_error() {
+    let output = mcp_stdio_output("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("must send an `initialize` request first"),
         "{stderr}"
     );
-    assert!(!stderr.contains("JsonRpcNotification"), "{stderr}");
+    assert!(!stderr.contains("JsonRpc"), "{stderr}");
     assert!(output.stdout.is_empty());
 }

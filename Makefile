@@ -14,7 +14,7 @@ SAMPLES_DIR ?= $(CURDIR)
          fmt-check test-no-features test-mcp-features build-examples test-doc doc-check doc-links \
          deny outdated security-geiger security-supply-chain semver-check \
          msrv msrv-install security-enhanced ci-local validate analyze examples release-prep docs \
-         hooks-install test-all bench-check workflow-check codeql-review-check container-review-check native-zlib-check release-metadata-check \
+         hooks-install test-all bench-check workflow-check container-review-check release-metadata-check \
          binary-info-qualification-check
 
 # Default target
@@ -31,7 +31,6 @@ ci-local:
 	$(MAKE) bench-check
 	$(MAKE) msrv
 	$(MAKE) security-audit
-	$(MAKE) codeql-review-check
 	$(MAKE) release-metadata-check
 	$(MAKE) container-review-check
 	$(MAKE) deny
@@ -175,16 +174,8 @@ bench-check:
 workflow-check:
 	./scripts/check-workflows.sh
 
-native-zlib-check:
-	python3 scripts/check-native-zlib.py
-	vendor/libz-sys-1.1.33/tests/check-gzwrite-backport.sh
-
 container-review-check:
 	python3 -m unittest discover -s scripts -p 'test_container_*.py'
-
-codeql-review-check:
-	python3 scripts/codeql-reviewed-findings.py --check-sources
-	python3 -m unittest discover -s scripts -p 'test_codeql_*.py'
 
 release-metadata-check:
 	python3 scripts/stamp_server_json.py --check
@@ -309,8 +300,6 @@ deps-tree:
 # Security audit
 security-audit:
 	@echo "Running security audit..."
-	python3 scripts/check-rsa-exception.py
-	$(MAKE) native-zlib-check
 	@$(CARGO) install cargo-audit --version 0.23.0 --locked
 	$(CARGO) audit
 

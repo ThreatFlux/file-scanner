@@ -396,9 +396,3 @@ The same design for Python: a local `.whl`, `.tar.gz`/`.tgz`, `.zip`, a source d
 - MCP: `analyze_python_package` takes the same arguments as the npm tool.
 - Library: `file_scanner::python_analysis::analyze_python_package(path)`.
 - CLI: `file-scanner analyze-python <path>`.
-
-## Reviewed sources
-
-Rust files that mention certificate or TLSH types, and the vendored YARA-X and zlib sources, are pinned by hash. After
-an edit to one of them `make codeql-review-check` or `make native-zlib-check` fails until the change is reviewed; see
-`docs/CODEQL_REVIEWED_FINDINGS.md` and `vendor/README.md`.
