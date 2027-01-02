@@ -1,5 +1,0 @@
-// constant-folding required
-rule test {
-  condition:
-    -(-9223372036854775808) > 0
-}

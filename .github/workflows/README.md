@@ -10,7 +10,7 @@ finding.
 ## Workflows
 
 - `ci.yml` (push and pull request to `main`): formatting, Clippy, tests on Linux
-  and macOS (pinned stable and beta), the YARA crypto harness, MSRV, coverage, benchmark
+  and macOS (pinned stable and beta), MSRV, coverage, benchmark
   compilation, the MCP stdio smoke test and a Docker build.
 - `security.yml` (push and pull request to `main`, daily): cargo-audit, cargo-deny,
   CodeQL, dependency review, SBOM, TruffleHog and Semgrep.
@@ -136,10 +136,7 @@ The crate is published as `threatflux-file-scanner`: crates.io treats `-` and
 `_` alike, so the unrelated `file_scanner` crate owns the `file-scanner` name.
 The binary stays `file-scanner` and the library stays `file_scanner`. The
 package `include` list ships only `src/`, the manifest, `Cargo.lock`, the README,
-the changelog and the license. The vendored YARA-X source is never published
-from this repository, and the published crate builds against the upstream
-YARA-X release (see
-[vendor/README.md](../../vendor/README.md#distribution-scope)).
+the changelog and the license.
 
 Publishing from the workflow is disabled with the repository variable
 `CRATES_IO_PUBLISH=false` until the first version is on crates.io: trusted

@@ -68,8 +68,7 @@ database with:
 cargo audit
 ```
 
-CI runs `cargo audit` and `cargo deny` with no advisory exceptions. The vendored dependencies and their local patches
-are described in [vendor/README.md](vendor/README.md).
+CI runs `cargo audit` and `cargo deny` with no advisory exceptions. Every dependency is an unmodified crates.io release.
 
 ### Known scanner findings
 
@@ -77,8 +76,6 @@ are described in [vendor/README.md](vendor/README.md).
   `package.json` names old development dependencies such as `morgan` 1.10.0, which vulnerability scanners report. The
   sample is only read as data: nothing in it is installed or run, and it is not part of the crate or the container
   image.
-- Nine CodeQL results in the vendored YARA-X source are reviewed false positives. See
-  [docs/CODEQL_REVIEWED_FINDINGS.md](docs/CODEQL_REVIEWED_FINDINGS.md).
 
 ## Acknowledgments
 

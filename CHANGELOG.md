@@ -157,6 +157,13 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Changed
 
+- Use the published `rmcp` 3.17.1 and `yara-x` 1.25.0 instead of the patched copies in `vendor/`. A build from this
+  repository and one of the crates.io package now have the same dependencies.
+  - YARA-X runs on Wasmtime 48.0.12, the long-term support line, instead of 50.0.5. Both have the same security fixes.
+  - Signatures made with RSA keys under 1024 bits verify in YARA rules, as in every other YARA-X build. `verified` in
+    the `pe` module says that a signature matches its certificate, not that the signer is trusted.
+  - An MCP client that sends `notifications/initialized` before `initialize` no longer ends the stdio session. The
+    server ignores the notification and waits for `initialize`.
 - `search_strings` and `query_analysis` accept shared filter and regex forms. The default raw string list
   stays in file order. Rust callers constructing `BinaryInfo`, `StringScan`, `RuleEvidence`,
   `QueryAnalysisRequest` or `StateConfig` with exhaustive struct literals need to supply the new fields.
@@ -365,6 +372,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Removed
 
+- The `vendor/` directory with its patches, and what only checked those copies: the RSA, zlib and CodeQL guard
+  scripts, the reviewed CodeQL findings and the YARA crypto harness.
+- The `libz-sys` dependency. Nothing used it, and the released programs did not contain its zlib.
 - The old MCP transport code: the hand-written JSON-RPC dispatcher and its types, the SSE transport and `/sse`
   route, the permissive CORS middleware, and the `/docs` and `/redoc` entries of `/api/info`.
 - Environment variables that were documented but never read (`RUST_LOG`, `FILE_SCANNER_DB_PATH`,

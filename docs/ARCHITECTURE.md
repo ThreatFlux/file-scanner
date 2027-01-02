@@ -60,8 +60,7 @@ Three ThreatFlux crates from crates.io do part of the work: `threatflux-binary-a
 `string_tracker_compat.rs`) and `threatflux-threat-detection` (YARA engine and built-in rules, wrapped by
 `threat_detection.rs`). Hashing, caching and package analysis are in this crate.
 
-YARA rules run on `yara-x`. The MCP runtime is the `rmcp` SDK, and the HTTP server is `axum`. `yara-x`, `rmcp`
-and `libz-sys` are vendored with local patches; see [vendor/README.md](../vendor/README.md).
+YARA rules run on `yara-x`. The MCP runtime is the `rmcp` SDK, and the HTTP server is `axum`.
 
 ## The MCP server
 

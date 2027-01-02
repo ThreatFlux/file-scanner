@@ -437,9 +437,8 @@ To label a local image, pass it:
 docker build --build-arg VERSION=vX.Y.Z -t file-scanner .
 ```
 
-The repository `Dockerfile` is the supported build. It needs the whole repository, because Cargo
-patches three crates from `vendor/`, so a Dockerfile that copies only `Cargo.toml`, `Cargo.lock` and
-`src/` cannot resolve its dependencies.
+The repository `Dockerfile` is the supported build. It needs the whole repository as its build
+context.
 
 ## Checking a deployment
 
