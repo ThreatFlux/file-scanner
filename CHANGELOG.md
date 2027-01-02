@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Nothing has moved out of this section since 0.3.7, so it also holds the changes of every later release. Per-version
+notes are on the [GitHub Releases page](https://github.com/ThreatFlux/file-scanner/releases).
+
 The MCP server was rebuilt. It now runs on the rmcp SDK, has 19 tools that give an overview first and paged detail
 on request, and is safe by default over HTTP. Read "Changed" before you upgrade a deployment: the HTTP server binds
 to loopback, the tool output shapes changed, and some arguments and routes are gone.

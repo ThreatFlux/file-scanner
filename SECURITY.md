@@ -72,10 +72,10 @@ CI runs `cargo audit` and `cargo deny` with no advisory exceptions. Every depend
 
 ### Known scanner findings
 
-- `test_npm_packages/` holds a published Express 5.1.0 package as sample input for the npm analyzer. Its
-  `package.json` names old development dependencies such as `morgan` 1.10.0, which vulnerability scanners report. The
-  sample is only read as data: nothing in it is installed or run, and it is not part of the crate or the container
-  image.
+- `test_npm_packages/express-5.1.0.tgz` is the published Express 5.1.0 package, used as sample input for the npm
+  analyzer. Its `package.json` names old development dependencies such as `morgan` 1.10.0, which vulnerability
+  scanners that open archives can report. The sample is only read as data: nothing in it is installed or run, and it
+  is not part of the crate or the container image.
 
 ## Acknowledgments
 
