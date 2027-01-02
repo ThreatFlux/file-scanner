@@ -368,8 +368,11 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 
 ### Removed
 
-- The `vendor/` directory with its patches, and what only checked those copies: the RSA, zlib and CodeQL guard
-  scripts, the reviewed CodeQL findings and the YARA crypto harness.
+- The `vendor/` directory with its patches, and the checks that belonged to those dependencies: the RSA, zlib and
+  CodeQL guard scripts, the reviewed CodeQL findings and the YARA crypto harness. Three of these checks also covered
+  this repository's own files and end with them: no direct use of the `rsa` crate in `src/`, no waiver for
+  RUSTSEC-2023-0071 in the audit settings, and a new review after each edit of the nine source and test files that
+  mention certificate or TLSH names.
 - The `libz-sys` dependency. Nothing used it, and the released programs did not contain its zlib.
 - The old MCP transport code: the hand-written JSON-RPC dispatcher and its types, the SSE transport and `/sse`
   route, the permissive CORS middleware, and the `/docs` and `/redoc` entries of `/api/info`.
