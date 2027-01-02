@@ -51,12 +51,19 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@68e807e963b9ad8d5b026173f4960621b01c15d2 # v0.9.1
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@354d17193cd5c03f77f194aa0e4b059f0031f4c8 # v0.10.0
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # Only a manual dispatch can request a dry run.
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       create-pr: true
+      release-pictures: |
+        file-scanner --version
+        file-scanner mcp-stdio
+        file-scanner mcp-http --port 0
+        file-scanner mcp-sse --port 0
+      release-pictures-build: --bin file-scanner
+      release-pictures-packages: clang lld
       required-workflows: ci.yml,security.yml
       # The threatflux-automation GitHub App cuts the release, so its tag push
       # starts release.yml and docker.yml through their `push: tags` triggers

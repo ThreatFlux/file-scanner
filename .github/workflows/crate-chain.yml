@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   chain:
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-crate-chain.yml@68e807e963b9ad8d5b026173f4960621b01c15d2 # v0.9.1
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-crate-chain.yml@354d17193cd5c03f77f194aa0e4b059f0031f4c8 # v0.10.0
     with:
       upstreams: |
         threatflux-string-analysis: threatflux-string-analysis
