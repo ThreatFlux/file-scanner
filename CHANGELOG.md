@@ -286,12 +286,9 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
   readers to ZIP 9's fallible filename API.
 - Adopt the verified shared v0.7.11 release workflow and final stable ThreatFlux libraries; update the locked TLS
   verifier to 0.103.17.
-- Update the reviewed MCP SDK (rmcp) pin to 3.17.1, built from the vendored copy with the local patch described in
-  `vendor/README.md`.
 - Replace deprecated `serde_yaml`/unmaintained `unsafe-libyaml` with maintained `serde-saphyr` 2.1.1 under the
   existing source alias. YAML data remains compatible; emitted formatting may differ.
-- Consume the reviewed binary-analysis release with ZIP 9 and preserve the stable YARA-X runtime/crypto override.
-  Repository overrides do not propagate to downstream crates.io library consumers.
+- Consume the reviewed binary-analysis release with ZIP 9.
 - Add complete open security-alert assessments and per-TP remediation plans in `docs/security`, including
   deployment and evidence limits.
 
@@ -350,9 +347,8 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
 - `analyze_file` with `code_quality` or `all: true` completes on binaries with extreme metrics (the Go samples).
 - The cache is no longer truncated when a stdio session ends, and symlinks planted in the cache directory are not
   followed.
-- Remediate the eleven confirmed runtime findings with a pinned Wolfi glibc 2.44 runtime and stable libz-sys 1.1.33
-  with pristine bundled zlib 1.4, which includes the prior nonblocking gzip fix. Retain the AddressSanitizer
-  regression and exact native-source guard.
+- Remediate the eleven confirmed runtime findings with a pinned Wolfi glibc 2.44 runtime and without a bundled C
+  zlib.
 - Dismiss sixteen verified false positives with both-platform/source evidence. Preserve complete all-severity
   container reports, verify exact image identity and application inventories, scan both published architectures, and
   fail the security gate on any reported vulnerability.
@@ -389,12 +385,11 @@ to loopback, the tool output shapes changed, and some arguments and routes are g
   dependencies only they or the old transport used (`async-trait`, `tokio-stream`, `futures-util`,
   `threatflux-hashing`, `utoipa-redoc`, `utoipa-swagger-ui`). `tower` is now a dev-dependency.
 - The unselected historical `vendor/threatflux-binary-analysis-0.3.1` source. Builds have used the published crate
-  since 0.3.2. The 48-line patch and its provenance notes stay in `vendor/`, the full source stays in Git history,
-  and its two files leave the CodeQL review inventory.
+  since 0.3.2. The source and its 48-line patch stay in Git history.
 - The in-tree `threatflux-package-security` 0.1.0 crate, which no file-scanner code used, and its hooks in CI,
   the security workflow, Dependabot, the `Makefile` (`test-package-security`, `lint-package-security`,
-  `feature-test`, `feature-test-full`, `libs-*`, `parallel-*`) and the RSA and CodeQL guard scripts. The maintained
-  crate is [ThreatFlux/threatflux-package-security](https://github.com/ThreatFlux/threatflux-package-security) (0.2.x, a
+  `feature-test`, `feature-test-full`, `libs-*`, `parallel-*`). The maintained crate is
+  [ThreatFlux/threatflux-package-security](https://github.com/ThreatFlux/threatflux-package-security) (0.2.x, a
   redesign). The 0.1 source, including Maven project parsing and install-script patterns that 0.2 does not have,
   stays in Git history.
 
